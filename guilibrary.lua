@@ -4057,7 +4057,9 @@ leads the message under the usual tag. A long message wraps onto more lines rath
 a phone's edge, and is kept to a readable width on a monitor too.
 
 The pill is Slinky's capsule: #141414, no outline, 8 px round the tag and 16 past the message. The
-tag is the accent over the pill at 1/7 (Slinky's 0.857 transparency), 26 tall, radius 10. In: from
+tag is the accent over the pill at 1/7 (Slinky's 0.857 transparency), 26 tall, radius 10. A tag in
+the accent follows it until the pill goes: the open-GUI hint can come before the profile's GUI
+colour is applied. Alert, warning and success tags keep their own colours. In: from
 100 px out to its place while it fades in, all on one 0.2 s Sine InOut; position and fade are
 separate tweens, so a restack on its way in leaves the fade running. Out over the last 0.2 s of its
 time, the way it came, while the others close up on the same frame and curve. A pill keeps the phone
@@ -4140,6 +4142,13 @@ function slinky:notify(title, text, duration, type)
 		}})
 		ui.corner(tagLabel, 10)
 		ui.padding(tagLabel, 10, 11, 0, 0)
+		if not (type == 'alert' or type == 'warning' or type == 'success') then
+			local stopFollow = slinky:followAccent(function(color)
+				tagLabel.TextColor3 = color
+				tagLabel.BackgroundColor3 = theme.Tint(color, 1 / 7)
+			end)
+			notification.Destroying:Once(stopFollow)
+		end
 
 		local message = ui.text(notification, {Text = tostring(text or ''), Size = 14, Weight = 'Medium', Color = theme.NotifyText, Props = {
 			AutomaticSize = wraps and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
@@ -8697,7 +8706,7 @@ function build.settings()
 
 	--[[ This card's saved settings are applied as soon as it exists, before universal.lua and the
 	game script, instead of with the rest of the profile. In BedWars the profile waits for the game
-	script, half a minute on a cold start, and every notification before it -- Finished Loading
+	script, half a minute on a cold start, and every notification before it -- the open-GUI hint
 	among them -- used the defaults: the bottom-right corner, still showing when the profile's pair
 	arrived and pushing them down the top-left stack. The profile load applies the same values
 	again, which changes nothing. ]]

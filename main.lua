@@ -1619,10 +1619,16 @@ end
 			local indicator = slinky.settings and slinky.settings.GUI and slinky.settings.GUI.options['GUI bind indicator']
 			if not (indicator and indicator.enabled) then return end
 			local keys = slinky.menuBind and slinky.menuBind.keys
+			local short = {RightShift = 'RShift', LeftShift = 'LShift', RightControl = 'RCtrl', LeftControl = 'LCtrl',
+				RightAlt = 'RAlt', LeftAlt = 'LAlt', RightSuper = 'RSuper', LeftSuper = 'LSuper'}
+			local names = {}
+			for _, key in keys or {} do
+				table.insert(names, short[key] or key)
+			end
 			local how = slinky.menuButton and 'Tap the piston button in the top bar to open the GUI'
-				or (keys and #keys > 0) and ('Press '..table.concat(keys, ' + '):upper()..' to open GUI')
+				or #names > 0 and ('Press '..table.concat(names, ' + '):upper()..' to open GUI')
 				or 'Open the GUI with your keybind'
-			slinky:notify('Pistonware | Finished Loading', how, 5)
+			slinky:notify('Pistonware', how, 5)
 		end)
 	end
 end

@@ -161,7 +161,7 @@ the module is declared in:
 | Render | `BedESP`, `Health`, `KitESP`, `NameTags`, `StorageESP` |
 | Utility | `AutoBalloon`, `AutoCobalt`, `AutoPlay`, `AutoToxic`, `MissileTP`, `PickupRange`, `RavenTP`, `StaffDetector`, `TrapDisabler`, `DeviceSpoofer`, `HideNametag` |
 | Inventory | `AutoVoidDrop`, `ArmorSwitch`, `AutoBuy`, `AutoConsume`, `AutoHotbar`, `FastDrop` |
-| Legit | `Bed Break Effect`, `Clean Kit`, `Crosshair`, `Damage Indicator`, `FOV`, `FPS Boost`, `Hit Color`, `HitFix`, `Interface`, `Kill Effect`, `Reach Display`, `SoundChanger`, `UI Cleanup`, `Viewmodel`, `WinEffect` |
+| Legit | `Bed Break Effect`, `Clean Kit`, `Crosshair`, `Damage Indicator`, `FOV`, `Hit Color`, `HitFix`, `Interface`, `Kill Effect`, `Reach Display`, `SoundChanger`, `UI Cleanup`, `Viewmodel`, `WinEffect` |
 
 Profile entries that do not have a corresponding checked-in implementation belong in the
 “external/unknown” bucket until an authorized implementation is available for review.

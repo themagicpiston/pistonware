@@ -279,8 +279,6 @@ do
 		WinEffect = "needs the game's own effect controllers, which Solara and Xeno cannot reach (being rebuilt)",
 		['Speed/Pause on Lagback'] = "needs isnetworkowner, which Solara and Xeno do not have (being rebuilt)",
 		['NameTags/Show Rank'] = "rank data is not available on this executor yet",
-		['FPS Boost/Kill Effects'] = "changes the game's own kill effect controller, which this executor cannot reach (being rebuilt)",
-		['FPS Boost/Visualizer'] = "needs the game's live visualizer module, which this executor cannot reach",
 	}})
 end
 
@@ -10286,8 +10284,8 @@ match), then '-', the team id and two digits from Random.new(startTime + UserId)
 the kit's name only. HonorController does not update the honored list in the game's store. Every
 keybind set keeps an Attack binding, as the readers expect. A UserInputController type set by
 DeviceSpoofer is sent again, deferred, after the game answers RequestUserInputType.
-getCurrentGuidedProjectile is left nil: the guided drone is the game's own state. FPS Boost walks
-KillEffectController.killEffects. ]]
+getCurrentGuidedProjectile is left nil: the guided drone is the game's own state.
+KillEffectController.killEffects is an empty table, for code that walks it. ]]
 function knitless.ctrlGeneral(h)
 	local lplr = h.lplr
 
@@ -10451,7 +10449,7 @@ end
 swapping one out turns a game behaviour off through what the game itself reads. Replacing
 deflateBalloon (Fly) sets BalloonPopDisabled, which the game reads when your balloons go up to
 decide whether to offer the pop button; balloons already up keep theirs, and the inflate cooldown is
-not checked. Replacing addGameNametag (NameTags, FPS Boost) sets NoNametag on every entity, which
+not checked. Replacing addGameNametag (hideGameNametags) sets NoNametag on every entity, which
 the game's nametag controller watches: it takes the tag down and keeps it down. Putting the method
 back clears only the marks set here, and the game brings the tags back. ]]
 function knitless.ctrlWatchers(h)
@@ -12151,13 +12149,19 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	studs of reach is ten cells, so the 40 steps cannot run out first. The march ends where it meets
 	the block the spot belongs to, at whichever of its cells: a line that reaches a bed's other half
 	has reached the bed, and that half is named as the first block so the half in view is the one
-	struck. ]]
-	local function frontOf(worldpos, origin)
+	struck. goal is that block, looked up once by the caller. With firstOnly the march ends at the
+	first block that is not the goal and is not protected, returning it, false and 0: for an
+	allowHit that turns down every block but the target, nothing past it can change the answer.
+
+	What a cell holds is read once per breakBlock call into cellCache (the block, whether it is
+	protected, its hits): the lines from both eyes and every aim offset cross mostly the same cells,
+	and nothing changes the blocks during one call, which sends nothing before its last lookup. ]]
+	local cellCache = {}
+	local function frontOf(worldpos, origin, goal, firstOnly)
 		if not entitylib.isAlive then return worldpos, false, 0 end
 
 		local direction = worldpos - origin
 		local start, finish = bedwars.BlockController:getBlockPosition(origin), bedwars.BlockController:getBlockPosition(worldpos)
-		local goal = getPlacedBlock(worldpos)
 		local x, y, z = start.X, start.Y, start.Z
 
 		local stepx, nextx, deltax = boundary(x, origin.X, direction.X)
@@ -12179,16 +12183,28 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			local cell = Vector3.new(x, y, z)
 			if cell == finish then break end
 
-			local block = getPlacedBlock(cell * 3)
+			local entry = cellCache[cell]
+			if not entry then
+				entry = {block = getPlacedBlock(cell * 3) or false}
+				cellCache[cell] = entry
+			end
+			local block = entry.block
 			if block and block == goal then
 				first = first or cell * 3
 				break
 			end
 			if block then
-				if isProtectedBlock(block, cell * 3) then return worldpos, true, math.huge end
+				if entry.prot == nil then
+					entry.prot = isProtectedBlock(block, cell * 3) and true or false
+				end
+				if entry.prot then return worldpos, true, math.huge end
+				if firstOnly then return cell * 3, false, 0 end
 				first = first or cell * 3
-				local ok, hits = pcall(getBlockHits, block, cell * 3)
-				cost += (ok and type(hits) == 'number') and hits or 1
+				if entry.hits == nil then
+					local ok, hits = pcall(getBlockHits, block, cell * 3)
+					entry.hits = (ok and type(hits) == 'number') and hits or 1
+				end
+				cost += entry.hits
 			end
 		end
 
@@ -12256,16 +12272,18 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	on its line, and the one further off was broken. Height is left out so that the block
 	under the feet does not lose to one at the side. The head's lines are not put before the
 	root's here: through an opening at the side of a cage the head's line met a cover block
-	two cells off while the root's ran through the one beside the player. ]]
-	local function clearShot(pos, allowHit)
+	two cells off while the root's ran through the one beside the player. Every point lies in pos's
+	cell, so the block the lines end at is looked up once. firstOnly goes on to frontOf. ]]
+	local function clearShot(pos, allowHit, firstOnly)
 		if not entitylib.isAlive then return pos, false, 0, 0 end
 
 		local root = entitylib.character.RootPart.Position
+		local goal = getPlacedBlock(pos)
 		local front, sealed, best, reach
 		for _, origin in eyes() do
 			for _, offset in aimOffsets(origin, pos) do
 				local point = pos + offset
-				local first, blocked, cost = frontOf(point, origin)
+				local first, blocked, cost = frontOf(point, origin, goal, firstOnly)
 				if first == point and not blocked then
 					return pos, false, 0, ((pos - root) * FLAT).Magnitude
 				end
@@ -12447,8 +12465,11 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	actually holds (BlockEngine.calculateBlockDamage takes the player). Without autotool the tool is
 	swapped in only when the last sword attack is more than 0.4 s back, which keeps the sword in
 	hand mid-fight; with autotool it always is. aim ({head = bool, torso = bool}, nil for both) picks
-	where blockcheck's lines start; with neither on the head is used. ]]
-	bedwars.breakBlock = function(block, effects, anim, customHealthbar, blockcheck, method, autotool, pin, allowHit, aim)
+	where blockcheck's lines start; with neither on the head is used. firstOnly (only for an
+	allowHit that turns down every block but the target) ends blockcheck's lines onto the block's
+	own cells at their first block, which allowHit then turns down as it would have anyway. ]]
+	bedwars.breakBlock = function(block, effects, anim, customHealthbar, blockcheck, method, autotool, pin, allowHit, aim, firstOnly)
+		table.clear(cellCache)
 		if lplr:GetAttribute('DenyBlockBreak') or not entitylib.isAlive then return end
 		aimHead, aimTorso = aim == nil or aim.head ~= false, aim == nil or aim.torso ~= false
 		if not aimHead and not aimTorso then
@@ -12474,7 +12495,7 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 				local score = method == 'Distance' and (selfpos - dpos).Magnitude or dcost
 				local dfront, dsealed, dline = dpos, false, 0
 				if blockcheck then
-					dfront, dsealed, dline, score = clearShot(dpos, allowHit)
+					dfront, dsealed, dline, score = clearShot(dpos, allowHit, firstOnly)
 				end
 				local better
 				if pos == nil then
@@ -13659,6 +13680,7 @@ run(function()
 				originalSwordReach = originalSwordReach or bedwars.CombatConstant.RAYCAST_SWORD_CHARACTER_DISTANCE
 				bedwars.CombatConstant.RAYCAST_SWORD_CHARACTER_DISTANCE = amount.value + 2
 				hookAttackEntity()
+				reach:clean(unhookAttackEntity)
 				if placeBlocks and placeBlocks.enabled then
 					startPlaceReach()
 				end
@@ -15979,6 +16001,22 @@ run(function()
 		end)
 	end
 
+	local function restoreHitBoxes()
+		if set then
+			if fieldPatch.constants then
+				debug.setconstant(bedwars.SwordController.swingSwordInRegion, 6, 3.8)
+			else
+				unwrapSword()
+			end
+			set = nil
+		end
+		setMobileRegion(nil)
+		for _, part in objects do
+			part:Destroy()
+		end
+		table.clear(objects)
+	end
+
 	hitBoxes = blatant:module('HitBoxes', {
 		info = function()
 			return expand and tostring(expand.value) or nil
@@ -16005,20 +16043,9 @@ run(function()
 						createHitbox(ent)
 					end
 				end
+				hitBoxes:clean(restoreHitBoxes)
 			else
-				if set then
-					if fieldPatch.constants then
-						debug.setconstant(bedwars.SwordController.swingSwordInRegion, 6, 3.8)
-					else
-						unwrapSword()
-					end
-					set = nil
-				end
-				setMobileRegion(nil)
-				for _, part in objects do
-					part:Destroy()
-				end
-				table.clear(objects)
+				restoreHitBoxes()
 			end
 		end,
 		about = 'Makes other players easier to hit.\nEither widens your sword swing or grows their hitboxes.'
@@ -17117,6 +17144,7 @@ run(function()
 						end)
 					end
 				end)
+				kitESP:clean(clearAll)
 				local current, lastHidden
 				local nextSweep = 0
 				repeat
@@ -17228,16 +17256,20 @@ They are drawn by NametagController.addGameNametag -- the only thing that builds
 the game turns Roblox's own Humanoid display off (NameDisplayDistance = 0) and calls this for
 every entity, players and mobs alike.
 
-Two modules want them out of the way now. FPS Boost has always had a toggle for it, and
-NameTags needs it as well: ours draws the same name and the same health in the same place, so
-with the game's still up you get both, one on top of the other. That is what the doubled text
-and the stray coloured icon beside each name were -- the icon is the game's, not ours (ours
-cannot be drawn at the left of the text: positionIcons is the only thing that ever makes one
+NameTags wanted them out of the way as well: ours draws the same name and the same health in the
+same place, so with the game's still up you get both, one on top of the other. That is what the
+doubled text and the stray coloured icon beside each name were -- the icon is the game's, not ours
+(ours cannot be drawn at the left of the text: positionIcons is the only thing that ever makes one
 visible, and it sets the position in the same breath).
 
-Ref-counted rather than a plain flag, because two owners would otherwise fight: turning FPS
-Boost off would hand the game's tags back while NameTags was still drawing its own, and the
-doubling would return with no obvious cause. ]]
+Ref-counted rather than a plain flag, because two owners would otherwise fight: one switching off
+would hand the game's tags back while the other still wanted them gone. Other scripts reach both
+functions through shared.bedwars.
+
+Both run the game's own code (closeApp here, addGameNametag below) in a thread of their own. On
+Potassium that code leaves the thread it ran in without the Plugin capability while
+getthreadidentity still reads 8, so settings() and the menu's own GUI threw in it afterwards, and
+whatever the caller did next in that thread failed (measured live). ]]
 local gameNametagHiders = {}
 local oldAddGameNametag
 
@@ -17250,11 +17282,13 @@ local function hideGameNametags(owner)
 
     oldAddGameNametag = controller.addGameNametag
     controller.addGameNametag = function() end
-    for _, v in bedwars.AppController:getOpenApps() do
-        if tostring(v):find('Nametag') then
-            bedwars.AppController:closeApp(tostring(v))
+    task.spawn(function()
+        for _, v in bedwars.AppController:getOpenApps() do
+            if tostring(v):find('Nametag') then
+                bedwars.AppController:closeApp(tostring(v))
+            end
         end
-    end
+    end)
 end
 
 --[[ Puts the builder back and re-runs it over everything currently tagged as an entity, since
@@ -17270,11 +17304,13 @@ local function showGameNametags(owner)
 
     controller.addGameNametag = oldAddGameNametag
     oldAddGameNametag = nil
-    for _, char in collectionService:GetTagged('entity') do
-        pcall(function()
-            controller:addGameNametag(char)
-        end)
-    end
+    task.spawn(function()
+        for _, char in collectionService:GetTagged('entity') do
+            pcall(function()
+                controller:addGameNametag(char)
+            end)
+        end
+    end)
 end
 
 --[[ NameTags
@@ -18461,14 +18497,17 @@ run(function()
 end)
 	
 --[[ StorageESP
-Shows over each chest an icon for every item on your list that it holds, with the stack total.
-Amount is the attribute the game's own chest display reads, and a chest can hold one item in several
-stacks. A team crate carries the chest tag as well as team-crate, so it shows like a chest; with
-Show Crates on it shows everything it holds instead, as a crate mostly holds iron and diamonds,
-which are rarely on the list. Its folder also holds a ChestOwner ObjectValue, so only Accessory
-children count as items, as in the game's own crate display. Every crate then keeps its box, an
-empty one too; Priority Only skips empty crates and your own team's. Team is a string attribute,
-compared raw and through tonumber.
+Shows over each chest an icon for every item on the Chest Whitelist that it holds, with the stack
+total. Amount is the attribute the game's own chest display reads, and a chest can hold one item in
+several stacks. Targets, the first option, picks what gets a box: Chests, and Crates for team crates.
+A team crate carries the chest tag as well as team-crate, so with Crates off it goes by the whitelist
+like a chest, under Chests; with Crates on it shows everything it holds instead, as a crate mostly
+holds iron and diamonds, which are rarely on the whitelist. Its folder also holds a ChestOwner
+ObjectValue, so only Accessory children count as items, as in the game's own crate display. Every
+crate then keeps its box, an empty one too; Priority Only, right under Targets, skips empty crates
+and your own team's. Team is a string attribute, compared raw and through tonumber. A profile saved
+with the old Show Crates toggle loads it as Crates, with Chests on, and one saved with the old Item
+list loads that list as the Chest Whitelist unless it already has one.
 
 The billboards live in Pistonware's GUI, and every way in (the module's thread, the chest tag,
 contents and Amount changes) arrives without the identity that building there needs, so each path
@@ -18481,7 +18520,7 @@ while the module is on. ]]
 run(function()
 	local storageESP
 	local list
-	local crates
+	local targets
 	local priorityOnly
 	local showAmount
 	local background
@@ -18498,7 +18537,7 @@ run(function()
 	end
 
 	local function showsAll(block)
-		return crates ~= nil and crates.enabled and block ~= nil
+		return targets ~= nil and targets.value.Crates == true and block ~= nil
 			and (block.Name == 'team_crate' or collectionService:HasTag(block, 'team-crate'))
 	end
 
@@ -18542,6 +18581,7 @@ run(function()
 
 		v.Enabled = false
 		local everything = showsAll(v.Adornee)
+		if not (everything or targets == nil or targets.value.Chests == true) then return end
 		local priority = everything and priorityOnly ~= nil and priorityOnly.enabled
 		if priority and ownCrate(v.Adornee) then return end
 		local alreadygot = {}
@@ -18671,6 +18711,24 @@ run(function()
 		task.spawn(refreshAdornee, billboard)
 	end
 	
+	local function dropChests()
+		for _, list in amountWatch do
+			for _, connection in list do
+				connection:Disconnect()
+			end
+		end
+		table.clear(amountWatch)
+		for _, list in chestWatch do
+			for _, connection in list do
+				connection:Disconnect()
+			end
+		end
+		table.clear(chestWatch)
+		table.clear(reference)
+		table.clear(pending)
+		folder:ClearAllChildren()
+	end
+
 	storageESP = render:module('StorageESP', {
 		label = 'Chest ESP',
 		toggled = function(on)
@@ -18747,45 +18805,26 @@ run(function()
 						end
 					until not storageESP.enabled
 				end))
+				storageESP:clean(dropChests)
 			else
-				for _, list in amountWatch do
-					for _, connection in list do
-						connection:Disconnect()
-					end
-				end
-				table.clear(amountWatch)
-				for _, list in chestWatch do
-					for _, connection in list do
-						connection:Disconnect()
-					end
-				end
-				table.clear(chestWatch)
-				table.clear(reference)
-				table.clear(pending)
-				folder:ClearAllChildren()
+				dropChests()
 				folder.Parent = slinky.gui
 			end
 		end,
-		about = 'Shows which chests hold the items on your list.\nAdds an icon for each item, and the amount if you want.'
+		about = 'Shows which chests hold the items on your Chest Whitelist.\nAdds an icon for each item, and the amount if you want.'
 	})
-	storageESP:divider('Extras')
-	list = storageESP:list('Item', {
-		changed = function()
-			for _, v in reference do
-				task.spawn(refreshAdornee, v)
-			end
-		end
-	})
-	crates = storageESP:toggle('Show Crates', {
-		changed = function(on)
+	targets = storageESP:chips('Targets', {
+		choices = {'Chests', 'Crates'},
+		default = {'Chests'},
+		changed = function(value)
 			if priorityOnly and priorityOnly.row then
-				priorityOnly.row.Visible = on
+				priorityOnly.row.Visible = value.Crates == true
 			end
 			for _, v in reference do
 				task.spawn(refreshAdornee, v)
 			end
 		end,
-		about = 'Shows everything in each team crate, not only the items on your list.'
+		about = 'Chests show the items on your Chest Whitelist, Crates show everything in team crates.'
 	})
 	priorityOnly = storageESP:toggle('Priority Only', {
 		sub = true,
@@ -18797,8 +18836,17 @@ run(function()
 		about = "Skips empty crates and your own team's crate."
 	})
 	if priorityOnly.row then
-		priorityOnly.row.Visible = crates.enabled
+		priorityOnly.row.Visible = targets.value.Crates == true
 	end
+	storageESP:divider('Extras')
+	list = storageESP:list('Chest Whitelist', {
+		changed = function()
+			for _, v in reference do
+				task.spawn(refreshAdornee, v)
+			end
+		end,
+		about = 'The items to look for in chests.'
+	})
 	showAmount = storageESP:toggle('Show amount', {
 		default = true,
 		changed = function()
@@ -18841,6 +18889,30 @@ run(function()
 		end,
 		sub = true
 	})
+
+	local loadStorage = storageESP.load
+	storageESP.load = function(self, data, ...)
+		local old = slinky:optionKey(self, 'Show Crates')
+		local oldList = slinky:optionKey(self, 'Item')
+		if type(data) == 'table' and (type(data[old]) == 'boolean' or data[oldList] ~= nil) then
+			data = table.clone(data)
+			if type(data[old]) == 'boolean' then
+				local key = slinky:optionKey(self, 'Targets')
+				if type(data[key]) ~= 'table' then
+					data[key] = {Chests = true, Crates = data[old]}
+				end
+				data[old] = nil
+			end
+			if data[oldList] ~= nil then
+				local key = slinky:optionKey(self, 'Chest Whitelist')
+				if data[key] == nil then
+					data[key] = data[oldList]
+				end
+				data[oldList] = nil
+			end
+		end
+		return loadStorage(self, data, ...)
+	end
 end)
 
 --[[ Transparency
@@ -18851,9 +18923,10 @@ parts and each armor piece. Armor is worn as accessories named after its tier an
 piece its name holds, and every part, decal and texture under it is faded. Accessory, kit-skin and
 armor parts blend from the value the game gave them and are never made more opaque, so parts it keeps
 hidden at 1 stay hidden. The game only rarely resets transparency, so the values are applied again
-every 0.1 s rather than each frame, and everything goes back on disable. The restore is registered on
-every enable because the module's cleanup list is emptied on each disable. A profile saved with the
-old Hide Armor toggle on and no armor sliders yet loads with all three at 1. ]]
+every 0.1 s rather than each frame, and everything goes back on disable. The values recorded for one
+character are dropped when you respawn as another, so the dead ones are not kept. The restore is
+registered on every enable because the module's cleanup list is emptied on each disable. A profile
+saved with the old Hide Armor toggle on and no armor sliders yet loads with all three at 1. ]]
 run(function()
 	local transparency
 	local sliders = {}
@@ -18861,6 +18934,7 @@ run(function()
 	local connection
 	local restoreTransparency
 	local originalTransparency = {}
+	local lastCharacter
 
 	local parts = {
 		'Head',
@@ -18911,6 +18985,10 @@ run(function()
 		if not transparency.enabled then return end
 		local character = getCharacter()
 		if not character then return end
+		if character ~= lastCharacter then
+			table.clear(originalTransparency)
+			lastCharacter = character
+		end
 
 		for _, partName in parts do
 			local part = character:FindFirstChild(partName)
@@ -19000,6 +19078,7 @@ run(function()
 		end
 
 		table.clear(originalTransparency)
+		lastCharacter = nil
 	end
 
 	sliders.Hair = transparency:slider('Hair', {
@@ -23615,114 +23694,6 @@ run(function()
 	})
 end)
 	
---[[ FPS Boost
-Raises the frame rate by stubbing the kill effects (all but the Custom ones) and the visualizer, and
-with Hide Nametags by hiding the game's nametags. The nametag hiding is shared with NameTags and
-ref-counted there (hideGameNametags). It waits for the match to start and checks both toggles again
-after the wait, so turning either off in the lobby cancels it. Hide Nametags drives its own state
-instead of restarting the module like the other two options, because the module's enable path waits
-through the whole lobby. ]]
-run(function()
-	local fpsBoost
-	local kill
-	local visualizer
-	local nametags
-	local effects, util = {}, {}
-
-	local function removeGameNametags()
-		hideGameNametags('fpsboost')
-	end
-
-	local function restoreGameNametags()
-		showGameNametags('fpsboost')
-	end
-
-	fpsBoost = legit:module('FPS Boost', {
-		toggled = function(on)
-			if on then
-				if kill.enabled then
-					for i, v in bedwars.KillEffectController.killEffects do
-						if not i:find('Custom') then
-							effects[i] = v
-							bedwars.KillEffectController.killEffects[i] = {
-								new = function() 
-									return {
-										onKill = function() end, 
-										isPlayDefaultKillEffect = function() 
-											return true 
-										end
-									} 
-								end
-							}
-						end
-					end
-				end
-	
-				if visualizer.enabled then
-					for i, v in bedwars.VisualizerUtils do
-						util[i] = v
-						bedwars.VisualizerUtils[i] = function() end
-					end
-				end
-	
-				if nametags.enabled then
-					repeat task.wait(0.1) until store.matchState ~= 0 or not (fpsBoost.enabled and nametags.enabled)
-					if fpsBoost.enabled and nametags.enabled then
-						removeGameNametags()
-					end
-				end
-			else
-				for i, v in effects do 
-					bedwars.KillEffectController.killEffects[i] = v 
-				end
-				for i, v in util do 
-					bedwars.VisualizerUtils[i] = v 
-				end
-				table.clear(effects)
-				table.clear(util)
-				restoreGameNametags()
-			end
-		end,
-		about = 'Turns off heavy effects to raise your frame rate.\nCan remove kill effects, the visualizer and game nametags.'
-	})
-	kill = fpsBoost:toggle('Kill Effects', {
-		visible = not exec.skip('FPS Boost/Kill Effects'),
-		changed = function()
-			if fpsBoost.enabled then
-				fpsBoost:flip(nil, true)
-				fpsBoost:flip(nil, true)
-			end
-		end,
-		default = true
-	})
-	visualizer = fpsBoost:toggle('Visualizer', {
-		visible = not exec.skip('FPS Boost/Visualizer'),
-		changed = function()
-			if fpsBoost.enabled then
-				fpsBoost:flip(nil, true)
-				fpsBoost:flip(nil, true)
-			end
-		end,
-		default = true
-	})
-	nametags = fpsBoost:toggle('Hide Nametags', {
-		changed = function(callback)
-			if not fpsBoost.enabled then return end
-			if callback then
-				task.spawn(function()
-					repeat task.wait(0.1) until store.matchState ~= 0 or not (fpsBoost.enabled and nametags.enabled)
-					if fpsBoost.enabled and nametags.enabled then
-						removeGameNametags()
-					end
-				end)
-			else
-				restoreGameNametags()
-			end
-		end,
-		about = 'Hides the game nametag over everyone, teammates too.\nTurn it back off and they come back, no rejoin needed.'
-	})
-end)
-	
 --[[ Hit Color
 Recolors the _DamageHighlight_ the game puts on a player who is hit. Off, every highlight it touched
 gets the game's red back; they are held with weak keys, so a destroyed one is not kept. ]]
@@ -24243,47 +24214,86 @@ run(function()
 end)
 
 --[[ SoundChanger
-Replaces listed game sounds and scales their volume; Hit ding only mutes every projectile switch,
-draw, reload and fire sound and keeps the ding when your shot lands. Hit ding only wins over the
-list.
+Changes the game sounds you pick. Sounds lists them: Click to add searches every name in the game's
+sound list (GameSound) that has an asset, and the x takes one off. Editing picks the one the options
+under it change, and a sound just added is picked and starts on the game's own sound at 100 %.
+Replace With plays the game's sound, a sound file (.mp3, .ogg, .wav or .flac) from the pistonware
+folder or pistonware/sounds, or the id typed in Asset Id, and Volume scales it from 0 to 200 %.
+The folders are listed each time Replace With is pressed open (once at build when its button cannot
+be found), and only where the executor has listfiles and getcustomasset; elsewhere Asset Id is the
+only replacement. There pistonware/sounds is also made at build when it is missing, so there is a
+folder to drop files into. A file becomes a content id through getcustomasset once each time the
+module is switched on, and one that does not resolve plays the game's sound at the chosen volume.
+Mute Projectile Sounds mutes every projectile switch, draw, reload and fire sound and keeps the ding
+when your shot lands; it wins over the list.
+
+Each sound is a record 'name|with|volume' in the hidden Sounds list, where with is '' for the game's
+sound, an rbx content id, or a file path, and its name is in the hidden Synced Sounds list while its
+Sync Volume is on: kept out of the record, so a build from before Sync Volume still reads the
+records. Sounds is the key the old free-text list saved under, so an old entry converts in place:
+NAME, NAME/path and rbxassetid://id/path take the old Volume, which applied to every listed sound, a
+name the game only has in upper case is written that way, a bare id takes the first name with that
+asset, and entries that were switched off are dropped. The converted records are written back with
+the next save. A sound added now starts with Sync Volume on, and one saved before it existed is not
+in Synced Sounds, so it plays as it did. The visible list, Editing, Replace With, Asset Id, Volume
+and Sync Volume save copies of the record being edited, and a load ends by drawing them again from
+the records, so the order the options load in does not matter; the edited name is read from the
+entry, as Editing cannot hold it before its choices are set. Drawing them sets only an option or
+choice list that differs, and the records are written (with a save request) only when their text
+changes, so building, loading or opening the menu asks for no save of its own. A toggle has no quiet
+setter: the save its flip asks for while a profile loads is dropped with the rest of that load's.
+The hook goes by asset, so names that share an asset change together, with the last volume listed
+among them and the last replacement, with the Sync Volume of its record.
 
 The game plays every sound through AudioManager, whose playAudio, playRandomAudio and
 playAudioPlayer all end in internalPlayAudio(asset, config), so that one hook sees them all. Muting
 sets the config's volumeMultiplier to 0 rather than skipping the call, because callers keep the
 playback handle it returns (the equip sound stops the previous one through it). Only string ids are
-touched: a multiplier on a caller's own AudioPlayer would stick to that instance. A custom sound
-takes the category and bus of the id it replaces. bedwars.SoundManager is hooked only when it is a
-real one; resolveSoundManager's stand-in forwards to AudioManager, and hooking it too would scale a
-listed sound twice.
+touched: a multiplier on a caller's own AudioPlayer would stick to that instance. A replacement
+takes the category and bus of the id it replaces, and with Sync Volume its level: acquireAudioPlayer
+starts a player at its asset's registered volume (0.5 without one) and setAudioPlayConfig multiplies
+volumeMultiplier in, so the multiplier is also scaled by the replaced id's registered volume over
+the replacement's. The game has no SoundManager any more, and resolveSoundManager's stand-in plays
+through AudioManager, so the script's own sounds change too.
 
 The projectile sounds are read from the metas the game's controllers use, so bow skins
 (projectileSourceOverrides) are covered: EQUIP_BOW, chargeBeginSound, reload.reloadSound,
-launchSound and launchOverlaySound, and with Mute impacts the impactSound of arrow projectiles.
-Their hitSounds, ARROW_HIT, HEADSHOT, every SWING sound and any id a meta holds outside its
-projectile source stay audible: throwables such as the banana peel launch with SWORD_SWING_1, and
-the other projectiles' impacts share FORTIFY_BLOCK, TNT_EXPLODE_1 and FIREBALL_EXPLODE with blocks
-and TNT. ]]
+launchSound and launchOverlaySound, and with Mute Arrow Landing the impactSound of arrow
+projectiles. Their hitSounds, ARROW_HIT, HEADSHOT, every SWING sound and any id a meta holds outside
+its projectile source stay audible: throwables such as the banana peel launch with SWORD_SWING_1,
+and the other projectiles' impacts share FORTIFY_BLOCK, TNT_EXPLODE_1 and FIREBALL_EXPLODE with
+blocks and TNT.
+
+A profile saved when Mute Projectile Sounds and Mute Arrow Landing were called Hit ding only and
+Mute impacts loads them under the new names, unless it already holds those, and turns on the hidden
+Toggles Renamed. The file keeps keys no option owns, so the old ones stay in it; once Toggles
+Renamed is saved they are not read again, or a toggle set back to its default, which is not written,
+would come back. ]]
 run(function()
 	if exec.skip('SoundChanger') then return end
+	local AUDIO_TYPES = {mp3 = true, ogg = true, wav = true, flac = true}
 	local soundChanger
-	local list
+	local soundList
+	local editing
+	local replaceWith
+	local assetId
 	local volume
+	local syncVolume
+	local recordList
+	local syncList
 	local hitOnly
 	local muteImpacts
-	local trackedSounds = {}
-	local customSounds = {}
-	local capturedRegistry = {}
+	local records = {}
+	local active = {}
 	local projectileSounds = {}
-	local old, oldRegister, oldAudio, audioMethod
-
-	local function soundMultiplier(id)
-		if hitOnly and hitOnly.enabled and projectileSounds[id] then
-			return 0
-		end
-		if trackedSounds[id] then
-			return (volume and volume.value or 100) / 100
-		end
-	end
+	local fileCache = {}
+	local fileChoices = {}
+	local shownChoices = {}
+	local diskFiles
+	local catalog
+	local editingName
+	local quiet = false
+	local oldAudio, audioMethod
 
 	local function addSounds(set, value)
 		if type(value) == 'string' then
@@ -24369,27 +24379,312 @@ run(function()
 		addSounds(projectileSounds, sounds.EQUIP_BOW)
 	end
 
-	local function updateVolumes()
-		local volMultiplier = (volume and volume.value or 100) / 100
-		for id, props in pairs(capturedRegistry) do
-			if type(props) == "table" then
-				if props._originalVolume == nil then
-					props._originalVolume = props.volume or props.Volume or 1
+	local function soundTable()
+		return type(bedwars.SoundList) == 'table' and bedwars.SoundList or {}
+	end
+
+	local function soundNames()
+		if catalog then return catalog end
+		local names = {}
+		for name, id in soundTable() do
+			if type(name) == 'string' and type(id) == 'string' and id ~= '' then
+				table.insert(names, name)
+			end
+		end
+		if #names > 0 then
+			catalog = names
+		end
+		return names
+	end
+
+	local function assetOf(name)
+		local id = soundTable()[name]
+		if type(id) == 'string' and id ~= '' then return id end
+		if name:match('^rbx%a*://') or name:match('^https?://') then return name end
+		return nil
+	end
+
+	local function clampVolume(value)
+		value = tonumber(value)
+		if not value or value ~= value then return 100 end
+		return math.clamp(value, 0, 200)
+	end
+
+	local function parseRecord(text, oldVolume)
+		if type(text) ~= 'string' then return nil, true end
+		text = text:match('^%s*(.-)%s*$')
+		if text == '' then return nil, true end
+		local name, with, level = text:match('^([^|]+)|(.*)|([^|]*)$')
+		if name then
+			return {name = name, with = with, volume = clampVolume(level)}, false
+		end
+		local sounds = soundTable()
+		local id, path = text:match('^(rbxassetid://%d+)/?(.*)$')
+		if id then
+			for other, asset in sounds do
+				if asset == id and type(other) == 'string' and (name == nil or other < name) then
+					name = other
 				end
-				if trackedSounds[id] then
-					props.volume = props._originalVolume * volMultiplier
-					props.Volume = props.volume
-				else
-					props.volume = props._originalVolume
-					props.Volume = props._originalVolume
+			end
+			name = name or id
+		else
+			name, path = text:match('^([^/]+)/(.*)$')
+			name = name or text
+			if sounds[name] == nil and sounds[name:upper()] ~= nil then
+				name = name:upper()
+			end
+		end
+		return {name = name, with = path or '', volume = clampVolume(oldVolume)}, true
+	end
+
+	local function recordOf(name)
+		for _, record in records do
+			if record.name == name then return record end
+		end
+		return nil
+	end
+
+	local function sameList(a, b)
+		if #a ~= #b then return false end
+		for index, value in a do
+			if b[index] ~= value then return false end
+		end
+		return true
+	end
+
+	local function offerChoices(dropdown, choices)
+		if sameList(choices, shownChoices[dropdown] or {}) then return end
+		shownChoices[dropdown] = choices
+		dropdown:setChoices(choices)
+	end
+
+	local function writeRecords()
+		local texts, synced = {}, {}
+		for _, record in records do
+			table.insert(texts, record.name..'|'..record.with..'|'..tostring(record.volume))
+			if record.sync then
+				table.insert(synced, record.name)
+			end
+		end
+		local changed = false
+		for _, pair in {{recordList, texts}, {syncList, synced}} do
+			local list, wanted = pair[1], pair[2]
+			if not (sameList(wanted, list.items) and sameList(wanted, list.active)) then
+				table.clear(list.items)
+				table.clear(list.active)
+				for _, text in wanted do
+					table.insert(list.items, text)
+					table.insert(list.active, text)
 				end
+				changed = true
+			end
+		end
+		if changed then
+			slinky:requestSave()
+		end
+	end
+
+	local function normalizedId(text)
+		text = tostring(text or ''):match('^%s*(.-)%s*$')
+		if text:match('^rbx%a*://') and not text:match('^rbxassetid://') then
+			return text
+		end
+		return 'rbxassetid://'..(text:match('%d+') or '')
+	end
+
+	local function idText(with)
+		return with:match('^rbxassetid://(%d*)$') or (with:match('^rbx%a*://') and with) or ''
+	end
+
+	local function displayOf(path)
+		return path:sub(1, 11) == 'pistonware/' and path:sub(12) or path
+	end
+
+	local function choiceOf(with)
+		if with == '' then return 'Original' end
+		if with:match('^rbx%a*://') then return 'Asset Id' end
+		return displayOf(with)
+	end
+
+	local function fileAsset(path)
+		if fileCache[path] == nil then
+			fileCache[path] = false
+			if type(assetfunction) == 'function' then
+				local ok, id = pcall(function()
+					return isfile(path) and assetfunction(path) or nil
+				end)
+				if ok and type(id) == 'string' and id:match('^rbx%a*://') then
+					fileCache[path] = id
+				end
+			end
+		end
+		return fileCache[path] or nil
+	end
+
+	local function replacementOf(with)
+		if with == '' then return nil end
+		if with:match('^rbxassetid://') then
+			return with:match('^rbxassetid://%d+$') and with or nil
+		end
+		if with:match('^rbx%a*://') then return with end
+		return fileAsset(with)
+	end
+
+	local function rebuild()
+		table.clear(active)
+		if not soundChanger.enabled then return end
+		for _, record in records do
+			local asset = assetOf(record.name)
+			if asset then
+				local change = active[asset] or {}
+				change.mult = record.volume / 100
+				local replacement = replacementOf(record.with)
+				if replacement then
+					change.with = replacement
+					change.sync = record.sync == true
+				end
+				active[asset] = change
+			end
+		end
+		for asset, change in active do
+			if change.mult == 1 and not change.with then
+				active[asset] = nil
 			end
 		end
 	end
 
+	local function refreshFiles(record, rescan)
+		if rescan then
+			diskFiles = {}
+			if type(assetfunction) == 'function' and type(listfiles) == 'function' then
+				for _, folder in {'pistonware', 'pistonware/sounds'} do
+					local ok, paths = pcall(function()
+						return isfolder(folder) and listfiles(folder) or {}
+					end)
+					for _, path in ok and type(paths) == 'table' and paths or {} do
+						local name = tostring(path):gsub('\\', '/'):match('[^/]+$')
+						local extension = name and name:match('%.([^.]+)$')
+						if extension and AUDIO_TYPES[extension:lower()] then
+							local file = folder..'/'..name
+							local shown = displayOf(file)
+							if diskFiles[shown] == nil then
+								diskFiles[shown] = file
+							end
+						end
+					end
+				end
+			end
+		end
+		local found = {}
+		table.clear(fileChoices)
+		for shown, file in diskFiles or {} do
+			fileChoices[shown] = file
+			table.insert(found, shown)
+		end
+		local own = record and choiceOf(record.with)
+		if own and own ~= 'Original' and own ~= 'Asset Id' and fileChoices[own] == nil then
+			fileChoices[own] = record.with
+			table.insert(found, own)
+		end
+		table.sort(found)
+		local choices = {'Original'}
+		for _, shown in found do
+			table.insert(choices, shown)
+		end
+		table.insert(choices, 'Asset Id')
+		offerChoices(replaceWith, choices)
+	end
+
+	local function showEditing()
+		local names = {}
+		for _, record in records do
+			table.insert(names, record.name)
+		end
+		if not (editingName and table.find(names, editingName)) then
+			editingName = names[1]
+		end
+		local record = editingName and recordOf(editingName) or nil
+		offerChoices(editing, names)
+		if record and editing.value ~= record.name then
+			editing:set(record.name)
+		end
+		refreshFiles(record)
+		local choice = record and choiceOf(record.with) or 'Original'
+		if replaceWith.value ~= choice then
+			replaceWith:set(choice)
+		end
+		local text = record and idText(record.with) or ''
+		if assetId.value ~= text then
+			assetId:set(text)
+		end
+		if record then
+			volume:set(record.volume)
+			if syncVolume.enabled ~= (record.sync == true) then
+				syncVolume:flip()
+			end
+		end
+		editing.row.Visible = record ~= nil
+		replaceWith.row.Visible = record ~= nil
+		assetId.row.Visible = record ~= nil and replaceWith.value == 'Asset Id'
+		volume.row.Visible = record ~= nil
+		syncVolume.row.Visible = record ~= nil and record.with ~= ''
+	end
+
+	local function quietly(fn, ...)
+		local was = quiet
+		quiet = true
+		local ok, err = pcall(fn, ...)
+		quiet = was
+		if not ok then error(err, 0) end
+	end
+
+	local function commit()
+		writeRecords()
+		rebuild()
+	end
+
+	local function sync(data)
+		local entry = type(data) == 'table' and data or {}
+		local oldVolume = entry[slinky:optionKey(soundChanger, 'Volume')]
+		local picked = entry[slinky:optionKey(soundChanger, 'Editing')]
+		local rewrite = #recordList.items ~= #recordList.active
+		records = {}
+		for _, text in recordList.active do
+			local record, converted = parseRecord(text, oldVolume)
+			if record and not recordOf(record.name) then
+				table.insert(records, record)
+			else
+				rewrite = true
+			end
+			rewrite = rewrite or converted
+		end
+		local synced = {}
+		for _, name in syncList.active do
+			synced[name] = true
+		end
+		for _, record in records do
+			record.sync = synced[record.name] == true
+		end
+		if rewrite then
+			writeRecords()
+		end
+		local names = {}
+		for _, record in records do
+			table.insert(names, record.name)
+		end
+		soundList:load(names)
+		editingName = type(picked) == 'string' and picked or nil
+		showEditing()
+		rebuild()
+	end
+
 	local function audioHook(self, asset, config, ...)
-		local mult = type(asset) == 'string' and soundMultiplier(asset)
-		if not mult then
+		local change, muted
+		if type(asset) == 'string' then
+			change = active[asset]
+			muted = hitOnly and hitOnly.enabled and projectileSounds[asset]
+		end
+		if not (change or muted) then
 			return oldAudio(self, asset, config, ...)
 		end
 		local props = {}
@@ -24398,24 +24693,42 @@ run(function()
 				props[k] = v
 			end
 		end
-		props.volumeMultiplier = (props.volumeMultiplier or 1) * mult
-		local custom = customSounds[asset]
-		if custom then
-			local base = type(self.audioAssetConfigs) == 'table' and self.audioAssetConfigs[asset]
+		local mult = muted and 0 or change.mult
+		if change and change.with then
+			local configs = type(self.audioAssetConfigs) == 'table' and self.audioAssetConfigs or {}
+			local base = configs[asset]
 			if type(base) == 'table' then
 				if props.category == nil then props.category = base.category end
 				if props.bus == nil then props.bus = base.bus end
 			end
-			asset = custom
+			if change.sync then
+				local replaced = configs[change.with]
+				local from = type(base) == 'table' and type(base.volume) == 'number' and base.volume or 0.5
+				local to = type(replaced) == 'table' and type(replaced.volume) == 'number' and replaced.volume or 0.5
+				if to > 0 then
+					mult *= from / to
+				end
+			end
+			asset = change.with
 		end
+		props.volumeMultiplier = (props.volumeMultiplier or 1) * mult
 		return oldAudio(self, asset, props, ...)
+	end
+
+	local function unhookAudio()
+		if oldAudio then
+			bedwars.AudioManager[audioMethod] = oldAudio
+			oldAudio, audioMethod = nil, nil
+		end
 	end
 
 	soundChanger = legit:module('SoundChanger', {
 		tab = 'Utility',
 		toggled = function(on)
 			if on then
+				table.clear(fileCache)
 				buildProjectileSounds()
+				rebuild()
 
 				local audio = bedwars.AudioManager
 				audioMethod = type(audio) == 'table' and (
@@ -24426,122 +24739,80 @@ run(function()
 					oldAudio = audio[audioMethod]
 					audio[audioMethod] = audioHook
 				end
-
-				if bedwars.SoundManager.routesToAudioManager ~= true then
-					old = bedwars.SoundManager.playSound
-					bedwars.SoundManager.playSound = function(self, id, ...)
-						local mult = soundMultiplier(id)
-						if not mult then
-							return old(self, id, ...)
-						end
-						local args = {...}
-						for i, v in ipairs(args) do
-							if type(v) == "table" then
-								local newProps = {}
-								for k, val in pairs(v) do newProps[k] = val end
-								local baseVol = newProps.volume or newProps.Volume or 1
-								newProps.volume = baseVol * mult
-								newProps.Volume = newProps.volume
-								args[i] = newProps
-							end
-						end
-
-						local result = old(self, customSounds[id] or id, table.unpack(args))
-
-						if result and typeof(result) == "Instance" and result:IsA("Sound") then
-							result.Volume = result.Volume * mult
-						end
-
-						return result
-					end
-
-					oldRegister = bedwars.SoundManager.registerSound
-					if oldRegister then
-						bedwars.SoundManager.registerSound = function(self, id, props)
-							capturedRegistry[id] = props
-							if type(props) == "table" then
-								if props._originalVolume == nil then
-									props._originalVolume = props.volume or props.Volume or 1
-								end
-								if trackedSounds[id] then
-									local volMultiplier = (volume and volume.value or 100) / 100
-									props.volume = props._originalVolume * volMultiplier
-									props.Volume = props.volume
-								end
-							end
-							return oldRegister(self, id, props)
-						end
-					end
-
-					if type(bedwars.SoundManager) == "table" then
-						for k, v in pairs(bedwars.SoundManager) do
-							if type(v) == "table" then
-								for rk, rv in pairs(v) do
-									if type(rk) == "string" and rk:find("rbxassetid://") and type(rv) == "table" then
-										if not capturedRegistry[rk] then
-											capturedRegistry[rk] = rv
-										end
-									end
-								end
-							end
-						end
-					end
-				end
-
-				updateVolumes()
+				soundChanger:clean(unhookAudio)
 			else
-				if oldAudio then
-					bedwars.AudioManager[audioMethod] = oldAudio
-					oldAudio, audioMethod = nil, nil
-				end
-				if old then
-					bedwars.SoundManager.playSound = old
-					old = nil
-				end
-				if oldRegister then
-					bedwars.SoundManager.registerSound = oldRegister
-					oldRegister = nil
-				end
-
-				for id, props in pairs(capturedRegistry) do
-					if type(props) == "table" and props._originalVolume ~= nil then
-						props.volume = props._originalVolume
-						props.Volume = props._originalVolume
-					end
-				end
+				unhookAudio()
+				table.clear(active)
 			end
 		end,
-		about = 'Replaces game sounds and changes how loud they are.\nCan also mute bow sounds apart from the hit ding.'
+		about = 'Replaces game sounds and changes how loud they are.\nPut your own audio files in pistonware/sounds.'
 	})
 
-	list = soundChanger:list('Sounds', {
-		placeholder = '(EQUIP_DEFAULT or EQUIP_DEFAULT/custom.mp3)',
+	soundList = soundChanger:itemList('Sound List', {
+		label = 'Sounds',
+		title = 'Search sound',
+		items = soundNames,
+		colors = false,
 		changed = function()
-			table.clear(trackedSounds)
-			table.clear(customSounds)
-			local soundTable = bedwars.SoundList or bedwars.GameSound or bedwars.Sounds or {}
-			for _, entry in ipairs(list.active) do
-				entry = entry:match('^%s*(.-)%s*$')
-				local id, path = entry:match('^(rbxassetid://%d+)/?(.*)$')
-				if not id then
-					local name
-					name, path = entry:match('^([^/]+)/(.*)$')
-					name = name or entry
-					id = soundTable[name] or soundTable[name:upper()]
+			if quiet then return end
+			local kept, added = {}, nil
+			for _, name in soundList.items do
+				local record = recordOf(name)
+				if not record then
+					record = {name = name, with = '', volume = 100, sync = true}
+					added = name
 				end
-
-				if id then
-					trackedSounds[id] = true
-					if path and path ~= "" then
-						local custom = path:find('rbxasset') and path or isfile(path) and assetfunction(path) or nil
-						if custom then
-							customSounds[id] = custom
-						end
-					end
-				end
+				table.insert(kept, record)
 			end
-			updateVolumes()
-		end
+			records = kept
+			editingName = added or editingName
+			commit()
+			quietly(showEditing)
+		end,
+		about = 'The game sounds you change.'
+	})
+
+	editing = soundChanger:dropdown('Editing', {
+		choices = {},
+		changed = function(value, isClick)
+			if not isClick then return end
+			editingName = value
+			quietly(showEditing)
+		end,
+		about = 'Which of your sounds the options below change.'
+	})
+
+	replaceWith = soundChanger:dropdown('Replace With', {
+		choices = {'Original', 'Asset Id'},
+		changed = function(value, isClick)
+			if not isClick then return end
+			local record = editingName and recordOf(editingName)
+			if not record then return end
+			if value == 'Original' then
+				record.with = ''
+			elseif value == 'Asset Id' then
+				record.with = normalizedId(assetId.value)
+			else
+				record.with = fileChoices[value] or record.with
+			end
+			assetId.row.Visible = value == 'Asset Id'
+			syncVolume.row.Visible = value ~= 'Original'
+			commit()
+		end,
+		about = 'Plays an audio file from pistonware/sounds or a Roblox asset id instead.'
+	})
+
+	assetId = soundChanger:textbox('Asset Id', {
+		placeholder = 'sound id (roblox)',
+		sub = true,
+		changed = function()
+			if quiet then return end
+			local record = editingName and recordOf(editingName)
+			if not (record and replaceWith.value == 'Asset Id') then return end
+			record.with = normalizedId(assetId.value)
+			commit()
+		end,
+		about = 'The Roblox asset id to play.'
 	})
 
 	volume = soundChanger:slider('Volume', {
@@ -24549,33 +24820,116 @@ run(function()
 		max = 200,
 		default = 100,
 		suffix = function(val) return '%' end,
-		changed = function()
-			updateVolumes()
-		end
+		changed = function(value)
+			if quiet then return end
+			local record = editingName and recordOf(editingName)
+			if not record then return end
+			record.volume = clampVolume(value)
+			commit()
+		end,
+		about = 'How loud this sound plays.'
 	})
 
-	hitOnly = soundChanger:toggle('Hit ding only', {
+	syncVolume = soundChanger:toggle('Sync Volume', {
+		default = true,
+		sub = true,
+		changed = function(callback)
+			if quiet then return end
+			local record = editingName and recordOf(editingName)
+			if not record then return end
+			record.sync = callback == true
+			commit()
+		end,
+		about = 'Plays your sound as loud as the game plays the one it replaces.'
+	})
+
+	recordList = soundChanger:list('Sounds', {
+		visible = false
+	})
+
+	syncList = soundChanger:list('Synced Sounds', {
+		visible = false
+	})
+
+	hitOnly = soundChanger:toggle('Mute Projectile Sounds', {
 		changed = function(callback)
 			if muteImpacts and muteImpacts.row then
 				muteImpacts.row.Visible = callback
 			end
 			buildProjectileSounds()
 		end,
-		about = 'Mutes every projectile switch, draw, reload and fire sound (skins included)\nand keeps the ding and headshot sound when your shot lands.'
+		about = 'Mutes the sounds of switching to, drawing, reloading and shooting projectiles.\nHit sounds still play.'
 	})
 
-	muteImpacts = soundChanger:toggle('Mute impacts', {
+	muteImpacts = soundChanger:toggle('Mute Arrow Landing', {
 		default = true,
 		visible = false,
 		sub = true,
 		changed = function()
 			buildProjectileSounds()
 		end,
-		about = 'Also mutes the thud where an arrow lands.'
+		about = 'Also mutes the thud when an arrow lands.'
 	})
 	if muteImpacts.row then
 		muteImpacts.row.Visible = hitOnly.enabled
 	end
+
+	soundChanger:toggle('Toggles Renamed', {visible = false})
+	local renamed = {
+		['Hit ding only'] = 'Mute Projectile Sounds',
+		['Mute impacts'] = 'Mute Arrow Landing'
+	}
+	local loadModule = soundChanger.load
+	soundChanger.load = function(self, data, ...)
+		if type(data) == 'table' then
+			local marker = slinky:optionKey(self, 'Toggles Renamed')
+			local carry = data[marker] ~= true
+			local moved
+			for old, new in renamed do
+				local oldKey = slinky:optionKey(self, old)
+				if data[oldKey] ~= nil then
+					moved = moved or table.clone(data)
+					local key = slinky:optionKey(self, new)
+					if carry then
+						if moved[key] == nil then
+							moved[key] = data[oldKey]
+						end
+						moved[marker] = true
+					end
+					moved[oldKey] = nil
+				end
+			end
+			data = moved or data
+		end
+		local was = quiet
+		quiet = true
+		local ok, err = pcall(loadModule, self, data, ...)
+		local synced, failure = pcall(sync, data)
+		quiet = was
+		if not ok then error(err, 0) end
+		if not synced then error(failure, 0) end
+	end
+
+	if type(assetfunction) == 'function' and type(listfiles) == 'function' then
+		pcall(function()
+			if not isfolder('pistonware/sounds') then
+				makefolder('pistonware/sounds')
+			end
+		end)
+	end
+
+	local opener = replaceWith.row and replaceWith.row:FindFirstChild('Value', true)
+	if opener and opener:IsA('GuiButton') then
+		slinky:clean(opener.MouseButton1Down:Connect(function()
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+			quietly(refreshFiles, editingName and recordOf(editingName) or nil, true)
+		end))
+	else
+		quietly(refreshFiles, nil, true)
+	end
+	quietly(showEditing)
 end)
 	
 --[[ UI Cleanup
@@ -25813,6 +26167,8 @@ shared.bedwars = {
 	_baseGetSpeed       = _baseGetSpeed,
 	namecallGuard       = namecallGuard,
 	fpsHooks            = fpsHooks,
+	hideGameNametags    = hideGameNametags,
+	showGameNametags    = showGameNametags,
 	exec                = exec,
 }
 

@@ -9311,8 +9311,8 @@ end)
 Hangs a cape on your back that swings with your speed, showing the Pistonware piston, your own image
 or a .webm video. It is hidden in first person.
 
-The cape hangs off the camera, not the character, so FpsBoostPlus' Clean Self check (a descendant of
-lplr.Character) never covers it; the PistonwareSelf attribute opts it out of that and of No Decals,
+The cape hangs off the camera, not the character, so a check for descendants of lplr.Character
+never covers it; the PistonwareSelf attribute marks it as yours for anything that strips the world,
 and anything else the script parents into the world can set it the same way. generation stops a loop
 left from a quick off and on. ]]
 run(function()
