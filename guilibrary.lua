@@ -9180,8 +9180,10 @@ measured at its drawn size, TextSize times the scale floored as Roblox draws it 
 is 28.8, drawn at 28). A line is 1 em plus the padding: Slinky's lines are 26 px apart for 24 px
 text at 1080p, Text size 1.2 with Padding Y 1. The em is used, not the TextSize, which is the face's
 line height. The baseline sits at the row's middle plus 0.273 em (half Inter's x-height, 1118 of
-2048), and Roblox draws it 0.8006 of the drawn size below a label's top (Inter's ascender over its
-line height, 1984 of 2478). The screen-edge side gets one unit more padding: Slinky's text sits 4.3
+2048), and Roblox draws it 0.8006 of the drawn size (Inter's ascender over its line height, 1984 of
+2478) plus 2.2 screen px below a label's top: measured in game 2026-11-29 at sizes 12 to 100, the
+extra is 2 to 2.8 px at every size and scale. Without it the text sat 2.5 px low and the row cut off
+g, j, p and y. The screen-edge side gets one unit more padding: Slinky's text sits 4.3
 px from the screen edge at 1080p. A four-per-em space separates name and detail, Slinky's 4 px gap
 at 16 px text. Only a line's bottom corner on the open side is rounded, as far as it sticks out past
 the line under it and no further than the radius, the last line fully; one fill per line overhangs
@@ -9888,7 +9890,7 @@ function build.modOverlay()
 			local _, boxHeight, boxPixels = pixelHeight(theme.OverlayEm + padY * 2)
 			local baselinePx = math.floor(boxPixels / 2 + 0.273 * theme.OverlayEm * px + 0.5)
 			local textX = isRight and padX or padX + 1
-			local textY = math.floor((baselinePx - 0.8006 * drawnSize) / px + 0.5)
+			local textY = math.floor((baselinePx - 0.8006 * drawnSize - 2.2) / px + 0.5)
 			local detailsHex = hexOf(Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
 			local fontFace = fontOption.value
 			local animate = animations.enabled
