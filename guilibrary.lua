@@ -361,6 +361,48 @@ local function loadJson(path)
 	return success and type(data) == 'table' and data or nil
 end
 
+--[[ The GUI Theme presets (the option's own seven; the orange, 2, is the default) and the GUI Theme
+entry settings.json holds: {preset = n}, or the colour in r, g and b from 0 to 1, with rainbow when
+it cycles. It is one setting for every place, in the Settings pane. The accent starts on it here and
+the GUI Theme option loads it as soon as it exists, so nothing is drawn in the orange first and
+repainted when the profile loads, which in BedWars waits for the game script. The loader reads the
+same entry for its console (savedGuiColor). Without one the accent stays the orange. ]]
+local ACCENT_PRESETS = {
+	Color3.fromRGB(250, 50, 56),
+	Color3.fromRGB(243, 93, 18),
+	Color3.fromRGB(252, 179, 22),
+	Color3.fromRGB(5, 133, 104),
+	Color3.fromRGB(47, 122, 229),
+	Color3.fromRGB(126, 84, 217),
+	Color3.fromRGB(232, 96, 152)
+}
+
+local function savedAccentEntry()
+	local ok, entry = pcall(function()
+		local path = 'pistonware/profiles/settings.json'
+		if not isfile(path) then return nil end
+		local saved = loadJson(path)
+		local panes = saved and saved.settings
+		local pane = type(panes) == 'table' and panes.settings
+		local theme = type(pane) == 'table' and pane.gui_theme
+		return type(theme) == 'table' and theme or nil
+	end)
+	return ok and entry or nil
+end
+
+do
+	local entry = savedAccentEntry()
+	local color
+	if entry and isFiniteNumber(entry.r) and isFiniteNumber(entry.g) and isFiniteNumber(entry.b) then
+		color = Color3.new(math.clamp(entry.r, 0, 1), math.clamp(entry.g, 0, 1), math.clamp(entry.b, 0, 1))
+	elseif entry and isFiniteNumber(entry.preset) then
+		color = ACCENT_PRESETS[entry.preset] or ACCENT_PRESETS[2]
+	end
+	if color then
+		slinky.accent.hue, slinky.accent.sat, slinky.accent.value = color:ToHSV()
+	end
+end
+
 --[[
 	Encode and write, reporting rather than throwing.
 
@@ -8751,13 +8793,18 @@ function build.settings()
 	
 	--[[ The accent. Every change of it comes through changed, the rainbow's steps and a profile's
 	load among them, so slinky:followAccent's paints are handed it here (paintAccent paces them
-	while the rainbow runs) before the menu repaints. ]]
+	while the rainbow runs) before the menu repaints. The saved GUI Theme is loaded into it straight
+	away (savedAccentEntry), as the accent before it already was, instead of with the profile. ]]
 	slinky.accent = slinky.categories.Main.settings:guiSlider('GUI Theme', {
 		changed = function(h, s, v)
 			paintAccent(h, s, v)
 			slinky:recolor(h, s, v, true)
 		end
 	})
+	local savedTheme = savedAccentEntry()
+	if savedTheme then
+		pcall(slinky.accent.load, slinky.accent, savedTheme)
+	end
 	
 	slinky.menuBind = slinky.categories.Main.settings:keybind('Rebind GUI', {
 		default = {'RightShift'},
