@@ -6932,9 +6932,9 @@ function build.lists()
 		and 1.8x on a flag set. Base64 rather than the raw bytes because the packed form is
 		binary, and a clipboard round trip through a TextBox is not binary-safe.
 
-		Reading stays permissive: anything that is not marked with the prefix is treated as plain
-		JSON, so an older export, a hand-written config and a flag set copied out of any other
-		tool all still work. Only writing changed.
+		Every export is packed. The Import profile box takes only a packed code and says so in
+		plain words when it is handed anything else; Add FFlags still reads plain JSON as well, so
+		a flag set copied out of any other tool works there.
 	]]
 	local PACK_PREFIX = 'PW1|'
 	local B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -7119,15 +7119,15 @@ function build.lists()
 		return table.concat(out)
 	end
 
-	--[[ Packs an export as PACK_PREFIX and the base64 of lzwPack. The plain JSON is returned when
-	packing fails or comes out no shorter, which it does on anything small: base64 adds a third, and
-	a small set gives the dictionary nothing to find. ]]
+	--[[ Packs an export as PACK_PREFIX and the base64 of lzwPack, always: the Import profile box
+	takes nothing else, so even a small export that packs longer than its JSON is packed. The plain
+	JSON is returned only when packing fails. ]]
 	local function packExport(text)
 		local ok, packed = pcall(function()
 			return PACK_PREFIX..base64Encode(lzwPack(text))
 		end)
 
-		if not (ok and type(packed) == 'string' and packed ~= '') or #packed >= #text then
+		if not (ok and type(packed) == 'string' and packed ~= '') then
 			return text
 		end
 
@@ -7240,26 +7240,32 @@ function build.lists()
 	-- Assigned below; importProfile is its own Function, so the two cannot be declared together.
 	local profileimportbox
 
-	--[[ Reads an exported profile or a bare profile file from the Import profile box, the clipboard, or
-	importprofile.txt (then import.txt) in EXPORT_FOLDER, and returns the payload and its exported
-	name, or nil after saying why. A third result marks a part of a profile: 'place' for one place's
+	--[[ Reads a profile code (PACK_PREFIX, then the packed export) from the Import profile box, the
+	clipboard, or importprofile.txt (then import.txt) in EXPORT_FOLDER, and returns the payload and its
+	exported name, or nil after saying why in a notification. Plain JSON is turned away. A third result marks a part of a profile: 'place' for one place's
 	old-format file, 'options' for the options alone of an export made in another game, whose on/off
 	would switch modules on here.
 
 	An FFlags export is filed through profilescategory.importFlags when takeFlags is set; a profile
 	card cannot take one. An old-format payload (it has Modules) is converted the way the files on
-	disk are. JSON that is not entries carrying __on or __lobby, such as a list of FFlags, is turned
-	away. An export without a Place is taken as this place's. ]]
+	disk are. A payload that is not entries carrying __on or __lobby is turned away. An export
+	without a Place is taken as this place's. ]]
 	local function readProfileImport(takeFlags)
 		local blob = readImport(profileimportbox, EXPORT_FOLDER..'/importprofile.txt')
 		if not blob then
-			slinky:notify('Pistonware', 'Nothing to import -- paste a profile into the Import profile box, or copy one to your clipboard.', 10, 'alert')
+			slinky:notify('Pistonware', 'Nothing to import. Paste a profile code into the Import profile box first.', 10, 'alert')
+			return nil
+		end
+
+		blob = blob:gsub('^%s+', ''):gsub('%s+$', '')
+		if blob:sub(1, #PACK_PREFIX) ~= PACK_PREFIX then
+			slinky:notify('Pistonware', 'That is not a profile code. Profile codes start with PW1| and come from the Export profile button.', 10, 'alert')
 			return nil
 		end
 
 		local decoded = decodeImport(blob)
 		if not decoded then
-			slinky:notify('Pistonware', 'That does not look like a profile (it is not readable JSON).', 10, 'alert')
+			slinky:notify('Pistonware', 'That profile code is cut off or damaged. Copy the whole code again and paste it.', 10, 'alert')
 			return nil
 		end
 
@@ -7267,7 +7273,7 @@ function build.lists()
 			if takeFlags and profilescategory.importFlags then
 				profilescategory.importFlags(decoded)
 			else
-				slinky:notify('Pistonware', 'That is an FFlags export, not a profile. Paste it into the Import profile box below, or into Add FFlags in the FFlags tab.', 10, 'alert')
+				slinky:notify('Pistonware', 'That is an FFlags code, not a profile. Paste it into the Import profile box or into Add FFlags.', 10, 'alert')
 			end
 			return nil
 		end
@@ -7300,7 +7306,7 @@ function build.lists()
 			entries = entries or entry.__on ~= nil or entry.__lobby ~= nil
 		end
 		if not entries then
-			slinky:notify('Pistonware', 'That JSON is not a pistonware profile. A list of FFlags goes into Add FFlags in the FFlags tab.', 10, 'alert')
+			slinky:notify('Pistonware', 'That code is not a Pistonware profile.', 10, 'alert')
 			return nil
 		end
 		if not store.sameFile(place, slinky.place) then
@@ -7402,6 +7408,8 @@ function build.lists()
 		import = importInto,
 		folder = copyFolder
 	}
+	-- How a test packs an export by hand into a code the Import profile box takes.
+	profilescategory.packCode = packExport
 
 	profilescategory.inline:divider('Share profiles')
 
@@ -7417,35 +7425,64 @@ function build.lists()
 	profileimportbox = profilescategory.inline:textbox('Import profile', {
 		sub = true,
 		order = 1001,
-		placeholder = 'Paste an exported profile',
+		placeholder = 'Paste a profile code (PW1|...)',
 		transient = true,
 		changed = function(enter)
 			if enter then
 				importProfile()
 			end
 		end,
-		about = 'Paste a profile here and press Enter, or use the button below'
+		about = 'Paste a profile code from Export profile and press Enter'
+	})
+
+	--[[ Deletes the current profile's file and its old-format files (store.dropOld) with saving switched
+	off, after a confirmation, and reloads through the loader, which re-runs the key gate. A developer
+	build runs loaderdev.lua from disk and is never fetched from GitHub. The Profiles page's button and
+	Settings > General's both call it. ]]
+	function profilescategory.resetCurrent()
+		ui.confirm("Reset the '"..slinky.profile.."' profile to the defaults? This reloads Pistonware.", function()
+			slinky.save = function() end
+			if isfile(store.path(slinky.profile)) and delfile then
+				delfile(store.path(slinky.profile))
+			end
+			store.dropOld(slinky.profile)
+
+			shared.slinkyreload = true
+			if shared.PistonwareDeveloper and isfile('pistonware/loaderdev.lua') then
+				runChunk(readfile('pistonware/loaderdev.lua'), 'loader')
+			else
+				runChunk(pistonwareHttpGet('https://raw.githubusercontent.com/themagicpiston/pistonware/main/loader.lua', true), 'loader')
+			end
+		end, 'Reset')
+	end
+
+	profilescategory.inline:button('Reset Current Profile', {
+		sub = true,
+		order = 1004,
+		clicked = function()
+			profilescategory.resetCurrent()
+		end,
+		about = 'Clears the profile you are on back to the default settings'
 	})
 
 	profilescategory.inline:button('Import pasted profile', {
 		sub = true,
 		order = 1002,
 		clicked = importProfile,
-		about = 'Imports what is in the box above, falling back to your clipboard or '..EXPORT_FOLDER..'/import.txt'
+		about = 'Imports the profile code in the box above, or the one on your clipboard'
 	})
 
 	--[[
 		FFlags
 
 		Fast flags are Roblox's own client switches, and it is the executor that sets them --
-		pistonware never can on its own. What this tab owns is the LIST: one named set of flags
+		pistonware never can on its own. What this list owns is the SETS: one named set of flags
 		per file in pistonware/fflags, of which exactly one is current.
 
-		Built on the same list shape as the Profiles tab (Swap = true, see CategoryList), so the
-		rows are identical to look at and to use: type a name to add one, click a row to make it
-		current, the current one wears the GUI colour, the dots menu removes it, and the keybind
-		on the row swaps to it without opening the GUI. What selecting MEANS is the only
-		difference -- a profile swap loads a config, this writes flags into the client.
+		Drawn as the profiles are, on the Profiles page under them (cards, see CategoryList): a card
+		per set with its bind, its flag count and the apply, add, folder and delete icons, the
+		current one outlined in the GUI colour, and a CREATE NEW card. What selecting MEANS is the
+		only difference -- a profile swap loads a config, this writes flags into the client.
 
 		A new entry starts as an empty set. It gets filled in either by importing one or by
 		editing pistonware/fflags/<name>.txt by hand, which is why Apply exists as a button as
@@ -7463,17 +7500,35 @@ function build.lists()
 	local selectedFFlag = 'default'
 	local applyFFlags
 
-	--[[ The FFlags tab's list of flag profiles, each a file in FFLAG_FOLDER. Selecting a row applies it,
+	--[[ The FFlags list of flag profiles, each a file in FFLAG_FOLDER. Selecting a row applies it,
 	as a profile click loads its config, but restoring the saved selection at inject writes no
 	flags. Removing a row deletes its file and falls back to default, stopping an apply still
 	writing it. Every row gets a file, made when the list changes or the pane opens, and the default
 	row is created only when the pane opens, as the list is not boot-critical. The file calls are
 	under pcall: an executor without them would take the load down. ]]
 	fflags = slinky:categoryList('FFlags', {
-		tab = 'FFlags',
+		cards = 6,
 		size = UDim2.fromOffset(15, 14),
-		placeholder = 'Type name',
+		placeholder = 'Type a name, then Enter',
 		swap = true,
+		noun = 'FFlags profile',
+		createText = 'CREATE NEW FFLAGS PROFILE',
+		loadTip = 'Click to apply',
+		loadPrompt = function(display)
+			return "Apply the FFlags profile '"..display.."'?"
+		end,
+		importTip = 'Click to add pasted flags',
+		tooLong = 'That is too long for a name. To add flags, paste them into the Add FFlags box below.',
+		subtitle = function(name)
+			local ok, data = pcall(loadJson, FFLAG_FOLDER..'/'..name..'.txt')
+			local count = 0
+			if ok and type(data) == 'table' then
+				for flag in data do
+					count += type(flag) == 'string' and 1 or 0
+				end
+			end
+			return count > 0 and count..' flag'..(count == 1 and '' or 's')..'.' or 'No flags yet.'
+		end,
 		current = function()
 			return selectedFFlag
 		end,
@@ -7978,18 +8033,22 @@ function build.lists()
 		end)
 	end
 
-	local function exportFFlags()
-		local flags = selectedFlags()
+	--[[ Copies a flag profile (the selected one by default) as a code to the clipboard and to
+	EXPORT_FOLDER/fflags-<name>.txt. ]]
+	local function exportFFlags(name)
+		name = type(name) == 'string' and name or selectedFFlag
+		local data = loadJson(fflagPath(name))
+		local flags = type(data) == 'table' and data or {}
 		local count = countFlags(flags)
 		if count <= 0 then
-			slinky:notify('Pistonware', 'Nothing to export -- '..selectedFFlag..' has no flags in it.', 10, 'alert')
+			slinky:notify('Pistonware', 'Nothing to export -- '..name..' has no flags in it.', 10, 'alert')
 			return
 		end
 
 		local suc, blob = pcall(httpService.JSONEncode, httpService, {
 			Pistonware = 'fflags',
 			Version = 1,
-			Name = selectedFFlag,
+			Name = name,
 			Data = flags
 		})
 		if not suc then
@@ -7998,10 +8057,10 @@ function build.lists()
 		end
 
 		blob = packExport(blob)
-		local filename = 'fflags-'..(sanitizeName(selectedFFlag) or 'export')
+		local filename = 'fflags-'..(sanitizeName(name) or 'export')
 		local wrote = writeExport(filename, blob)
 		if setClipboard(blob) then
-			slinky:notify('Pistonware', 'Copied '..count..' flag'..(count == 1 and '' or 's')..' from <font color="'..ui.hex(theme.Accent())..'">'..selectedFFlag..'</font> to your clipboard'..(wrote and ' and to '..EXPORT_FOLDER..'/'..filename..'.txt.' or '.'), 10)
+			slinky:notify('Pistonware', 'Copied '..count..' flag'..(count == 1 and '' or 's')..' from <font color="'..ui.hex(theme.Accent())..'">'..name..'</font> to your clipboard'..(wrote and ' and to '..EXPORT_FOLDER..'/'..filename..'.txt.' or '.'), 10)
 		elseif wrote then
 			slinky:notify('Pistonware', 'Your executor has no clipboard access, so '..count..' flags were written to '..EXPORT_FOLDER..'/'..filename..'.txt instead.', 10)
 		else
@@ -8030,6 +8089,8 @@ function build.lists()
 		end
 		if not existed then
 			fflags:change(name)
+		else
+			fflags:change()
 		end
 		if profileimportbox then
 			profileimportbox:set('')
@@ -8040,31 +8101,33 @@ function build.lists()
 			slinky:notify('Pistonware', 'Replaced the FFlags profile '..label..' with the '..count..' flag'..(count == 1 and '' or 's')..' you pasted.', 10)
 			return
 		end
-		slinky:notify('Pistonware', (existed and 'Replaced' or 'Imported')..' the FFlags profile '..label..' ('..count..' flag'..(count == 1 and '' or 's')..'). Click it in the FFlags tab to apply it.', 10)
+		slinky:notify('Pistonware', (existed and 'Replaced' or 'Imported')..' the FFlags profile '..label..' ('..count..' flag'..(count == 1 and '' or 's')..'). Apply it from its card under FFlags.', 10)
 	end
 
 	local fflagimportbox
 
-	--[[ Adds a pasted FFlag set to the selected FFlags profile and applies it, with one notification for
-	the whole thing. A bare flag map is accepted as well as the envelope, as other fast-flag tools
-	hand out that shape; the envelope's name is ignored, since the selected row is the destination.
-	The flags are merged over the set, a flag in both taking the pasted value, and added and changed
-	are counted apart. The apply is handed the merged set instead of reading the file back. ]]
-	local function importFFlags()
+	--[[ Adds a pasted FFlag set to a FFlags profile (the selected one, or the card's whose add icon was
+	clicked), with one notification for the whole thing; into the selected one it is applied as well.
+	A bare flag map is accepted as well as the code, as other fast-flag tools hand out that shape; the
+	code's name is ignored, since the profile chosen is the destination. The flags are merged over the
+	set, a flag in both taking the pasted value, and added and changed are counted apart. The apply is
+	handed the merged set instead of reading the file back. ]]
+	local function importFFlags(target)
+		target = type(target) == 'string' and target or selectedFFlag
 		local blob = readImport(fflagimportbox, FFLAG_FOLDER..'/import.txt')
 		if not blob then
-			slinky:notify('Pistonware', 'Nothing to add -- paste an FFlag set into the box above, or copy one to your clipboard.', 10, 'alert')
+			slinky:notify('Pistonware', 'Nothing to add. Paste flags into the Add FFlags box first.', 10, 'alert')
 			return
 		end
 
 		local decoded = decodeImport(blob)
 		if not decoded then
-			slinky:notify('Pistonware', 'That does not look like an FFlag set (it is not readable JSON).', 10, 'alert')
+			slinky:notify('Pistonware', 'Those are not flags. Paste a list of FFlags or an FFlags code.', 10, 'alert')
 			return
 		end
 
 		if decoded.Pistonware == 'profile' then
-			slinky:notify('Pistonware', 'That is a profile export, not FFlags. Paste it into Import profile in the Profiles tab.', 10, 'alert')
+			slinky:notify('Pistonware', 'That is a profile code, not FFlags. Paste it into the Import profile box above.', 10, 'alert')
 			return
 		end
 		local payload = decoded
@@ -8077,8 +8140,8 @@ function build.lists()
 			return
 		end
 
-		local target = selectedFFlag
-		local flags = selectedFlags()
+		local held = loadJson(fflagPath(target))
+		local flags = type(held) == 'table' and held or {}
 		local added, changed = 0, 0
 
 		for flag, value in payload do
@@ -8101,23 +8164,47 @@ function build.lists()
 		if fflagimportbox then
 			fflagimportbox:set('')
 		end
+		fflags:change()
+
+		local label = '<font color="'..ui.hex(theme.Accent())..'">'..target..'</font>'
+		if target ~= selectedFFlag then
+			slinky:notify('Pistonware', 'Added '..added..' flag'..(added == 1 and '' or 's')..(changed > 0 and ' and updated '..changed or '')
+				..' in '..label..'. Apply it from its card to use them.', 10)
+			return
+		end
 
 		applyFFlags(true, function(result)
 			slinky:notify('Pistonware',
 				'Added '..added..' flag'..(added == 1 and '' or 's')..
 				(changed > 0 and ' and updated '..changed or '')..
-				' in <font color="'..ui.hex(theme.Accent())..'">'..target..'</font> -- applied '..(result.Total - result.Skipped - result.Failed)..' of '..result.Total..
+				' in '..label..' -- applied '..(result.Total - result.Skipped - result.Failed)..' of '..result.Total..
 				resultSuffix(result), 10,
 				(result.Verifiable and result.Verified <= 0) and 'alert' or nil)
 		end, flags)
 	end
 
-	--[[ The Add FFlags box, in the list directly under the rows, as what a paste does depends on which
-	row is selected. It is transient: pasted, added and emptied, never saved or restored. ]]
+	--[[ The card under the FFlags cards: what the add, export, folder and delete icons do on each card,
+	and the Add FFlags box with its buttons, which work on the selected profile. The box is transient:
+	pasted, added and emptied, never saved or restored. ]]
+	fflags.cardActions = {
+		export = exportFFlags,
+		import = importFFlags,
+		folder = function(name)
+			local path = fflagPath(name)
+			if setClipboard(path) then
+				slinky:notify('Pistonware', 'Copied <font color="'..ui.hex(theme.Accent())..'">'..path..'</font> -- it is inside your executor\'s workspace folder.', 8)
+			else
+				slinky:notify('Pistonware', 'The FFlags profile is at '..path..' inside your executor\'s workspace folder.', 8)
+			end
+		end
+	}
+
+	fflags.inline:divider('Edit FFlags')
+
 	fflagimportbox = fflags.inline:textbox('Add FFlags', {
 		sub = true,
 		order = 1001,
-		placeholder = 'Paste flags to add',
+		placeholder = 'Paste flags here',
 		transient = true,
 		changed = function(enter)
 			if enter then
@@ -8130,21 +8217,25 @@ function build.lists()
 	fflags.inline:button('Add pasted FFlags', {
 		sub = true,
 		order = 1002,
-		clicked = importFFlags,
-		about = 'Adds what is in the box above to the selected profile, falling back to your clipboard or '..FFLAG_FOLDER..'/import.txt'
+		clicked = function()
+			importFFlags()
+		end,
+		about = 'Adds the flags in the box above, or on your clipboard, to the selected profile'
 	})
 
 	fflags.inline:button('Export FFlags', {
 		sub = true,
 		order = 1003,
-		clicked = exportFFlags,
-		about = 'Copies the selected flag profile to your clipboard and to '..EXPORT_FOLDER
+		clicked = function()
+			exportFFlags()
+		end,
+		about = 'Copies the selected FFlags profile to your clipboard as a code'
 	})
 
 	--[[ Empties the selected FFlags profile's file; the row stays and stays selected. An apply still
 	going is stopped. Flags already in the running client cannot be unset, as a flag already written
 	is read back from the engine, so they stay until Roblox restarts, and the message says so. ]]
-	fflags.inline:button('Reset current fflag profile', {
+	fflags.inline:button('Reset Current Profile', {
 		sub = true,
 		order = 1004,
 		clicked = function()
@@ -8160,6 +8251,7 @@ function build.lists()
 				return
 			end
 			applyFFlags(true, nil, {})
+			fflags:change()
 
 			if emptied <= 0 then
 				slinky:notify('Pistonware', '<font color="'..ui.hex(theme.Accent())..'">'..target..'</font> was already empty.', 5)
@@ -8388,25 +8480,9 @@ function build.settings()
 	})
 	
 
-	--[[ Deletes the current profile's file and its old-format files (store.dropOld) with saving switched
-	off, and reloads through the loader, which re-runs the key gate. A developer build runs
-	loaderdev.lua from disk and is never fetched from GitHub. ]]
 	general:button('Reset current profile', {
 		clicked = function()
-			ui.confirm("Reset the '"..slinky.profile.."' profile to the defaults? This reloads Pistonware.", function()
-				slinky.save = function() end
-				if isfile(store.path(slinky.profile)) and delfile then
-					delfile(store.path(slinky.profile))
-				end
-				store.dropOld(slinky.profile)
-
-				shared.slinkyreload = true
-				if shared.PistonwareDeveloper and isfile('pistonware/loaderdev.lua') then
-					runChunk(readfile('pistonware/loaderdev.lua'), 'loader')
-				else
-					runChunk(pistonwareHttpGet('https://raw.githubusercontent.com/themagicpiston/pistonware/main/loader.lua', true), 'loader')
-				end
-			end, 'Reset')
+			slinky.categories.Profiles.resetCurrent()
 		end,
 		about = 'This will set your profile to the default settings'
 	})
@@ -9189,7 +9265,6 @@ function build.modOverlay()
 
 	textGUI:divider('Visible categories')
 	for _, tab in TABS do
-		if tab == 'FFlags' then continue end
 		tabFilters[tab] = textGUI:toggle('Show '..tab, {
 			label = tab,
 			default = tab == 'Combat' or tab == 'Move',
@@ -11401,7 +11476,7 @@ else
 			..' overlays pendingProfileCreate placeMenuButton profileLabel rainbowMode rainbowSpeed rainbowUpdateSpeed recolorProfileCards'
 			..' saveDeadline saveFailed saveNeeded saveQueued saveTime scale searchBar sortQueued teleportHooked',
 		categoryWindow = 'enabled flip frame options',
-		categoryList = 'enabled flip frame cardActions colorUpdate extras grid headerRow importFlags quarantineButton'
+		categoryList = 'enabled flip frame cardActions colorUpdate extras grid headerRow importFlags packCode quarantineButton resetCurrent'
 			..' selected selectedBadge selectedStroke selectedTitle showQuarantine update view',
 		gui = 'enabled flip frame switch options',
 		overlay = 'enabled flip bind hudSlot updateColor',
@@ -11526,7 +11601,7 @@ end
 	time. Sorted alphabetically by the name the card shows, dealt round-robin across the columns, so
 	an expanded card only ever pushes its own column down.
 ]]
-TABS = {'Combat', 'Move', 'Visual', 'Utility', 'Kits', 'FFlags'}
+TABS = {'Combat', 'Move', 'Visual', 'Utility', 'Kits'}
 local TAB_OF_CATEGORY = {
 	Combat = 'Combat', Blatant = 'Move', Render = 'Visual', World = 'Utility',
 	Utility = 'Utility', Inventory = 'Utility', Minigames = 'Kits', Legit = 'Visual', Overlay = 'Visual'
@@ -11599,15 +11674,15 @@ local function entryMatches(entry, query)
 	return false
 end
 
---[[ Places a tab's visible cards in its columns, sorted by key and then name and dealt round-robin: one
-column for FFlags, otherwise layout.Columns. While a search is typed only the Search page holds
+--[[ Places a tab's visible cards in its columns, sorted by key and then name and dealt round-robin
+over layout.Columns. While a search is typed only the Search page holds
 cards. Cards that leave the page are parked in layout.Hidden. A card made before the last font pass
 gets its title and badge laid out again (view:Refit), and the cards that moved are handed to a page
 fade under way (ui.fade.placed). ]]
 function layout.place(tab)
 	local page = layout.Pages[tab]
 	if not page or not page.Left then return end
-	local columns = tab == 'FFlags' and 1 or layout.Columns
+	local columns = layout.Columns
 	local searching = layout.Search ~= ''
 	local list = {}
 	for _, entry in layout.Entries do
@@ -12642,6 +12717,8 @@ components.categoryList = function(props, children, api)
 		with one active can look and behave identically without pretending to be a config.
 	]]
 	local swapStyle = (props.profiles or props.swap) and true or false
+	local cardStyle = (props.profiles or props.cards) and true or false
+	local noun = props.noun or 'profile'
 	local function currentEntry()
 		if props.swap then
 			return props.current and props.current() or nil
@@ -12683,9 +12760,11 @@ components.categoryList = function(props, children, api)
 	local view, listHolder, optionsHolder, inlineHolder, addvalue, addbutton
 	--[[ Builds the list's holders. The Profiles tab gets a hidden header row kept for
 	slinky.profileLabel's readers, a grid of profile cards two to a row (one on a narrow window),
-	and the extras, inline and options holders under it. Any other list is a card in its tab with an
-	entry box: type a name and press Enter or the +. A list with its own tab opens the first time
-	that tab does. ]]
+	and the extras, inline and options holders under it. A cards list (props.cards, the FFlags) is
+	drawn the same way on that page under the profiles, from LayoutOrder props.cards on: a header card
+	with its name and description, its cards and a card for its options; it opens the first time the page
+	does. Any other list is a card in its tab with an entry box: type a name and press Enter or the
+	+. A list with its own tab opens the first time that tab does. ]]
 	if props.profiles then
 		local page = layout.Pages.Profiles.Frame
 		local headerRow = ui.new('Frame', {
@@ -12749,6 +12828,59 @@ components.categoryList = function(props, children, api)
 		}, page)
 		ui.list(component.extras, 8, false)
 		component.row = page
+	elseif props.cards then
+		local page = layout.Pages.Profiles.Frame
+		local header = ui.new('Frame', {
+			Name = props.name..'Header',
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = theme.Card,
+			BackgroundTransparency = 0,
+			LayoutOrder = props.cards,
+			Size = UDim2.new(1, 0, 0, 0)
+		}, page)
+		ui.corner(header, 20)
+		ui.list(header, 2, false)
+		ui.padding(header, theme.Inset, theme.Inset, 12, 12)
+		ui.text(header, {Text = props.name, Size = 18, Weight = 'Medium', Color = theme.Text, Props = {
+			LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 24)
+		}})
+		ui.text(header, {Text = props.description or CATEGORYLIST_DESCRIPTIONS[props.name] or '', Size = 14, Color = theme.SubText, Props = {
+			LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 20)
+		}})
+		component.headerRow = header
+
+		listHolder = ui.new('Frame', {
+			Name = props.name..'Cards',
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			LayoutOrder = props.cards + 1,
+			Size = UDim2.new(1, 0, 0, 0)
+		}, page)
+		local grid = Instance.new('UIGridLayout')
+		grid.CellPadding = UDim2.fromOffset(theme.Gap, theme.Gap)
+		grid.CellSize = UDim2.new(0.5, -theme.Gap / 2, 0, 72)
+		grid.SortOrder = Enum.SortOrder.LayoutOrder
+		grid.Parent = listHolder
+		component.grid = grid
+
+		inlineHolder = ui.new('Frame', {
+			Name = props.name..'Inline',
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = theme.Card,
+			BackgroundTransparency = 0,
+			LayoutOrder = props.cards + 2,
+			Size = UDim2.new(1, 0, 0, 0)
+		}, page)
+		ui.corner(inlineHolder, 20)
+		ui.list(inlineHolder, 0, false, Enum.HorizontalAlignment.Center)
+		ui.padding(inlineHolder, 0, 0, 8, 8)
+		optionsHolder = inlineHolder
+		component.row = listHolder
+		layout.TabShown.Profiles = function()
+			if not component.expanded then
+				component:expand()
+			end
+		end
 	else
 		view = ui.card({
 			Name = props.name..'Card',
@@ -12865,7 +12997,9 @@ components.categoryList = function(props, children, api)
 		if not isDefault or #name.bind.keys > 0 then
 			name.bind:setParent(nameRow)
 		end
-		ui.text(obj, {Text = isDefault and 'Contains the default configuration.' or usedText(name.used), Size = 14, Color = theme.SubText, Props = {
+		local subtitle = props.subtitle and props.subtitle(name.name)
+			or (isDefault and 'Contains the default configuration.' or usedText(name.used))
+		ui.text(obj, {Text = subtitle, Size = 14, Color = theme.SubText, Props = {
 			Position = UDim2.fromOffset(theme.Inset, 40), Size = UDim2.new(1, -theme.Inset * 2, 0, 20)
 		}})
 
@@ -12897,8 +13031,9 @@ components.categoryList = function(props, children, api)
 			return button
 		end
 
-		local loadButton = action('slinky-export', 'Click to load', 0, nil, function()
-			ui.confirm("Load profile '"..(isDefault and 'Default' or name.name).."'?", function()
+		local display = isDefault and 'Default' or name.name
+		local loadButton = action('slinky-export', props.loadTip or 'Click to load', 0, nil, function()
+			ui.confirm(props.loadPrompt and props.loadPrompt(display) or "Load profile '"..display.."'?", function()
 				selectEntry(name.name)
 				component:change()
 			end)
@@ -12908,7 +13043,7 @@ components.categoryList = function(props, children, api)
 		end, function()
 			ui.paintIcon(loadButton, theme.SubText)
 		end)
-		action('slinky-save', 'Click to import', 2, nil, function()
+		action('slinky-save', props.importTip or 'Click to import', 2, nil, function()
 			if actions.import then actions.import(name.name) end
 		end)
 		action('slinky-folder', 'Click to copy folder path', 3, nil, function()
@@ -12917,14 +13052,14 @@ components.categoryList = function(props, children, api)
 		local refuses = isDefault or name.enabled
 		action('slinky-trash', 'Click to delete', 4, refuses and theme.TrashOff or theme.Trash, function()
 			if isDefault then
-				slinky:notify('Pistonware', 'The default profile cannot be deleted.', 4, 'warning')
+				slinky:notify('Pistonware', 'The default '..noun..' cannot be deleted.', 4, 'warning')
 				return
 			end
 			if name.enabled then
-				slinky:notify('Pistonware', 'Switch to another profile before deleting this one.', 4, 'warning')
+				slinky:notify('Pistonware', 'Switch to another '..noun..' before deleting this one.', 4, 'warning')
 				return
 			end
-			ui.confirm("Delete the profile '"..name.name.."'?", function()
+			ui.confirm("Delete the "..noun.." '"..name.name.."'?", function()
 				component:change(name.name)
 			end, 'Delete')
 		end, refuses)
@@ -12956,7 +13091,7 @@ components.categoryList = function(props, children, api)
 			Text = ''
 		}, listHolder)
 		ui.corner(obj, 20)
-		local label = ui.text(obj, {Text = 'CREATE NEW PROFILE', Size = 15, Weight = 'Bold', Color = theme.Text, AlignX = Enum.TextXAlignment.Center, Props = {Size = UDim2.fromScale(1, 1)}})
+		local label = ui.text(obj, {Text = props.createText or 'CREATE NEW PROFILE', Size = 15, Weight = 'Bold', Color = theme.Text, AlignX = Enum.TextXAlignment.Center, Props = {Size = UDim2.fromScale(1, 1)}})
 		ui.hover(obj, function()
 			label.TextColor3 = theme.Lit
 		end, function()
@@ -12986,7 +13121,7 @@ components.categoryList = function(props, children, api)
 		return obj
 	end
 
-	--[[ A row of a Swap list (the FFlags sets): the name, in the accent for the current entry, its bind,
+	--[[ A row of a Swap list drawn without cards: the name, in the accent for the current entry, its bind,
 	and a delete for any entry but default that is not current. Its Destroy also takes the bind off
 	the row. ]]
 	local function swapRow(name, order)
@@ -13165,7 +13300,7 @@ components.categoryList = function(props, children, api)
 		for index, name in ordered do
 			if swapStyle then
 				name.enabled = name.name == currentEntry()
-				if props.profiles then
+				if cardStyle then
 					table.insert(self.objects, profileCard(name, index))
 				else
 					table.insert(self.objects, swapRow(name, index))
@@ -13174,7 +13309,7 @@ components.categoryList = function(props, children, api)
 				table.insert(self.objects, plainRow(name, index))
 			end
 		end
-		if props.profiles then
+		if cardStyle then
 			table.insert(self.objects, createCard(#ordered + 1))
 		end
 
@@ -13337,8 +13472,8 @@ components.categoryList = function(props, children, api)
 
 		if swapStyle and not usableProfileName(text) then
 			slinky:notify('Pistonware', #text > 32
-				and 'That is too long for a profile name. To bring in an exported profile, use the Import profile box below.'
-				or 'A profile name can only use letters, numbers, spaces, - and _.', 10, 'alert')
+				and (props.tooLong or 'That is too long for a profile name. To bring in an exported profile, use the Import profile box below.')
+				or 'A '..noun..' name can only use letters, numbers, spaces, - and _.', 10, 'alert')
 			return
 		end
 
@@ -13350,7 +13485,7 @@ components.categoryList = function(props, children, api)
 		end
 		if exists then
 			if swapStyle then
-				slinky:notify('Pistonware', "There is already a profile called '"..text.."'.", 5, 'warning')
+				slinky:notify('Pistonware', "There is already a "..noun.." called '"..text.."'.", 5, 'warning')
 			end
 			return
 		end
@@ -14230,7 +14365,7 @@ local PANE_HOSTS = {Notifications = 'Notifications'}
 local PANE_ORDER = {Settings = 1, Layout = 2, GUI = 3, General = 4, Modules = 5, Notifications = 1}
 local PANE_TITLES = {Settings = 'Main', Layout = 'Layout', GUI = 'Interface', General = 'General', Modules = 'Modules', Notifications = false}
 
-local TAB_ORDER = {'Combat', 'Move', 'Visual', 'Utility', 'Kits', 'FFlags', 'Profiles', 'Unload'}
+local TAB_ORDER = {'Combat', 'Move', 'Visual', 'Utility', 'Kits', 'Profiles', 'Unload'}
 
 components.gui = function(props, children, api)
 	local component = {
@@ -14851,7 +14986,7 @@ components.gui = function(props, children, api)
 
 	--[[ Switches to a tab; Unload asks for confirmation and unloads instead. The pill and the page slide
 	from where the pill is now, mid-switch or in the old tab's slot. What the tab does as it opens
-	(layout.TabShown, the FFlags list expanding) starts first, so it fades in with the page. With
+	(layout.TabShown, the FFlags cards filling in) starts first, so it fades in with the page. With
 	the menu shut, the search open or the same tab, it goes straight there. ]]
 	local function selectTab(name)
 		if name == 'Unload' then
@@ -15296,9 +15431,11 @@ components.gui = function(props, children, api)
 			layout.Columns = columns
 			layout.request('*')
 		end
-		local profiles = slinky.categories.Profiles
-		if profiles and profiles.grid then
-			profiles.grid.CellSize = UDim2.new(1 / columns, -theme.Gap * (columns - 1) / columns, 0, 72)
+		for _, listName in {'Profiles', 'FFlags'} do
+			local list = slinky.categories[listName]
+			if list and list.grid then
+				list.grid.CellSize = UDim2.new(1 / columns, -theme.Gap * (columns - 1) / columns, 0, 72)
+			end
 		end
 	end
 	component.resize = resize
