@@ -13931,12 +13931,47 @@ end)
 --[[ TriggerBot
 Swings your sword at the CPS rate while the mouse is over an enemy within sword reach, or the game's
 region check finds one. Reach is the held sword's attackRange, 14.4 studs when its item meta has
-none; the hand is read defensively because a throw would end the loop with the module still on. ]]
+none; the hand is read defensively because a throw would end the loop with the module still on.
+
+While you look through one of your Vulcan camera turrets (the tablet's turret view: Game.selectedTurret
+in the client store, a camera_turret block) it fires the turret instead, whatever you hold, whenever the
+camera's centre ray meets an enemy within the bullet's reach. That is the ray the game's own
+CameraTurretFireController:fire aims along: from the camera, past the turret and your character, as
+far as turretBullet flies (320 studs/s for 1.5 s, 480 studs). fire keeps the turret's own 0.2 s
+cooldown, as holding the mouse does, so it is asked every frame and CPS does not apply to it. ]]
 run(function()
 	local triggerBot
 	local cps
 	local selfAFK
 	local rayParams = RaycastParams.new()
+	local turretParams = RaycastParams.new()
+	turretParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local function selectedTurret()
+		local state = bedwars.Store:getState()
+		local turret = state and state.Game and state.Game.selectedTurret
+		if typeof(turret) == 'Instance' and turret.Parent and turret.Name == 'camera_turret' then
+			return turret
+		end
+		return nil
+	end
+
+	local function turretOnEnemy(turret)
+		local camera = workspace.CurrentCamera
+		if not camera then return false end
+		local meta = bedwars.ProjectileMeta and bedwars.ProjectileMeta.turretBullet
+		local reach = (meta and meta.launchVelocity or 320) * (meta and meta.lifetimeSec or 1.5)
+		turretParams.FilterDescendantsInstances = {turret, lplr.Character}
+		local view = camera.CFrame
+		local ray = bedwars.QueryUtil:raycast(view.Position, view.LookVector * reach, turretParams)
+		if not ray then return false end
+		for _, ent in entitylib.List do
+			if ent.Targetable and ent.Character and ray.Instance:IsDescendantOf(ent.Character) then
+				return true
+			end
+		end
+		return false
+	end
 
 	triggerBot = combat:module('TriggerBot', {
 		info = function()
@@ -13949,7 +13984,16 @@ run(function()
 				repeat
 					local doAttack
 					if not bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) and not (selfAFK.enabled and isLocalAfk()) then
-						if entitylib.isAlive and store.hand.toolType == 'sword' and bedwars.DaoController.chargingMaid == nil then
+						local okTurret, turret = pcall(selectedTurret)
+						turret = okTurret and turret or nil
+						if turret then
+							local okAim, onEnemy = pcall(turretOnEnemy, turret)
+							if okAim and onEnemy then
+								pcall(function()
+									bedwars.CameraTurretFireController:fire(turret)
+								end)
+							end
+						elseif entitylib.isAlive and store.hand.toolType == 'sword' and bedwars.DaoController.chargingMaid == nil then
 							local handTool = store.hand.tool
 							local handMeta = handTool and bedwars.ItemMeta[handTool.Name]
 							local attackRange = handMeta and handMeta.sword and handMeta.sword.attackRange
@@ -13982,7 +14026,7 @@ run(function()
 				until not triggerBot.enabled
 			end
 		end,
-		about = 'Swings your sword for you when an enemy is in reach.\nSet the click speed, and pause it while you are AFK.'
+		about = 'Swings your sword for you when an enemy is in reach.\nAlso fires your Vulcan turret while you look through it.'
 	})
 	cps = triggerBot:range('CPS', {
 		min = 1,
