@@ -16430,14 +16430,20 @@ next along the Root's +Z, and the block engine files both under it
 (BedBlockHandler:getContainedPositions), so bed and og_bed get a 3 x 3 x 6 box half a block along
 +Z. Anything else tagged keeps its own part or model bounding box.
 
-A bed's team is the id in its Team<id>NoBreak attribute; name and colour come from the queue meta
-(displayName, colorHex), else 'Team <id>' and the blanket's colour. A placed bed replicates a moment
-before that attribute, so it is added 0.2 s later and its team is looked up twice a second until
-known. Priority Only compares against your team as it is at draw time, since teams are given out
-after the lobby. Knitless, the queue meta has no teams: a player whose Team attribute is the bed's
-id names the Roblox Team, else the one Team whose TeamColor matches the bed's paint with no player
-of another team on it. Health is the block engine's value over MaxHealth or the block meta's, read 5
-times a second; with no max known the highest value seen stands in.
+A bed's team is the id in its Team<id>NoBreak attribute. Its name and colour are the match's own
+team list first (Game.teams in the client store, from the server: id, name, color), then the queue
+meta's (displayName, colorHex) for the queue the match reports, the store's or workspace's QueueType
+attribute, then 'Team <id>' and the bed's Data attribute (its team colour) or the blanket's colour.
+Team ids mean different colours in different queues, and store.queueType is bedwars_test (four
+teams) until the store first changes, so a bed labelled before that read the wrong list and teams 5
+to 8 came out as 'Team <id>'. A label from anything but the match's own list is looked up again
+twice a second until that list has it, and redrawn only when it changes. A placed bed replicates a
+moment before its team attribute, so it is added 0.2 s later and its team is looked up twice a
+second until known. Priority Only compares against your team as it is at draw time, since teams are
+given out after the lobby. Knitless, the store has no teams and the queue meta none: a player whose
+Team attribute is the bed's id names the Roblox Team, else the one Team whose TeamColor matches the
+bed's paint with no player of another team on it. Health is the block engine's value over MaxHealth
+or the block meta's, read 5 times a second; with no max known the highest value seen stands in.
 
 The 2D box, bar and name are written only when they moved, visibility only when it changes, and
 everything is hidden while the menu is open or a corner is behind the camera. Removal waits a frame,
@@ -16506,21 +16512,46 @@ run(function()
 		return loose
 	end
 
+	local function hexColor(hex)
+		hex = tonumber(hex)
+		if not hex then return nil end
+		return Color3.fromRGB(hex // 65536 % 256, hex // 256 % 256, hex % 256)
+	end
+
 	local function teamInfo(bed, teamId)
-		local name, color
-		pcall(function()
-			local meta = bedwars.QueueMeta[store.queueType]
-			for _, team in (meta and meta.teams or {}) do
-				if teamId and tostring(team.id) == tostring(teamId) then
-					name = team.displayName
-					local hex = tonumber(team.colorHex)
-					if hex then
-						color = Color3.fromRGB(hex // 65536 % 256, hex // 256 % 256, hex % 256)
+		local name, color, matched
+		if teamId then
+			pcall(function()
+				local state = bedwars.Store:getState()
+				for _, team in (state and state.Game and state.Game.teams or {}) do
+					if tostring(team.id) == tostring(teamId) then
+						if type(team.name) == 'string' and team.name ~= '' then
+							name, matched = team.name, true
+						end
+						if typeof(team.color) == 'Color3' then
+							color = team.color
+						end
+						break
 					end
-					break
 				end
-			end
-		end)
+			end)
+		end
+		if teamId and not (name and color) then
+			pcall(function()
+				local queueType = store.queueType
+				if queueType == nil or queueType == 'bedwars_test' then
+					queueType = workspace:GetAttribute('QueueType') or queueType
+				end
+				local meta = bedwars.QueueMeta[queueType]
+				for _, team in (meta and meta.teams or {}) do
+					if tostring(team.id) == tostring(teamId) then
+						name = name or team.displayName
+						color = color or hexColor(team.colorHex)
+						break
+					end
+				end
+			end)
+		end
 		if exec.Knitless and teamId and not (name and color) then
 			pcall(function()
 				local part = bed:FindFirstChild('Bed')
@@ -16531,10 +16562,13 @@ run(function()
 			end)
 		end
 		if not color then
+			color = hexColor(bed:GetAttribute('Data'))
+		end
+		if not color then
 			local part = bed:FindFirstChild('Blanket') or bed:FindFirstChild('Covers')
 			color = part and part:IsA('BasePart') and part.Color or nil
 		end
-		return name or (teamId and 'Team '..tostring(teamId)) or 'Bed', color, exec.Knitless and teamId ~= nil and name == nil
+		return name or (teamId and 'Team '..tostring(teamId)) or 'Bed', color, teamId ~= nil and not matched
 	end
 
 	local function bedHealth(bed)
@@ -16689,7 +16723,12 @@ run(function()
 			if teamId then
 				ref.TeamId = teamId
 				local teamName, teamColor, retry = teamInfo(bed, teamId)
-				ref.Label, ref.TeamColor, ref.Retry = teamName..' Bed', teamColor, retry
+				local label = teamName..' Bed'
+				ref.Retry = retry
+				if label == ref.Label and teamColor == ref.TeamColor then
+					return ref.TeamId
+				end
+				ref.Label, ref.TeamColor = label, teamColor
 				local color = colorOf(ref)
 				pcall(function()
 					if ref.Text then
@@ -20417,7 +20456,9 @@ end)
 	
 --[[ Anti-AFK
 Keeps you from being kicked for idling. With getconnections it disconnects Idled and the Heartbeat
-connection that sends AfkStatus, then reports afk = false.
+connection that sends AfkStatus, then reports afk = false. An executor can refuse to disconnect one
+("connection could not be disconnected"): that one is disabled if it can be, the rest still go, and
+each Idled gets the click below as well.
 
 Without getconnections (Solara, Xeno) nothing can be disconnected. AfkController's Heartbeat
 connection only sends afk = false once the camera moves and then disconnects itself, so it can stay;
@@ -20434,39 +20475,42 @@ run(function()
 		end)
 	end
 
+	local function resetIdle()
+		pcall(function()
+			local virtualUser = game:GetService('VirtualUser')
+			virtualUser:CaptureController()
+			virtualUser:ClickButton2(Vector2.zero)
+		end)
+		sendActive()
+	end
+
 	antiAFK = world:module('Anti-AFK', {
 		tab = 'Utility',
 		toggled = function(on)
-			if on and not exec.Connections then
-				antiAFK:clean(lplr.Idled:Connect(function()
-					pcall(function()
-						local virtualUser = game:GetService('VirtualUser')
-						virtualUser:CaptureController()
-						virtualUser:ClickButton2(Vector2.zero)
-					end)
-					sendActive()
-				end))
-				sendActive()
-				return
-			end
-			if on then
+			if not on then return end
+			local click = not exec.Connections
+			if exec.Connections then
 				for _, v in getconnections(lplr.Idled) do
-					v:Disconnect()
-				end
-
-				for _, v in getconnections(runService.Heartbeat) do
-					if type(v.Function) == 'function' and islclosure(v.Function) then
-						local ok, constants = pcall(debug.getconstants, v.Function)
-						if ok and table.find(constants, remotes.AfkStatus) then
-							v:Disconnect()
-						end
+					if not pcall(function() v:Disconnect() end) then
+						click = true
+						pcall(function() v:Disable() end)
 					end
 				end
 
-				bedwars.Client:Get(remotes.AfkStatus):SendToServer({
-					afk = false
-				})
+				for _, v in getconnections(runService.Heartbeat) do
+					pcall(function()
+						if type(v.Function) == 'function' and islclosure(v.Function)
+							and table.find(debug.getconstants(v.Function), remotes.AfkStatus) then
+							v:Disconnect()
+						end
+					end)
+				end
 			end
+
+			if click then
+				antiAFK:clean(lplr.Idled:Connect(resetIdle))
+			end
+			sendActive()
 		end,
 		about = 'Prevents you from getting kicked for being idle.'
 	})
@@ -26072,7 +26116,6 @@ Hides the nametag over your own head. ]]
 run(function()
 	local hideNametag
 	local nametagWatch = {}
-	local charConn
 
 	local function clearNametagWatch()
 		for _, c in nametagWatch do
@@ -26110,16 +26153,12 @@ run(function()
 		toggled = function(on)
 			if on then
 				setNametagEnabled(false)
-				charConn = lplr.CharacterAdded:Connect(function(char)
+				hideNametag:clean(lplr.CharacterAdded:Connect(function(char)
 					if hideNametag.enabled then
 						setNametagEnabled(false, char)
 					end
-				end)
+				end))
 			else
-				if charConn then
-					pcall(function() charConn:Disconnect() end)
-					charConn = nil
-				end
 				setNametagEnabled(true)
 			end
 		end,

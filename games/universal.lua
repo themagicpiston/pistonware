@@ -8093,8 +8093,7 @@ run(function()
 						end
 					end))
 				end
-			else
-				restorePrompts()
+				promptChanger:clean(restorePrompts)
 			end
 		end,
 		about = 'Lets you use interact prompts from further away and faster.\nSet the reach, and the hold time as a percent of normal.'
@@ -8586,12 +8585,13 @@ end)
 Keeps Roblox from kicking you for being idle. With getconnections the idle kick's own Idled
 connections are disabled, and enabled again on off.
 
-Without getconnections (Solara, Xeno) the idle timer is reset instead each time Roblox reports you
-idle: VirtualUser clicks at identity 8, or where that is refused the mouse moves a pixel and back.
-The reset is spawned so the identity change stays out of the signal's own thread. ]]
+Without getconnections (Solara, Xeno), or when the executor refuses to disable one of them, the idle
+timer is reset as well each time Roblox reports you idle: VirtualUser clicks at identity 8, or where
+that is refused the mouse moves a pixel and back. The reset is spawned so the identity change stays
+out of the signal's own thread. ]]
 run(function()
+	local antiAFK
 	local connections = {}
-	local idled
 
 	local function resetIdle()
 		task.spawn(function()
@@ -8611,29 +8611,28 @@ run(function()
 		end)
 	end
 
-	world:module('Anti-AFK', {
+	antiAFK = world:module('Anti-AFK', {
 		tab = 'Utility',
 		toggled = function(on)
 			if on then
-				if not exec.Connections then
-					if not idled then
-						idled = lplr.Idled:Connect(resetIdle)
+				local click = not exec.Connections
+				if exec.Connections then
+					for _, v in getconnections(lplr.Idled) do
+						if pcall(function() v:Disable() end) then
+							table.insert(connections, v)
+						else
+							click = true
+						end
 					end
-					return
 				end
-				for _, v in getconnections(lplr.Idled) do
-					table.insert(connections, v)
-					v:Disable()
+				if click then
+					antiAFK:clean(lplr.Idled:Connect(resetIdle))
 				end
 			else
 				for _, v in connections do
-					v:Enable()
+					pcall(function() v:Enable() end)
 				end
 				table.clear(connections)
-				if idled then
-					idled:Disconnect()
-					idled = nil
-				end
 			end
 		end,
 		about = 'Prevents you from getting kicked for being idle.'
@@ -9856,8 +9855,7 @@ run(function()
 				if entitylib.isAlive then
 					task.spawn(characterAdded, entitylib.character)
 				end
-			else
-				restore()
+				disguise:clean(restore)
 			end
 		end,
 		about = 'Wears another avatar or animation pack on your screen.\nEnter a username or user id for an avatar, or a bundle id for animations.'
@@ -10442,29 +10440,23 @@ end)
 			tab = 'Visual',
 			toggled = function(on)
 				if on then
-					if not animDisabler.connection then
-						animDisabler.connection = runService.Heartbeat:Connect(function()
-							local character = lplr.Character
-							if not character then return end
-							if character ~= animChar or not animator or animator.Parent ~= animHumanoid or animHumanoid.Parent ~= character then
-								animChar, animHumanoid, animator = character, nil, nil
-								local humanoid = cloneref(character):FindFirstChildOfClass('Humanoid')
-								if not humanoid then return end
-								animHumanoid = humanoid
-								local found = cloneref(humanoid):FindFirstChildOfClass('Animator')
-								if not found then return end
-								animator = cloneref(found)
-							end
-							for _, track in animator:GetPlayingAnimationTracks() do
-								track:Stop()
-							end
-						end)
-					end
+					animDisabler:clean(runService.Heartbeat:Connect(function()
+						local character = lplr.Character
+						if not character then return end
+						if character ~= animChar or not animator or animator.Parent ~= animHumanoid or animHumanoid.Parent ~= character then
+							animChar, animHumanoid, animator = character, nil, nil
+							local humanoid = cloneref(character):FindFirstChildOfClass('Humanoid')
+							if not humanoid then return end
+							animHumanoid = humanoid
+							local found = cloneref(humanoid):FindFirstChildOfClass('Animator')
+							if not found then return end
+							animator = cloneref(found)
+						end
+						for _, track in animator:GetPlayingAnimationTracks() do
+							track:Stop()
+						end
+					end))
 				else
-					if animDisabler.connection then
-						animDisabler.connection:Disconnect()
-						animDisabler.connection = nil
-					end
 					animChar, animHumanoid, animator = nil, nil, nil
 					local character = lplr.Character
 					if character then
@@ -10550,7 +10542,6 @@ scope. ]]
 run(function()
 	local zoomUnlocker
 	local maxZoom
-	local zoomConn
 
 	local FALLBACK_MAX_ZOOM = 14
 
@@ -10584,12 +10575,8 @@ run(function()
 		toggled = function(on)
 			if on then
 				applyZoom()
-				zoomConn = lplr:GetPropertyChangedSignal('CameraMaxZoomDistance'):Connect(queueZoom)
+				zoomUnlocker:clean(lplr:GetPropertyChangedSignal('CameraMaxZoomDistance'):Connect(queueZoom))
 			else
-				if zoomConn then
-					pcall(function() zoomConn:Disconnect() end)
-					zoomConn = nil
-				end
 				pending = false
 				lplr.CameraMaxZoomDistance = defaultMaxZoom()
 			end

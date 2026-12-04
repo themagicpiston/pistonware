@@ -2654,8 +2654,8 @@ end
 you sure?', what is about to happen and a red Continue. A click off the card, the X or Escape
 cancels and leaves the menu up. It comes in as Slinky's does, over 0.3 s Quint Out: the card drops
 its last 48 px in its own zoom and fades in while the backdrop greys the screen out to 0.75. It goes
-at once, the action starts right after, and hints and hover come back for whatever the pointer rests
-on.
+at once, the action starts a frame later, out of the click whose button is gone, and hints and hover
+come back for whatever the pointer rests on.
 
 A body too long for one line wraps onto up to four lines and the card grows 19 px a line. Each part
 fades on its own rather than in a CanvasGroup, which old phone clients do not have. The rows under
@@ -2764,7 +2764,12 @@ function ui.confirm(body, onContinue, continueText)
 	close.MouseButton1Click:Connect(dismiss)
 	continue.MouseButton1Click:Connect(function()
 		dismiss()
-		task.spawn(onContinue)
+		task.delay(0, function()
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+			onContinue()
+		end)
 	end)
 	ui.pushEscape(blocker, dismiss)
 	return blocker
@@ -5870,6 +5875,10 @@ leaving self.applying set for it. While self.applying is set, module toggles def
 and self.loaded stays false so nothing saves a mix of two profiles. buildclock is reset first, or
 the first frame would apply a single category.
 
+A load after the boot waits a frame before it touches a module. It usually starts inside a click or a
+key press, and everything up to its first yield would run nested in that event, each module's off
+code in a task.spawn of its own on top; on MacSploit the client crashed in such a stack.
+
 A bad profile name read from settings.json falls back to default, so a client crashing on every
 inject can boot and write a sane file. A profile with no file is not written during the walk, which
 would save only the modules registered so far when a game payload failed or yielded; its save is
@@ -5937,6 +5946,12 @@ function slinky:load(skipSettings, profile)
 	store.profile = entries
 	store.applied = setmetatable({}, {__mode = 'k'})
 	store.reapplied, store.loadedOnce = store.loadedOnce == true and fromFile, true
+
+	if not self.saveBlocked then
+		task.wait()
+		if self.loadGeneration ~= generation then return end
+		buildclock = os.clock()
+	end
 
 	for _, object in store.objects() do
 		if store.registered(object) then
