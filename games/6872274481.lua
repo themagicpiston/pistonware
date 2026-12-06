@@ -1861,7 +1861,17 @@ run(function()
 	Humanoid parented after the entity. The build can yield for seconds (each armor slot waits up to
 	5 s); a player who leaves or a character destroyed in that window is dropped instead of added.
 	The attribute forwarder, inventory refreshes and removals go through the dispatch pump, and a
-	queued local removal goes ahead only while entitylib.character is still this entity. ]]
+	queued local removal goes ahead only while entitylib.character is still this entity.
+
+	Another player's armour and held item reach this client only through the server's mirrors,
+	PublicArmorInvItem_0..2 and PublicHandInvItem; their ArmorInvItem_ and HandInvItem values stay
+	empty here. So the mirrors are watched: a change reads the inventory again 0.1 s later (one read
+	for a burst of changes) and queues EntityUpdated, which keeps NameTags' equipment row current.
+
+	A new root part is taken over in place. So is a player's Head that leaves the character while
+	the Humanoid is alive and is back within half a second: a Head swapped after the build used to
+	remove the entity for the rest of that life, and for your own character entitylib.isAlive
+	stayed false until the next respawn. ]]
 	entitylib.addEntity = function(char, plr, teamfunc)
 		if not char then return end
 		local builder = task.spawn(function()
@@ -1876,10 +1886,10 @@ run(function()
 				head = humrootpart
 			end
 			local updateobjects = plr and plr ~= lplr and {
-				waitForNamedChild(char, 'ArmorInvItem_0', 5),
-				waitForNamedChild(char, 'ArmorInvItem_1', 5),
-				waitForNamedChild(char, 'ArmorInvItem_2', 5),
-				waitForNamedChild(char, 'HandInvItem', 5)
+				waitForNamedChild(char, 'PublicArmorInvItem_0', 5),
+				waitForNamedChild(char, 'PublicArmorInvItem_1', 5),
+				waitForNamedChild(char, 'PublicArmorInvItem_2', 5),
+				waitForNamedChild(char, 'PublicHandInvItem', 5)
 			} or {}
 
 			if hum and humrootpart then
@@ -1952,11 +1962,15 @@ run(function()
 						end
 					end
 
+					local inventoryPending = false
 					local onInventoryItem = dispatchSafe(function()
+						if inventoryPending then return end
+						inventoryPending = true
 						task.delay(0.1, function()
+							inventoryPending = false
 							if bedwars.getInventory then
 								store.inventories[plr] = bedwars.getInventory(plr)
-								entitylib.Events.EntityUpdated:Fire(entity)
+								queueEntityUpdate(entity)
 							end
 						end)
 					end)
@@ -1999,6 +2013,18 @@ run(function()
 					entitylib.Events.EntityAdded:Fire(entity)
 				end
 
+				local function drop()
+					if queueDispatch then
+						queueDispatch(function()
+							if plr == lplr and entitylib.character ~= entity then return end
+							entitylib.removeEntity(char, plr == lplr)
+						end)
+						return
+					end
+					if plr == lplr and entitylib.character ~= entity then return end
+					entitylib.removeEntity(char, plr == lplr)
+				end
+
 				table.insert(entity.Connections, char.ChildRemoved:Connect(function(part)
 					if part == humrootpart or part == hum or part == head then
 						if part == humrootpart and hum.RootPart then
@@ -2007,14 +2033,20 @@ run(function()
 							entity.HumanoidRootPart = hum.RootPart
 							return
 						end
-						if queueDispatch then
-							queueDispatch(function()
-								if plr == lplr and entitylib.character ~= entity then return end
-								entitylib.removeEntity(char, plr == lplr)
+						if plr and part == head and head ~= humrootpart and hum.Parent == char and hum.Health > 0 then
+							task.spawn(function()
+								local swapped = waitForNamedChild(char, 'Head', 0.5)
+								if head ~= part then return end
+								if swapped and swapped.Parent == char and hum.Parent == char and hum.Health > 0 then
+									head = swapped
+									entity.Head = swapped
+									return
+								end
+								drop()
 							end)
 							return
 						end
-						entitylib.removeEntity(char, plr == lplr)
+						drop()
 					end
 				end))
 			end
@@ -5477,12 +5509,16 @@ end
 --[[ InventoryUtil.getInventory as the game has it (inventory-util), for a Player or a character:
 the InventoryFolder's accessories, the backpack and the hand. armor starts as three 'empty' entries
 and the worn pieces are appended after them, so a helmet is armor[4]. That is the game's own shape,
-and NameTags reads it that way. ]]
+and NameTags reads it that way. For another player's character the armour, backpack and hand come
+from the server's mirrors (the same names with Public in front), as the game's getEquippedValueName
+has it: their own values stay empty on this client. ]]
 function knitless.storeGetInventory(player)
 	local inventory = {items = {}, armor = {'empty', 'empty', 'empty'}}
 	if typeof(player) ~= 'Instance' then return inventory end
 	local character = if player:IsA('Player') then player.Character else player
 	if not character then return inventory end
+	local owner = character.Name ~= lplr.Name and playersService:FindFirstChild(character.Name)
+	local mirror = if owner and owner:IsA('Player') then 'Public' else ''
 	local function linked(name)
 		local link = character:FindFirstChild(name)
 		return link and link:IsA('ObjectValue') and link.Value or nil
@@ -5494,16 +5530,16 @@ function knitless.storeGetInventory(player)
 		end
 	end
 	for slot = 0, 2 do
-		local worn = linked('ArmorInvItem_'..slot)
+		local worn = linked(mirror..'ArmorInvItem_'..slot)
 		if worn then
 			table.insert(inventory.armor, knitless.storeItem(worn))
 		end
 	end
-	local backpack = linked('BedWarsBackpackSlot')
+	local backpack = linked(mirror..'BedWarsBackpackSlot')
 	if backpack then
 		inventory.backpack = knitless.storeItem(backpack)
 	end
-	local hand = linked('HandInvItem')
+	local hand = linked(mirror..'HandInvItem')
 	if hand then
 		inventory.hand = knitless.storeItem(hand)
 	end
@@ -11525,7 +11561,8 @@ end
 --[[ The Knit path below needs either Roblox's own require or a debug library that actually works
 (exec.Debug: tested, not merely present); Solara and Xeno have neither. The owner can take this path
 on a full executor too, to test it: developer mode plus shared.PistonwareForceKnitless. The stand-ins
-are not the game's modules, so exec.Live is off with them, and fieldPatch and netGuard leave them alone. ]]
+are not the game's modules, so exec.Live is off with them, and fieldPatch and netGuard leave them
+alone. ]]
 knitless.active = (not exec.Debug and not (exec.Require and exec.NativeRequire))
 	or (shared.PistonwareForceKnitless == true and shared.PistonwareDeveloper == true)
 --[[ Turns knitless mode on; a function so the bootstrap can also turn it on after the fact, when an
@@ -19003,20 +19040,27 @@ Makes parts of your own character see-through: each body part, your hair, the ki
 parts and each armor piece. Armor is worn as accessories named after its tier and piece:
 <tier>_helmet, <tier>_chestplate_vest with <tier>_chestplate_left_shoulder and _right_shoulder, and
 <tier>_boots_left and _right; leather, iron and diamond share one model. An accessory goes by the
-piece its name holds, and every part, decal and texture under it is faded. Accessory, kit-skin and
-armor parts blend from the value the game gave them and are never made more opaque, so parts it keeps
-hidden at 1 stay hidden. The game only rarely resets transparency, so the values are applied again
-every 0.1 s rather than each frame, and everything goes back on disable. The values recorded for one
-character are dropped when you respawn as another, so the dead ones are not kept. The restore is
-registered on every enable because the module's cleanup list is emptied on each disable. A profile
-saved with the old Hide Armor toggle on and no armor sliders yet loads with all three at 1. ]]
+piece its name holds, and every part, decal and texture under it is faded. Every part blends from
+the value the game gave it and is never made more opaque, so parts it keeps hidden at 1 stay
+hidden. A value that changed since the last write is taken as the game's new one, so hiding done by
+the game is not undone. Parts that store.outfitHidden reports as held hidden are left alone, and
+the parts of a PistonwareOutfit folder fade with the slider of the body part their welds lead to.
+The game only rarely resets transparency, so the values are applied again every 0.1 s rather than
+each frame. On disable a part goes back to the game's value only while it still holds the last
+write; for a part held hidden that value goes into the record store.outfitHidden gives, to be put
+back when it is let go. Body parts used to be forced to 0 on disable, which showed parts the game
+hides. The values recorded for one character are dropped when you respawn as another, so the dead
+ones are not kept. The restore is registered on every enable because the module's cleanup list is
+emptied on each disable. A profile saved with the old Hide Armor toggle on and no armor sliders yet
+loads with all three at 1. ]]
 run(function()
 	local transparency
 	local sliders = {}
 	local armor = {}
 	local connection
 	local restoreTransparency
-	local originalTransparency = {}
+	local originalTransparency = setmetatable({}, {__mode = 'k'})
+	local written = setmetatable({}, {__mode = 'k'})
 	local lastCharacter
 
 	local parts = {
@@ -19034,13 +19078,20 @@ run(function()
 	end
 
 	local function fade(instance, value)
-		if originalTransparency[instance] == nil then
-			originalTransparency[instance] = instance.Transparency
-		end
+		if store.outfitHidden and store.outfitHidden(instance) then return end
+		local now = instance.Transparency
 		local original = originalTransparency[instance]
-		if original < 1 then
-			instance.Transparency = original + (1 - original) * value
+		if original == nil or written[instance] ~= now then
+			original = now
+			originalTransparency[instance] = now
 		end
+		if original < 1 then
+			local goal = original + (1 - original) * value
+			if goal ~= now then
+				instance.Transparency = goal
+			end
+		end
+		written[instance] = instance.Transparency
 	end
 
 	local function fadeAll(root, value)
@@ -19070,6 +19121,7 @@ run(function()
 		if not character then return end
 		if character ~= lastCharacter then
 			table.clear(originalTransparency)
+			table.clear(written)
 			lastCharacter = character
 		end
 
@@ -19077,18 +19129,12 @@ run(function()
 			local part = character:FindFirstChild(partName)
 			local slider = sliders[partName]
 			if part and slider and part:IsA('BasePart') then
-				if originalTransparency[part] == nil then
-					originalTransparency[part] = part.Transparency
-				end
-				part.Transparency = slider.value
+				fade(part, slider.value)
 
 				if partName == 'Head' then
 					local face = part:FindFirstChild('face')
 					if face and face:IsA('Decal') then
-						if originalTransparency[face] == nil then
-							originalTransparency[face] = face.Transparency
-						end
-						face.Transparency = slider.value
+						fade(face, slider.value)
 					end
 				end
 			end
@@ -19100,6 +19146,28 @@ run(function()
 				local part = kitSkin:FindFirstChild(partName)
 				if part then
 					fadeAll(part, sliders[partName].value)
+				end
+			end
+		end
+
+		local outfit = character:FindFirstChild('PistonwareOutfit')
+		if outfit then
+			local items = outfit:GetDescendants()
+			local welds = {}
+			for _, item in items do
+				if item:IsA('JointInstance') and item.Part0 and item.Part1 then
+					welds[item.Part1] = item.Part0
+				end
+			end
+			for _, item in items do
+				local base = if item:IsA('BasePart') then item elseif item:IsA('Decal') then item.Parent else nil
+				for _ = 1, 16 do
+					base = base and welds[base]
+					if not base or base.Parent == character then break end
+				end
+				local slider = base and base.Parent == character and sliders[base.Name]
+				if slider then
+					fade(item, slider.value)
 				end
 			end
 		end
@@ -19139,28 +19207,18 @@ run(function()
 		end
 
 		for instance, original in originalTransparency do
-			if instance.Parent then
+			local held = store.outfitHidden and store.outfitHidden(instance)
+			if held then
+				if held.was == written[instance] then
+					held.was = original
+				end
+			elseif instance.Parent and instance.Transparency == written[instance] then
 				instance.Transparency = original
 			end
 		end
 
-		local character = getCharacter()
-		if character then
-			for _, partName in parts do
-				local part = character:FindFirstChild(partName)
-				if part and part:IsA('BasePart') then
-					part.Transparency = 0
-				end
-			end
-
-			local head = character:FindFirstChild('Head')
-			local face = head and head:FindFirstChild('face')
-			if face and face:IsA('Decal') then
-				face.Transparency = 0
-			end
-		end
-
 		table.clear(originalTransparency)
+		table.clear(written)
 		lastCharacter = nil
 	end
 
@@ -23369,6 +23427,18 @@ run(function()
 	})
 end)
 	
+--[[ Tells the Optimizer that one of the effect changers turned on or off. While a changer is
+enabled, the Optimizer hides its matching effect toggle and keeps its stubs off that effect's
+controllers, since a stub live under the changer would swallow what it plays; both come back when
+the changer goes off. Until the Optimizer registers, nothing is published and this changes
+nothing. ]]
+local function syncEffectOptimizer()
+	local refresh = store.OptimizerEffectsRefresh
+	if type(refresh) == 'function' then
+		pcall(refresh)
+	end
+end
+
 --[[ Bed Break Effect
 Plays the bed break effect chosen in Effect whenever a bed is broken. With firesignal it fires
 BedBreakEffectTriggered at the game's own listener. Without it (Solara, Xeno) it calls
@@ -23402,6 +23472,7 @@ run(function()
 		toggled = function(on)
 			if on and not exec.FireSignal then
 				bedBreakEffect:clean(slinkyEvents.BedwarsBedBreak.Event:Connect(playBedBreakEffect))
+				syncEffectOptimizer()
 				return
 			end
 			if on then
@@ -23415,6 +23486,7 @@ run(function()
 	                })
 	            end))
 	        end
+			syncEffectOptimizer()
 		end,
 		about = 'Plays an effect of your choice when a bed is broken.'
 	})
@@ -24091,6 +24163,21 @@ run(function()
 	local mode
 	local list
 	local nameToId = {}
+	-- What KillEffectType was before the changer took it, put back when it goes off. The game's
+	-- death listener guards a nil attribute (its default effect plays) but indexes killEffects with
+	-- any string it is given, so one that names no effect errors on every final kill.
+	local savedKillEffect
+
+	-- The attribute value the changer stands for: a BedWars effect name from the game's meta, or the
+	-- Custom key the registration in toggled answers for. Names saved in old profiles can drop out
+	-- of the game's meta, and a missing one falls back to 'none' -- a real KillEffectType whose
+	-- killEffects entry always exists -- instead of a Custom key nothing registered.
+	local function chosenKillEffect()
+		if mode.value == 'Bedwars' then
+			return nameToId[list.value] or 'none'
+		end
+		return 'Custom'..mode.value
+	end
 	
 	local killeffects = {
 		Gravity = function(_, _, char, _)
@@ -24206,16 +24293,22 @@ run(function()
 						end
 					}
 				end
+				savedKillEffect = lplr:GetAttribute('KillEffectType')
 				killEffect:clean(lplr:GetAttributeChangedSignal('KillEffectType'):Connect(function()
-					lplr:SetAttribute('KillEffectType', mode.value == 'Bedwars' and nameToId[list.value] or 'Custom'..mode.value)
+					lplr:SetAttribute('KillEffectType', chosenKillEffect())
 				end))
-				lplr:SetAttribute('KillEffectType', mode.value == 'Bedwars' and nameToId[list.value] or 'Custom'..mode.value)
+				lplr:SetAttribute('KillEffectType', chosenKillEffect())
 			else
 				for i in killeffects do
 					bedwars.KillEffectController.killEffects['Custom'..i] = nil
 				end
-				lplr:SetAttribute('KillEffectType', 'default')
+				-- The menu flips enabled off and disconnects the watcher above before toggled runs, so
+				-- this restore is not fought. 'default' is not one of the game's KillEffectTypes and
+				-- left its death listener erroring on every final kill after the changer went off.
+				lplr:SetAttribute('KillEffectType', savedKillEffect)
+				savedKillEffect = nil
 			end
+			syncEffectOptimizer()
 		end,
 		about = 'Plays your chosen effect when you get a final kill.\nUse any BedWars effect or Gravity, Lightning or Delete.'
 	})
@@ -24228,7 +24321,7 @@ run(function()
 		changed = function(val)
 			list.row.Visible = val == 'Bedwars'
 			if killEffect.enabled then
-				lplr:SetAttribute('KillEffectType', val == 'Bedwars' and nameToId[list.value] or 'Custom'..val)
+				lplr:SetAttribute('KillEffectType', chosenKillEffect())
 			end
 		end
 	})
@@ -24242,7 +24335,7 @@ run(function()
 		choices = killEffectName,
 		changed = function(val)
 			if killEffect.enabled then
-				lplr:SetAttribute('KillEffectType', nameToId[val])
+				lplr:SetAttribute('KillEffectType', chosenKillEffect())
 			end
 		end,
 		sub = true
@@ -26021,6 +26114,7 @@ run(function()
 		toggled = function(on)
 			if on and not exec.Connections then
 				winEffect:clean(slinkyEvents.MatchEndEvent.Event:Connect(playWinEffect))
+				syncEffectOptimizer()
 				return
 			end
 			if on then
@@ -26035,6 +26129,7 @@ run(function()
 					end
 				end))
 			end
+			syncEffectOptimizer()
 		end,
 		about = 'Plays the win effect of your choice when a match ends.\nOnly you can see it.'
 	})

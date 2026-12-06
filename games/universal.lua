@@ -9307,8 +9307,12 @@ run(function()
 end)
 
 --[[ Cape
-Hangs a cape on your back that swings with your speed, showing the Pistonware piston, your own image
-or a .webm video. It is hidden in first person.
+Hangs a cape on your back that swings with your speed, showing the Pistonware piston, your own
+image or a .webm video. It is hidden in first person. Its motor is made again whenever the body
+part it hangs from (UpperTorso, else the root) is not the one in your character, so a body part
+swapped after you spawn does not leave it on the old one. While you are dead it is hidden and held
+still with the motor taken off, since a dead character's joints are broken and the cape would fall;
+a cape part destroyed anyway is built again by switching the module off and on.
 
 The cape hangs off the camera, not the character, so a check for descendants of lplr.Character
 never covers it; the PistonwareSelf attribute marks it as yours for anything that strips the world,
@@ -9333,8 +9337,12 @@ run(function()
 	local function createMotor(char)
 		if motor then 
 			motor:Destroy() 
+			motor = nil
 		end
-		part.Parent = gameCamera
+		if not part or not pcall(function() part.Parent = gameCamera end) then
+			return
+		end
+		part.Anchored = false
 		motor = Instance.new('Motor6D')
 		motor.MaxVelocity = 0.08
 		motor.Part0 = part
@@ -9393,12 +9401,34 @@ run(function()
 
 				local gen = generation
 				repeat
-					if motor and entitylib.isAlive then
-						local velo = math.min(entitylib.character.RootPart.Velocity.Magnitude, 90)
-						motor.DesiredAngle = math.rad(6) + math.rad(velo) + (velo > 1 and math.abs(math.cos(tick() * 5)) / 3 or 0)
+					if part.Parent ~= gameCamera and not pcall(function() part.Parent = gameCamera end) then
+						task.defer(function()
+							if cape.enabled and generation == gen then
+								cape:flip()
+								cape:flip()
+							end
+						end)
+						break
 					end
-					capesurface.Enabled = (gameCamera.CFrame.Position - gameCamera.Focus.Position).Magnitude > 0.6
-					part.Transparency = (gameCamera.CFrame.Position - gameCamera.Focus.Position).Magnitude > 0.6 and 0 or 1
+					local char = entitylib.isAlive and entitylib.character or nil
+					local alive = char ~= nil and char.Humanoid.Health > 0
+					if alive then
+						local want = char.Character:FindFirstChild('UpperTorso') or char.RootPart
+						if not (motor and motor.Parent == part and motor.Part1 == want) then
+							createMotor(char)
+						end
+						if motor then
+							local velo = math.min(char.RootPart.Velocity.Magnitude, 90)
+							motor.DesiredAngle = math.rad(6) + math.rad(velo) + (velo > 1 and math.abs(math.cos(tick() * 5)) / 3 or 0)
+						end
+					elseif motor then
+						motor:Destroy()
+						motor = nil
+						part.Anchored = true
+					end
+					local shown = alive and (gameCamera.CFrame.Position - gameCamera.Focus.Position).Magnitude > 0.6
+					capesurface.Enabled = shown
+					part.Transparency = shown and 0 or 1
 					task.wait()
 				until not cape.enabled or generation ~= gen
 			else
