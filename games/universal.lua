@@ -4933,7 +4933,8 @@ chams stop drawing. Targetable and Friend can change after a cham is made: in Be
 is an attribute that can land after everyone is built (every time while RegionLock or AutoQueueDodge
 hold the load-in), and EntityUpdated then announces every entity, so the filter is asked again
 there. A late update after removal makes nothing. EntityUpdated also fires for health and equipment,
-where it costs three field checks. ]]
+where it costs three field checks. Roblox draws at most 31 Highlights at once, so Highlight mode
+keeps the 28 nearest the camera on and the rest off, rechecked every 0.5 s. ]]
 run(function()
 	local chams
 	local targets
@@ -4994,6 +4995,39 @@ run(function()
 		end
 	end
 	
+	-- Roblox draws at most 31 Highlights at once, the game's and every other module's included, and
+	-- one past that simply does not show. Highlight mode keeps HIGHLIGHT_CAP on, nearest the camera
+	-- first, rechecked every 0.5 s; a disabled Highlight does not count.
+	local HIGHLIGHT_CAP = 28
+	local capOrder, capDistance, capClock = {}, {}, 0
+	local function capHighlights()
+		table.clear(capOrder)
+		for ent, cham in reference do
+			if typeof(cham) == 'Instance' then table.insert(capOrder, ent) end
+		end
+		if slinky.threadFix then
+			setthreadidentity(8)
+		end
+		if #capOrder <= HIGHLIGHT_CAP then
+			for _, ent in capOrder do
+				if not reference[ent].Enabled then reference[ent].Enabled = true end
+			end
+			return
+		end
+		local camera = workspace.CurrentCamera or gameCamera
+		local origin = camera and camera.CFrame.Position or Vector3.zero
+		table.clear(capDistance)
+		for _, ent in capOrder do
+			local root = ent.RootPart
+			capDistance[ent] = root and (root.Position - origin).Magnitude or math.huge
+		end
+		table.sort(capOrder, function(a, b) return capDistance[a] < capDistance[b] end)
+		for index, ent in capOrder do
+			local on = index <= HIGHLIGHT_CAP
+			if reference[ent].Enabled ~= on then reference[ent].Enabled = on end
+		end
+	end
+
 	local function removed(ent)
 		if reference[ent] then
 			if slinky.threadFix then
@@ -5063,6 +5097,14 @@ run(function()
 					end
 					added(v)
 				end
+				capClock = 0
+				capHighlights()
+				chams:clean(runService.Heartbeat:Connect(function(dt)
+					capClock += dt
+					if capClock < 0.5 then return end
+					capClock = 0
+					if mode.value == 'Highlight' then capHighlights() end
+				end))
 			else
 				for i in reference do
 					removed(i)

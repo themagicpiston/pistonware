@@ -1465,11 +1465,7 @@ if matchPlaces[game.PlaceId] and not (type(previousHold) == 'table' and previous
 				-- 'load', 'dodge', or nil to keep waiting, plus the reason. You join the smaller
 				-- team, so yours is only known once the teams are uneven; with even teams you are
 				-- the extra player on either side, and the veto has to pass against both.
-				local function decide(teams, waitedOut)
-					local sides, pending = snapshot(teams)
-					if #sides ~= 2 then
-						return 'load', 'this is not a two-team queue'
-					end
+				local function decideTwoTeams(sides, pending, waitedOut)
 					local a, b = sides[1], sides[2]
 					local small, large = a, b
 					if #a.players > #b.players then
@@ -1529,6 +1525,112 @@ if matchPlaces[game.PlaceId] and not (type(previousHold) == 'table' and previous
 						return 'load', reason
 					end
 					return 'dodge', 'no advanced rule matches this lobby'
+				end
+
+				-- Squads (three or more teams): you join a team with an open slot and the fewest
+				-- players, so every such team is a team you could end up on, and each check has to
+				-- pass for all of them. The rank veto is judged against each enemy team on its own;
+				-- the short-team check compares your team with the biggest other one; Advanced looks
+				-- for a reason to load against all the enemy players together.
+				local function decideSquads(sides, pending, waitedOut)
+					local open, counts = {}, {}
+					local fewest, biggest = math.huge, 0
+					for _, side in sides do
+						table.insert(counts, tostring(#side.players))
+						biggest = math.max(biggest, #side.players)
+						if #side.players < side.size then
+							table.insert(open, side)
+							fewest = math.min(fewest, #side.players)
+						end
+					end
+					if #open == 0 then
+						return 'dodge', 'every team is already full'
+					end
+					local candidates = {}
+					for _, side in open do
+						if #side.players == fewest then
+							table.insert(candidates, side)
+						end
+					end
+
+					local settled = #open == 1 and (fewest + 1 >= open[1].size or pending == 0)
+					local allShort = pending == 0
+					for _, side in sides do
+						if #side.players ~= side.size - 1 then
+							allShort = false
+						end
+					end
+					if not (settled or allShort or waitedOut) then
+						return nil, ('%s, %d still loading in'):format(table.concat(counts, ' v '), pending)
+					end
+
+					local everyone = {lplr}
+					for _, side in sides do
+						for _, plr in side.players do
+							table.insert(everyone, plr)
+						end
+					end
+					if not fetchRanks(everyone) then
+						return nil, 'looking up ranks'
+					end
+
+					local function enemyPlayers(mine)
+						local list = {}
+						for _, side in sides do
+							if side ~= mine then
+								for _, plr in side.players do
+									table.insert(list, plr)
+								end
+							end
+						end
+						return list
+					end
+
+					for _, candidate in candidates do
+						local mine = withMe(candidate.players)
+						for _, side in sides do
+							if side ~= candidate then
+								local veto = vetoReason(side.players, mine)
+								if veto then
+									return 'dodge', veto..(side.name ~= '' and ' on '..side.name or '')
+								end
+							end
+						end
+					end
+					if settings.shortTeam ~= false and fewest + 1 < biggest then
+						return 'dodge', ('you would be in a %dv%d'):format(fewest + 1, biggest)
+					end
+					if not settings.advanced then
+						return 'load', 'the teams pass your checks'
+					end
+					if allShort and settings.extraPlayerSquads ~= false then
+						return 'load', ('%dv%d on every team'):format(fewest + 1, fewest)
+					end
+					local reason
+					for _, candidate in candidates do
+						local found = matchReason(enemyPlayers(candidate), withMe(candidate.players))
+						if not found then
+							return 'dodge', 'no advanced rule matches this lobby'
+						end
+						reason = reason or found
+					end
+					return 'load', reason
+				end
+
+				-- Mode picks the rules; a queue of the other kind is not judged. Settings written
+				-- before Mode existed have none and keep the two-team rules.
+				local function decide(teams, waitedOut)
+					local sides, pending = snapshot(teams)
+					if settings.mode == 'Squads' then
+						if #sides < 3 then
+							return 'load', 'this is not a squads queue'
+						end
+						return decideSquads(sides, pending, waitedOut)
+					end
+					if #sides ~= 2 then
+						return 'load', 'this is not a two-team queue'
+					end
+					return decideTwoTeams(sides, pending, waitedOut)
 				end
 
 				local started = os.clock()

@@ -587,7 +587,7 @@ run(function()
 	end)
 end)
 
-for _, v in {'AntiRagdoll', 'TriggerBot', 'SilentAim', 'AutoRejoin', 'Rejoin', 'Disabler', 'Timer', 'ServerHop', 'MouseTP', 'MurderMystery', 'Swim', 'Jesus', 'Invisible', 'Desync', 'Waypoints', 'PlayerModel'} do
+for _, v in {'AntiRagdoll', 'TriggerBot', 'SilentAim', 'AutoRejoin', 'Rejoin', 'Disabler', 'Timer', 'ServerHop', 'MouseTP', 'MurderMystery', 'Swim', 'Jesus', 'Invisible', 'Desync', 'Waypoints', 'PlayerModel', 'Killaura'} do
 	slinky:remove(v)
 end
 
@@ -1445,6 +1445,52 @@ run(function()
 	})
 
 	slinky:clean(function() stopEmote() end)
+end)
+
+--[[ Match Lookup
+Opens your match history in the game's own match history window, whose UserID/Username box looks
+up any other player's. It asks MatchHistoryController:requestMatchHistory for your name
+(RequestMatchHistory, which answers {player, matchHistory} for any player) and opens the answer the
+way the moderators' panel does:
+AppController:openApp with MatchHistoryModerationApp as the app MatchHistoryApp. It switches itself
+off as soon as it is turned on. Both come from the game's modules through require, so where the
+lobby has no Knit (Solara, Xeno) the module is not offered. ]]
+run(function()
+	if needsKnit('Match Lookup') then return end
+	local ok, controller = pcall(function() return bedwars.MatchHistoryController end)
+	if not (ok and type(controller) == 'table') then
+		exec.hide('Match Lookup', "needs BedWars' Knit, which this executor cannot load")
+		return
+	end
+
+	local matchLookup
+	local opening = false
+
+	local function openHistory()
+		if opening then return end
+		opening = true
+		local done, err = pcall(function()
+			local appController = require(replicatedStorage.rbxts_include.node_modules['@easy-games']['game-core'].out.client.controllers['app-controller']).AppController
+			local app = require(lplr.PlayerScripts.TS.controllers.global['match-history'].ui['match-history-moderation-app']).MatchHistoryModerationApp
+			local data = bedwars.MatchHistoryController:requestMatchHistory(lplr.Name):expect()
+			if type(data) ~= 'table' then error('no match history came back', 0) end
+			appController:openApp({app = app, appId = 'MatchHistoryApp'}, data)
+		end)
+		opening = false
+		if not done then
+			notif('Match Lookup', 'Could not open your match history: '..tostring(err), 5, 'warning')
+		end
+	end
+
+	matchLookup = utility:module('Match Lookup', {
+		toggled = function(on)
+			if on then
+				matchLookup:flip()
+				task.spawn(openHistory)
+			end
+		end,
+		about = 'Opens match history for you or any player.'
+	})
 end)
 
 --[[ UI Cleanup

@@ -353,6 +353,37 @@ local function queueStart(name, callback)
 	end)
 end
 
+--[[ A module's start runs its toggled(true) in a thread of its own, and most loops there end on
+their next `until not module.enabled`. Switched off and on again inside one of their waits (a
+pre-match wait, say), the old loop found the module on again and kept going next to the new one:
+AntiFall then made two floors. So the start thread is kept (component.runThread), and a start that
+finds the last one still parked holds back: enabled reads false (deferring is set) until that run
+ends through its own code, flags and all, for up to RUN_HANDOVER seconds (the longest loop delays
+are 5 s sliders), then it goes ahead. The switch shows on meanwhile; a flip during the hold is a
+switch-off (flip turns deferring back into on first), and the held start is dropped by its token.
+A run that never yields, or a module that restarts itself from its own run, is not held. ]]
+local RUN_HANDOVER = 5
+local function startRun(component, props, token)
+	local old = component.runThread
+	if old and old ~= coroutine.running() and coroutine.status(old) == 'suspended' then
+		component.enabled = false
+		component.deferring = true
+		local deadline = os.clock() + RUN_HANDOVER
+		while coroutine.status(old) == 'suspended' and os.clock() < deadline do
+			task.wait()
+		end
+		if component.startToken ~= token or not component.deferring then return end
+		component.deferring = nil
+		component.enabled = true
+		if slinky.loaded ~= nil then
+			slinky:updateOverlay()
+		end
+		slinky:requestSave()
+	end
+	component.runThread = coroutine.running()
+	props.toggled(true)
+end
+
 local function loadJson(path)
 	local success, data = pcall(function()
 		return httpService:JSONDecode(readfile(path))
@@ -11545,8 +11576,8 @@ else
 		gui = 'enabled flip frame switch options',
 		overlay = 'enabled flip bind hudSlot updateColor',
 		settingsPane = 'enabled',
-		module = 'bind edit frame info startToken switch targetPriority autoWinAware autoWinClimb connection',
-		legitModule = 'category frame hudSlot startToken switch visible',
+		module = 'bind edit frame info startToken runThread deferring switch targetPriority autoWinAware autoWinClimb connection',
+		legitModule = 'category frame hudSlot startToken runThread deferring switch visible',
 		keybind = 'binding mobile',
 		toggle = 'bind',
 		targets = 'milo',
@@ -16834,6 +16865,10 @@ components.legitModule = function(props, children, api)
 	end
 
 	function component:flip()
+		if self.deferring then
+			self.deferring = nil
+			self.enabled = true
+		end
 		self.enabled = not self.enabled
 		if self.frame then
 			self.frame.Visible = self.enabled
@@ -16848,17 +16883,18 @@ components.legitModule = function(props, children, api)
 		end
 
 		slinky:requestSave()
+		local token = self.enabled and {} or nil
+		self.startToken = token
 		if slinky.applying and self.enabled then
-			local token = {}
-			self.startToken = token
 			queueStart(props.name, function()
 				if self.enabled and self.startToken == token then
-					props.toggled(true)
+					startRun(self, props, token)
 				end
 			end)
+		elseif self.enabled then
+			task.spawn(startRun, self, props, token)
 		else
-			self.startToken = nil
-			task.spawn(props.toggled, self.enabled)
+			task.spawn(props.toggled, false)
 		end
 	end
 
@@ -17054,6 +17090,10 @@ components.module = function(props, children, api)
 			setthreadidentity(8)
 		end
 
+		if self.deferring then
+			self.deferring = nil
+			self.enabled = true
+		end
 		self.enabled = not self.enabled
 		local enabled = self.enabled
 		view.Switch:Set(self.enabled, liveAccent(self.index, 0.025))
@@ -17077,17 +17117,18 @@ components.module = function(props, children, api)
 		end
 
 		slinky:requestSave()
+		local token = enabled and {} or nil
+		self.startToken = token
 		if slinky.applying and enabled then
-			local token = {}
-			self.startToken = token
 			queueStart(props.name, function()
 				if self.enabled and self.startToken == token then
-					props.toggled(true)
+					startRun(self, props, token)
 				end
 			end)
+		elseif enabled then
+			task.spawn(startRun, self, props, token)
 		else
-			self.startToken = nil
-			task.spawn(props.toggled, enabled)
+			task.spawn(props.toggled, false)
 		end
 	end
 

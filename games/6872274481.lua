@@ -13089,6 +13089,68 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 		end
 	end)
 
+	--[[ Two more KnitStart requests come back broken the same way. FavoriteKitController stores
+	GetFavoriteKits' answer as Bedwars.favoriteKits, so it holds the RemoteFunction and the draft's kit
+	list errors as it mounts (kit-shop-item-list takes its keys) and shows no kits. StatsController
+	errors on the RemoteFunction's missing globalStats and never stores the stats. From 2 s after the
+	hook is in, or 15 s on as above, each one still broken is asked again every 3 s for up to 45 s:
+	favourite kits through the controller's own updateStore, stats with the SetStats it dispatches.
+	A stats answer that is a table ends its retries even without globalStats. ]]
+	task.spawn(function()
+		if knitless.active then return end
+		local favorites = knit.Controllers.FavoriteKitController
+		local started, hookedAt, nextTry = os.clock(), nil, 0
+		local favoritesDone = type(favorites) ~= 'table' or type(favorites.updateStore) ~= 'function'
+		local statsDone = false
+		while slinky.loaded ~= nil and not (favoritesDone and statsDone) and os.clock() - started < 45 do
+			if shared.PistonwareNamecallTop ~= nil and not hookedAt then hookedAt = os.clock() end
+			local due = (hookedAt and os.clock() - hookedAt >= 2) or os.clock() - started > 15
+			if due and os.clock() >= nextTry then
+				nextTry = os.clock() + 3
+				local ok, state = pcall(function() return bedwars.Store:getState() end)
+				if not ok or type(state) ~= 'table' then break end
+				if not favoritesDone then
+					if type(state.Bedwars) == 'table' and type(state.Bedwars.favoriteKits) ~= 'table' then
+						local fixed, fixError = pcall(function() favorites:updateStore() end)
+						local now = bedwars.Store:getState().Bedwars
+						favoritesDone = type(now) == 'table' and type(now.favoriteKits) == 'table'
+						if favoritesDone then
+							bufferCall('print', 'bedwars.favoritekits', 'favourite kits fetched again')
+						elseif not fixed then
+							bufferCall('warn', 'bedwars.favoritekits', 'favourite kits retry failed: '..tostring(fixError))
+						end
+					else
+						favoritesDone = true
+					end
+				end
+				if not statsDone then
+					if type(state.Leaderboard) == 'table' and state.Leaderboard.globalStats == nil then
+						local asked, stats = pcall(function()
+							return client:Get('FetchStats'):CallServer()
+						end)
+						if slinky.loaded == nil then return end
+						if asked and type(stats) == 'table' then
+							statsDone = true
+							local stored, storeError = pcall(function()
+								bedwars.Store:dispatch({
+									type = 'SetStats',
+									globalStats = stats.globalStats,
+									queues = stats.queues,
+									rankStats = stats.rankStats,
+									blitzRankRating = stats.blitzRankRating
+								})
+							end)
+							bufferCall('print', 'bedwars.stats', 'stats fetched again'..(stored and '' or '; store: '..tostring(storeError)))
+						end
+					else
+						statsDone = true
+					end
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+
 	--[[ Loads the game's BedwarsShop for AutoBuy into bedwars.Shop and bedwars.ShopItems, retrying every
 	0.5 s for up to 60 s. Delta and the knitless layer require it at the thread's own identity: on
 	Delta bedwars-shop is already in the module cache (builder-util and the game's shop controllers
@@ -17155,10 +17217,13 @@ Shows an icon over the things your kit collects (bees, orbs, flowers, stars, hid
 for every kit you play, Kit Fusion's second kit included. The game adds these tags on its own thread
 at identity 2, and a billboard parented to slinky.gui (CoreGui or gethui where the identity can be
 set) from that thread fails, so the tag signals only note what came and went and the module's own
-loop builds and removes. The identity is raised to 8, or 7 on an executor whose ceiling is lower,
-where setthreadidentity(8) throws. A sweep once a second picks up models whose parts had not
-streamed in and failed builds. The icons' borders are in the GUI colour and follow its changes
-while the module is on. ]]
+loop builds and removes. Some executors drop a raised identity when the thread yields, so it is
+raised again before every pass of the loop, every build and every change to the icons: to 8, or 7
+on an executor whose ceiling is lower, where setthreadidentity(8) throws. If an icon still cannot go
+in slinky.gui, it and every later one go in a ScreenGui of their own in PlayerGui, which any thread
+can write to; in developer mode the first failure of each kind is printed. A sweep once a second
+picks up models whose parts had not streamed in and failed builds. The icons' borders are in the
+GUI colour and follow its changes while the module is on. ]]
 run(function()
 	local kitESP
 	local background
@@ -17170,6 +17235,9 @@ run(function()
 	local connections = {}
 	local folder = Instance.new('Folder')
 	folder.Parent = slinky.gui
+	local playerHolder
+	local menuFailed = false
+	local playerGuiFailed = false
 
 	local espKits = {
 		alchemist = {'alchemist_ingedients', 'wild_flower'},
@@ -17189,13 +17257,37 @@ run(function()
 		end
 	end
 
-	local function added(ent, icon)
-		if reference[ent] or not ent.Parent then return end
-		local part = ent:IsA('BasePart') and ent or ent:IsA('Model') and (ent.PrimaryPart or ent:FindFirstChild('Root') or ent:FindFirstChildWhichIsA('BasePart', true))
-		if not part then return end
+	local function eachBillboard(write)
+		if next(reference) == nil then return end
+		task.spawn(function()
+			raiseIdentity()
+			for _, billboard in reference do
+				pcall(write, billboard)
+			end
+		end)
+	end
 
+	local function devLog(message)
+		if shared.PistonwareDeveloper ~= true then return end
+		local identity = '?'
+		pcall(function() identity = tostring(getthreadidentity()) end)
+		warn('[pistonware] KitESP: ' .. message .. ' (identity ' .. identity .. ')')
+	end
+
+	local function playerGuiHolder()
+		if playerHolder and playerHolder.Parent then return playerHolder end
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		if not playerGui then error('no PlayerGui yet', 0) end
+		local holder = Instance.new('ScreenGui')
+		holder.ResetOnSpawn = false
+		holder.Parent = playerGui
+		playerHolder = holder
+		return holder
+	end
+
+	local function build(part, icon, inPlayerGui)
 		local billboard
-		local ok = pcall(function()
+		local ok, err = pcall(function()
 			billboard = Instance.new('BillboardGui')
 			billboard.Name = icon
 			billboard.StudsOffsetWorldSpace = Vector3.new(0, 3, 0)
@@ -17205,7 +17297,8 @@ run(function()
 			billboard.ClipsDescendants = false
 			billboard.Adornee = part
 			billboard.Enabled = not clickGuiOpen()
-			billboard.Parent = folder
+			billboard.Parent = inPlayerGui and playerGuiHolder() or folder
+			if billboard.Parent == nil then error('the parent did not take', 0) end
 			local plate = Instance.new('Frame')
 			plate.Name = 'Plate'
 			plate.Size = UDim2.fromScale(1, 1)
@@ -17226,10 +17319,36 @@ run(function()
 			image.Image = iconOk and type(iconImage) == 'string' and iconImage or ''
 			image.Parent = plate
 		end)
-		if ok then
-			reference[ent] = billboard
-		elseif billboard then
+		if ok then return billboard end
+		if billboard then
 			pcall(function() billboard:Destroy() end)
+		end
+		return nil, err
+	end
+
+	local function added(ent, icon)
+		if reference[ent] or not ent.Parent or not kitESP.enabled then return end
+		local part = ent:IsA('BasePart') and ent or ent:IsA('Model') and (ent.PrimaryPart or ent:FindFirstChild('Root') or ent:FindFirstChildWhichIsA('BasePart', true))
+		if not part then return end
+
+		raiseIdentity()
+		local billboard, err
+		if not menuFailed then
+			billboard, err = build(part, icon, false)
+			if not billboard then
+				menuFailed = true
+				devLog('an icon could not go in the menu, using PlayerGui from now on: ' .. tostring(err))
+			end
+		end
+		if not billboard then
+			billboard, err = build(part, icon, true)
+			if not billboard and not playerGuiFailed then
+				playerGuiFailed = true
+				devLog('an icon could not go in PlayerGui either: ' .. tostring(err))
+			end
+		end
+		if billboard then
+			reference[ent] = billboard
 		end
 	end
 
@@ -17250,6 +17369,11 @@ run(function()
 		table.clear(pending)
 		table.clear(removing)
 		pcall(function() folder:ClearAllChildren() end)
+		if playerHolder then
+			local holder = playerHolder
+			playerHolder = nil
+			pcall(function() holder:Destroy() end)
+		end
 	end
 
 	kitESP = render:module('KitESP', {
@@ -17257,17 +17381,15 @@ run(function()
 			raiseIdentity()
 			if on then
 				loaderStyle.follow(kitESP, function(accent)
-					raiseIdentity()
-					for _, billboard in reference do
-						pcall(function()
-							billboard.Plate.UIStroke.Color = accent
-						end)
-					end
+					eachBillboard(function(billboard)
+						billboard.Plate.UIStroke.Color = accent
+					end)
 				end)
 				kitESP:clean(clearAll)
 				local current, lastHidden
 				local nextSweep = 0
 				repeat
+					raiseIdentity()
 					local now = os.clock()
 					if now >= nextSweep then
 						nextSweep = now + 1
@@ -17327,11 +17449,9 @@ run(function()
 
 	scale = kitESP:slider('Scale', {
 		changed = function(val)
-			for _, v in reference do
-				pcall(function()
-					v.Size = UDim2.fromOffset(36 * val, 36 * val)
-				end)
-			end
+			eachBillboard(function(billboard)
+				billboard.Size = UDim2.fromOffset(36 * val, 36 * val)
+			end)
 		end,
 		default = 1,
 		min = 0.1,
@@ -17343,13 +17463,11 @@ run(function()
 			if color.row then
 				color.row.Visible = callback
 			end
-			for _, v in reference do
-				pcall(function()
-					v.Plate.BackgroundTransparency = 1 - (callback and color.opacity or 0)
-					v.Plate.UIStroke.Enabled = callback
-					v.Plate.Icon.Size = callback and UDim2.fromScale(0.8, 0.8) or UDim2.fromScale(1, 1)
-				end)
-			end
+			eachBillboard(function(billboard)
+				billboard.Plate.BackgroundTransparency = 1 - (callback and color.opacity or 0)
+				billboard.Plate.UIStroke.Enabled = callback
+				billboard.Plate.Icon.Size = callback and UDim2.fromScale(0.8, 0.8) or UDim2.fromScale(1, 1)
+			end)
 		end,
 		default = true
 	})
@@ -17359,12 +17477,10 @@ run(function()
 		value = loaderStyle.Value,
 		opacity = 1 - loaderStyle.Transparency,
 		changed = function(hue, sat, val, opacity)
-			for _, v in reference do
-				pcall(function()
-					v.Plate.BackgroundColor3 = Color3.fromHSV(hue, sat, val)
-					v.Plate.BackgroundTransparency = 1 - (background.enabled and opacity or 0)
-				end)
-			end
+			eachBillboard(function(billboard)
+				billboard.Plate.BackgroundColor3 = Color3.fromHSV(hue, sat, val)
+				billboard.Plate.BackgroundTransparency = 1 - (background.enabled and opacity or 0)
+			end)
 		end,
 		sub = true
 	})
@@ -19858,10 +19974,11 @@ end)
 Drops your iron, diamonds, emeralds and gold once you fall 50 studs below the bottom of the lowest
 block, when no balloon can save you, and can reset you after. The map is scanned a slice per frame
 from a copy, as AutoBalloon does. Owl check holds the drop while an OwlLiftForce is on your root
-part. ]]
+part, and Pearl check while a telepearl is still in your inventory. ]]
 run(function()
 	local autoVoidDrop
 	local owlCheck
+	local pearlCheck
 	local autoReset
 	
 	autoVoidDrop = inventory:module('AutoVoidDrop', {
@@ -19886,7 +20003,8 @@ run(function()
 					if entitylib.isAlive then
 						local root = entitylib.character.RootPart
 						if root.Position.Y < lowestpoint and (lplr.Character:GetAttribute('InflatedBalloons') or 0) <= 0 and not getItem('balloon') then
-							if not owlCheck.enabled or not root:FindFirstChild('OwlLiftForce') then
+							if (not owlCheck.enabled or not root:FindFirstChild('OwlLiftForce'))
+								and not (pearlCheck.enabled and getItem('telepearl')) then
 								local dropped = false
 	
 								for _, item in {'iron', 'diamond', 'emerald', 'gold'} do
@@ -19920,6 +20038,10 @@ run(function()
 	owlCheck = autoVoidDrop:toggle('Owl check', {
 		default = true,
 		about = 'Holds onto your items if an owl is coming for them'
+	})
+	pearlCheck = autoVoidDrop:toggle('Pearl check', {
+		default = true,
+		about = 'Holds onto your items if a Telepearl is coming for them'
 	})
 	autoReset = autoVoidDrop:toggle('Auto Reset', {
 		default = true,
@@ -20483,6 +20605,53 @@ run(function()
 	end)
 end)
 	
+--[[ Match Lookup
+Opens your match history in the game's own match history window, whose UserID/Username box looks
+up any other player's. It asks MatchHistoryController:requestMatchHistory for your name
+(RequestMatchHistory, which answers {player, matchHistory} for any player) and opens the answer the
+way the moderators' panel does:
+AppController:openApp with MatchHistoryModerationApp as the app MatchHistoryApp. It switches itself
+off as soon as it is turned on. Both come from the game's modules through require; without Knit
+(Solara, Xeno) the stand-in Knit has no MatchHistoryController and the module is not offered. ]]
+run(function()
+	local ok, controller = pcall(function()
+		return bedwars.Knit.Controllers.MatchHistoryController
+	end)
+	if not (ok and type(controller) == 'table') then
+		exec.hide('Match Lookup', "needs BedWars' Knit, which this executor cannot load")
+		return
+	end
+
+	local matchLookup
+	local opening = false
+
+	local function openHistory()
+		if opening then return end
+		opening = true
+		local done, err = pcall(function()
+			local appController = require(replicatedStorage.rbxts_include.node_modules['@easy-games']['game-core'].out.client.controllers['app-controller']).AppController
+			local app = require(lplr.PlayerScripts.TS.controllers.global['match-history'].ui['match-history-moderation-app']).MatchHistoryModerationApp
+			local data = controller:requestMatchHistory(lplr.Name):expect()
+			if type(data) ~= 'table' then error('no match history came back', 0) end
+			appController:openApp({app = app, appId = 'MatchHistoryApp'}, data)
+		end)
+		opening = false
+		if not done then
+			notif('Match Lookup', 'Could not open your match history: '..tostring(err), 5, 'warning')
+		end
+	end
+
+	matchLookup = utility:module('Match Lookup', {
+		toggled = function(on)
+			if on then
+				matchLookup:flip()
+				task.spawn(openHistory)
+			end
+		end,
+		about = 'Opens match history for you or any player.'
+	})
+end)
+
 --[[ TrapDisabler
 Stops enemy traps from going off on you. Each trap's controller (snap-trap, invisible-landmine,
 teleport-block and void-teleport-portal) reports you stepping on it through one remote, and
@@ -20726,8 +20895,11 @@ run(function()
 end)
 	
 --[[ BedProtector
-Walls your own bed in with the strongest blocks you have, Layers deep, then switches itself off and
-says how many cells were left open. TNT, siege TNT and cannons are never used.
+Walls your own bed in with your blocks, Layers deep, then switches itself off and says how many cells
+were left open. TNT, siege TNT and cannons are never used. Mode orders the block types once at the
+start, Strongest by block health and Amount by how many you carry (the stronger first on a tie), and
+every cell takes the first type in that order you still have. Layers are built from the bed out, so
+in Strongest the strongest blocks end up against the bed.
 
 Every placement goes through the game's BlockCpsController, which silently cancels a block placed
 less than half an interval after the last one. Blocks are paced one per 1 /
@@ -20737,11 +20909,12 @@ after its answers (up to 1.5 s): the game shows a predicted block at once and ta
 server refuses. Up to four passes.
 
 A bed is two cells long, and the beds block handler's getContainedPositions gives both. Layer n is
-every cell n steps up or sideways from the nearest bed cell, built bottom-up. Each layer uses its
-own block type while it lasts, then whatever is left. Nobody can stand in the defense, you included.
+every cell n steps up or sideways from the nearest bed cell, built bottom-up. Nobody can stand in
+the defense, you included.
 ]]
 run(function()
 	local bedProtector
+	local mode
 	local layers
 	local building = false
 
@@ -20774,16 +20947,24 @@ run(function()
 		end
 	end
 
-	local function getBlocks()
-		local blocks = {}
+	local function getBlocks(byAmount)
+		local blocks, byType = {}, {}
 		for _, item in store.inventory.inventory.items do
 			local meta = bedwars.ItemMeta[item.itemType]
 			local block = meta and meta.block
 			if block and not SKIP_BLOCKS[item.itemType] then
-				table.insert(blocks, {item.itemType, block.health or 0})
+				local entry = byType[item.itemType]
+				if not entry then
+					entry = {item.itemType, block.health or 0, 0}
+					byType[item.itemType] = entry
+					table.insert(blocks, entry)
+				end
+				entry[3] += tonumber(item.amount) or 0
 			end
 		end
+		local key = byAmount and 3 or 2
 		table.sort(blocks, function(a, b)
+			if a[key] ~= b[key] then return a[key] > b[key] end
 			return a[2] > b[2]
 		end)
 		return blocks
@@ -20841,12 +21022,9 @@ run(function()
 		return positions
 	end
 
-	local function pickBlock(blocks, layer)
-		for i = math.min(layer, #blocks), #blocks do
-			if getItem(blocks[i][1]) then return blocks[i][1] end
-		end
-		for i = math.min(layer, #blocks) - 1, 1, -1 do
-			if getItem(blocks[i][1]) then return blocks[i][1] end
+	local function pickBlock(blocks)
+		for _, entry in blocks do
+			if getItem(entry[1]) then return entry[1] end
 		end
 	end
 
@@ -20860,7 +21038,7 @@ run(function()
 				return
 			end
 
-			local blocks = getBlocks()
+			local blocks = getBlocks(mode.value == 'Amount')
 			if #blocks == 0 then
 				notif('BedProtector', 'No blocks to build with', 5)
 				bedProtector:flip()
@@ -20893,7 +21071,7 @@ run(function()
 						local sentHere = 0
 						for _, cell in positions do
 							if not getPlacedBlock(cell * 3) then
-								local item = pickBlock(blocks, layer)
+								local item = pickBlock(blocks)
 								if not item then
 									ranOut = true
 									break
@@ -20933,13 +21111,18 @@ run(function()
 				bedProtector:flip()
 			end
 		end,
-		about = 'Walls your bed in with the strongest blocks you have.'
+		about = 'Walls your bed in with the blocks you have.'
+	})
+	mode = bedProtector:dropdown('Mode', {
+		choices = {'Strongest', 'Amount'},
+		default = 'Strongest',
+		about = 'Uses your strongest blocks first, or the ones you have the most of.'
 	})
 	layers = bedProtector:slider('Layers', {
 		min = 1,
 		max = 4,
 		default = 2,
-		about = 'How many layers deep to build. The strongest blocks go against the bed.'
+		about = 'How many layers deep to build, starting next to the bed.'
 	})
 end)
 	
@@ -23427,11 +23610,10 @@ run(function()
 	})
 end)
 	
---[[ Tells the Optimizer that one of the effect changers turned on or off. While a changer is
-enabled, the Optimizer hides its matching effect toggle and keeps its stubs off that effect's
-controllers, since a stub live under the changer would swallow what it plays; both come back when
-the changer goes off. Until the Optimizer registers, nothing is published and this changes
-nothing. ]]
+--[[ Tells the Optimizer that one of the effect changers turned on or off. A changer turning on
+turns the Optimizer's matching effect toggle off (and turning that toggle on turns the changer
+off), since a stub live under the changer would swallow what it plays. Until the Optimizer
+registers, nothing is published and this changes nothing. ]]
 local function syncEffectOptimizer()
 	local refresh = store.OptimizerEffectsRefresh
 	if type(refresh) == 'function' then
