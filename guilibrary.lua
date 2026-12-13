@@ -6237,9 +6237,11 @@ connects the menu's Visible watcher, the hint refresh and the Escape sources.
 
 On Solara the menu goes in PlayerGui: its signal callbacks cannot read anything inside gethui's
 container or CoreGui ('lacking capability Plugin'), and probing for that did not work. Elsewhere
-with setthreadidentity it goes in gethui on desktop and CoreGui on touch devices, where the client
-empties the gethui container and a ScreenGui destroyed under the menu can crash it. PlayerGui is the
-fallback when neither parent takes.
+with setthreadidentity it goes in CoreGui, which game scripts cannot read either. gethui comes only
+when CoreGui refuses it, and never on touch devices, where the client empties the gethui container
+and a ScreenGui destroyed under the menu can crash it. Madium's gethui container costs frames for
+every object inside, whether drawn or not: with the menu's ~27,000 the owner's PC measured 72 fps
+there, 318 in CoreGui and 242 in PlayerGui (12-12). PlayerGui is the fallback when neither takes.
 
 The menu frame sits at ZIndex 3, above HUD windows and widgets at 2, with the dim at 0.
 slinky.menuOpen mirrors its visibility, as reading the Instance from a thread without the raised
@@ -6263,13 +6265,17 @@ function build.root()
 	end)
 	if slinky.threadFix and not callbacksBlocked then
 		pcall(function() gui.OnTopOfCoreBlur = true end)
-		local hidden = (not inputService.TouchEnabled) and gethui and select(2, pcall(gethui)) or nil
-		if typeof(hidden) ~= 'Instance' or hidden:IsA('LayerCollector') then
-			hidden = nil
-		end
 		local parented = pcall(function()
-			gui.Parent = hidden or cloneref(game:GetService('CoreGui'))
+			gui.Parent = cloneref(game:GetService('CoreGui'))
 		end) and gui.Parent ~= nil
+		if not parented and not inputService.TouchEnabled then
+			local hidden = gethui and select(2, pcall(gethui)) or nil
+			if typeof(hidden) == 'Instance' and not hidden:IsA('LayerCollector') then
+				parented = pcall(function()
+					gui.Parent = hidden
+				end) and gui.Parent ~= nil
+			end
+		end
 		if not parented then
 			gui.Parent = cloneref(game:GetService('Players')).LocalPlayer.PlayerGui
 			gui.ResetOnSpawn = false

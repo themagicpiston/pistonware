@@ -2405,25 +2405,6 @@ slinky:clean(function()
 end)
 else
 local deltaMode, deltaClosed, deltaTop
---[[ The only methods the hook acts on: everything registered is FireServer or InvokeServer, plus the
-GetPrimaryPartCFrame stand-in above. An executor whose hookmetamethod takes a call filter (Madium:
-AnyFilter/NamecallFilter, the fifth argument) is handed one, so every other namecall in the game
-skips this Lua function entirely; unfiltered, BedWars' thousands of namecalls a frame each pay for
-getnamecallmethod and two lookups in Lua. With a filter in place a watch or observe on any other
-method is refused, as if unsupported. ]]
-local HOOKED_METHODS = {FireServer = true, InvokeServer = true, GetPrimaryPartCFrame = true}
-local namecallFilter, namecallFiltered
-local function makeNamecallFilter()
-    if type(AnyFilter) ~= 'table' or type(NamecallFilter) ~= 'table' then return nil end
-    local ok, filter = pcall(function()
-        local list = {}
-        for method in HOOKED_METHODS do
-            table.insert(list, NamecallFilter.new(method))
-        end
-        return AnyFilter.new(list)
-    end)
-    return ok and filter or nil
-end
 local function installDelta()
     if deltaMode then return true end
     if deltaClosed then return false end
@@ -2435,16 +2416,7 @@ local function installDelta()
     oldNamecall = reuse and first or current
 
     if type(hookmetamethod) == 'function' then
-        namecallFilter = makeNamecallFilter()
-        local ok, original
-        if namecallFilter then
-            ok, original = pcall(hookmetamethod, game, '__namecall', namecallHook, true, namecallFilter)
-            namecallFiltered = ok
-        end
-        if not ok then
-            namecallFiltered = false
-            ok, original = pcall(hookmetamethod, game, '__namecall', namecallHook)
-        end
+        local ok, original = pcall(hookmetamethod, game, '__namecall', namecallHook)
         if not ok then
             deltaClosed = true
             return false
@@ -2471,22 +2443,20 @@ local function installDelta()
     shared.PistonwareNamecallHook = namecallHook
     shared.PistonwareNamecallTop = deltaTop
     shared.PistonwareNamecallRest = nil
-    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s%s, %s) %.2fs after Knit started',
-        deltaMode, namecallFiltered and ', filtered' or '', rawequal(deltaTop, current) and 'hooked in place' or 'slot replaced',
+    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s, %s) %.2fs after Knit started',
+        deltaMode, rawequal(deltaTop, current) and 'hooked in place' or 'slot replaced',
         os.clock() - (namecallGuard.knitReadyAt or os.clock())))
     return true
 end
 
 local watch, observe = namecallGuard.watch, namecallGuard.observe
-function namecallGuard.watch(inst, method, ...)
+function namecallGuard.watch(...)
     if deltaClosed then return false end
-    if namecallFiltered and not HOOKED_METHODS[method] then return false end
-    return watch(inst, method, ...)
+    return watch(...)
 end
-function namecallGuard.observe(inst, method, ...)
+function namecallGuard.observe(...)
     if deltaClosed then return nil end
-    if namecallFiltered and not HOOKED_METHODS[method] then return nil end
-    return observe(inst, method, ...)
+    return observe(...)
 end
 
 slinky:clean(runService.Heartbeat:Connect(function()
