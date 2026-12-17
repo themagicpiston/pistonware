@@ -1265,14 +1265,20 @@ local function getNearGround(range)
 	return closest
 end
 
+--[[ Every shield a character has, added up: a potion, an enchant, Hephaestus' mech and so on are one
+Shield_<type> attribute each. TotalShield is the game's own sum of the same shields, so it only
+counts where no single one is there. ]]
 local function getShieldAttribute(char)
-	local total = 0
+	local total, found = 0, false
 	for name, val in char:GetAttributes() do
-		if type(val) == "number" and val > 0 and name:find("Shield") then
-			total += val
+		if type(val) == 'number' and name:sub(1, 7) == 'Shield_' then
+			found = true
+			total += math.max(val, 0)
 		end
 	end
-	return total
+	if found then return total end
+	local all = char:GetAttribute('TotalShield')
+	return type(all) == 'number' and math.max(all, 0) or 0
 end
 
 local function _baseGetSpeed()
@@ -2074,9 +2080,11 @@ run(function()
 		return (health or 100) + getShieldAttribute(char), maxHealth or 100
 	end
 
-	--[[ The signals that refresh an entity: Health, MaxHealth and every numeric Shield attribute, and
-	for a player PlayingAsKits (the attribute the game updates) and PlayingAsKit. A pseudo-signal
-	sets Friend and Target when it is connected. ]]
+	--[[ The signals that refresh an entity: Health, MaxHealth and every shield attribute, and for a
+	player PlayingAsKits (the attribute the game updates) and PlayingAsKit. A shield's attribute
+	only exists once the character has had that shield, so a mech summoned later has none to
+	watch when the entity is made: one pseudo-signal takes any shield attribute that changes.
+	The other sets Friend and Target when it is connected. ]]
 	entitylib.getUpdateConnections = function(ent)
 		local char = ent.Character
 		local tab = {
@@ -2096,11 +2104,15 @@ run(function()
 			table.insert(tab, ent.Player:GetAttributeChangedSignal('PlayingAsKit'))
 		end
 
-		for name, val in char:GetAttributes() do
-			if name:find('Shield') and type(val) == 'number' then
-				table.insert(tab, char:GetAttributeChangedSignal(name))
+		table.insert(tab, {
+			Connect = function(_, refresh)
+				return char.AttributeChanged:Connect(function(name)
+					if name == 'TotalShield' or name:sub(1, 7) == 'Shield_' then
+						refresh()
+					end
+				end)
 			end
-		end
+		})
 
 		return tab
 	end
@@ -13586,24 +13598,25 @@ end)
 Lets you swing your sword as fast as you click. ]]
 run(function()
 	if exec.skip('NoClickDelay') then return end
-	local old
+	local noClickDelay
 	
 	if exec.Knitless then
 		exec.hide('NoClickDelay', "needs BedWars' Knit, which this executor cannot load")
 		return
 	end
-	combat:module('NoClickDelay', {
+	noClickDelay = combat:module('NoClickDelay', {
 		label = 'No Hit Delay',
 		toggled = function(on)
-			if on then
-				old = bedwars.SwordController.isClickingTooFast
-				bedwars.SwordController.isClickingTooFast = function(self)
-					self.lastSwing = tick()
-					return false
-				end
-			else
-				bedwars.SwordController.isClickingTooFast = old
+			if not on then return end
+			local controller = bedwars.SwordController
+			local old = controller.isClickingTooFast
+			controller.isClickingTooFast = function(self)
+				self.lastSwing = tick()
+				return false
 			end
+			noClickDelay:clean(function()
+				controller.isClickingTooFast = old
+			end)
 		end,
 		about = 'Lets you swing your sword as fast as you click.'
 	})
@@ -14009,6 +14022,9 @@ run(function()
 					bedwars.SprintController:startSprinting()
 					return call
 				end
+				sprint:clean(function()
+					bedwars.SprintController.stopSprinting = old
+				end)
 				sprint:clean(entitylib.Events.LocalAdded:Connect(function() 
 					task.delay(0.1, function() 
 						bedwars.SprintController:stopSprinting() 
@@ -14016,7 +14032,6 @@ run(function()
 				end))
 				bedwars.SprintController:stopSprinting()
 			else
-				bedwars.SprintController.stopSprinting = old
 				bedwars.SprintController:stopSprinting()
 				if exec.Knitless then
 					bedwars.SprintController.attemptingSprint = false
@@ -14474,8 +14489,9 @@ run(function()
 					
 					return old(root, mass, dir, knockback, ...)
 				end
-			else
-				bedwars.KnockbackUtil.applyKnockback = old
+				velocity:clean(function()
+					bedwars.KnockbackUtil.applyKnockback = old
+				end)
 			end
 		end,
 		about = 'Reduces the amount of knockback you take.'
@@ -16339,29 +16355,28 @@ end)
 Removes slowdown while using items. ]]
 run(function()
 	if exec.skip('NoSlowdown') then return end
-	local old
+	local noSlowdown
 	
-	blatant:module('NoSlowdown', {
+	noSlowdown = blatant:module('NoSlowdown', {
 		label = 'No Slow',
 		toggled = function(on)
+			if not on then return end
 			local modifier = bedwars.SprintController:getMovementStatusModifier()
-			if on then
-				old = modifier.addModifier
-				modifier.addModifier = function(self, tab)
-					if tab.moveSpeedMultiplier then
-						tab.moveSpeedMultiplier = math.max(tab.moveSpeedMultiplier, 1)
-					end
-					return old(self, tab)
+			local old = modifier.addModifier
+			modifier.addModifier = function(self, tab)
+				if tab.moveSpeedMultiplier then
+					tab.moveSpeedMultiplier = math.max(tab.moveSpeedMultiplier, 1)
 				end
-	
-				for i in modifier.modifiers do
-					if (i.moveSpeedMultiplier or 1) < 1 then
-						modifier:removeModifier(i)
-					end
-				end
-			else
+				return old(self, tab)
+			end
+			noSlowdown:clean(function()
 				modifier.addModifier = old
-				old = nil
+			end)
+
+			for i in modifier.modifiers do
+				if (i.moveSpeedMultiplier or 1) < 1 then
+					modifier:removeModifier(i)
+				end
 			end
 		end,
 		about = 'Removes slowdown while using items.'
@@ -20869,6 +20884,9 @@ run(function()
 					if switchHotbarItem(block and block.target and block.target.blockInstance or nil) then return end
 					return old(self, maid, raycastparams, ...)
 				end
+				autoTool:clean(function()
+					bedwars.BlockBreaker.hitBlock = old
+				end)
 				autoTool:clean(runService.Heartbeat:Connect(function()
 					if not (switchBack.enabled and previous) or returning or os.clock() - lastHit < 0.35 or store.handHeld() then return end
 					local slot = previous
@@ -20881,8 +20899,6 @@ run(function()
 					end)
 				end))
 			else
-				bedwars.BlockBreaker.hitBlock = old
-				old = nil
 				previous, switchedTo = nil, nil
 			end
 		end,
@@ -23689,7 +23705,6 @@ tile. The kit mounts that tile only once the match spawns you, after a profile h
 this on, so it is caught as it appears in PlayerGui. ]]
 run(function()
 	local cleanKit
-	local oldspawnorb
 
 	local function hideEffect(obj)
 		if obj.Name == 'WindWalkerEffect' and obj:IsA('GuiObject') then
@@ -23703,8 +23718,11 @@ run(function()
 			local controller = bedwars.WindWalkerController
 			if on then
 				if controller then
-					oldspawnorb = rawget(controller, 'spawnOrb')
+					local oldspawnorb = rawget(controller, 'spawnOrb')
 					controller.spawnOrb = function() end
+					cleanKit:clean(function()
+						controller.spawnOrb = oldspawnorb
+					end)
 				end
 				cleanKit:clean(lplr.PlayerGui.DescendantAdded:Connect(hideEffect))
 				local zephyreffect = lplr.PlayerGui:FindFirstChild('WindWalkerEffect', true)
@@ -23712,10 +23730,6 @@ run(function()
 					hideEffect(zephyreffect)
 				end
 			else
-				if controller then
-					controller.spawnOrb = oldspawnorb
-				end
-				oldspawnorb = nil
 				local zephyreffect = lplr.PlayerGui:FindFirstChild('WindWalkerEffect', true)
 				if zephyreffect and zephyreffect:IsA('GuiObject') then
 					zephyreffect.Visible = true
@@ -24021,9 +24035,10 @@ run(function()
 				bedwars.FovController.getFOV = function() 
 					return amount.value 
 				end
-			else
-				bedwars.FovController.setFOV = old
-				bedwars.FovController.getFOV = old2
+				fov:clean(function()
+					bedwars.FovController.setFOV = old
+					bedwars.FovController.getFOV = old2
+				end)
 			end
 			
 			bedwars.FovController:setFOV(bedwars.Store:getState().Settings.fov)
@@ -24479,16 +24494,17 @@ run(function()
 				killEffect:clean(lplr:GetAttributeChangedSignal('KillEffectType'):Connect(function()
 					lplr:SetAttribute('KillEffectType', chosenKillEffect())
 				end))
+				-- The menu runs these in order, so the watcher above is gone first and this restore is not
+				-- fought. 'default' is not one of the game's KillEffectTypes and left its death listener
+				-- erroring on every final kill after the changer went off.
+				killEffect:clean(function()
+					for i in killeffects do
+						bedwars.KillEffectController.killEffects['Custom'..i] = nil
+					end
+					lplr:SetAttribute('KillEffectType', savedKillEffect)
+					savedKillEffect = nil
+				end)
 				lplr:SetAttribute('KillEffectType', chosenKillEffect())
-			else
-				for i in killeffects do
-					bedwars.KillEffectController.killEffects['Custom'..i] = nil
-				end
-				-- The menu flips enabled off and disconnects the watcher above before toggled runs, so
-				-- this restore is not fought. 'default' is not one of the game's KillEffectTypes and
-				-- left its death listener erroring on every final kill after the changer went off.
-				lplr:SetAttribute('KillEffectType', savedKillEffect)
-				savedKillEffect = nil
 			end
 			syncEffectOptimizer()
 		end,
@@ -25962,7 +25978,7 @@ run(function()
 					oldinvrender = nil
 				end
 	
-				if killFeed.enabled then
+				if oldkillfeed then
 					bedwars.KillFeedController.addToKillFeed = oldkillfeed
 					oldkillfeed = nil
 				end
@@ -26175,10 +26191,17 @@ run(function()
 	
 	viewmodel = legit:module('Viewmodel', {
 		toggled = function(on)
-			local viewmodel = gameCamera:FindFirstChild('Viewmodel')
+			local model = gameCamera:FindFirstChild('Viewmodel')
 			if on then
 				old = bedwars.ViewmodelController.playAnimation
-				oldc1 = viewmodel and viewmodel.RightHand.RightWrist.C1 or CFrame.identity
+				oldc1 = model and model.RightHand.RightWrist.C1 or CFrame.identity
+				viewmodel:clean(function()
+					bedwars.ViewmodelController.playAnimation = old
+					local current = gameCamera:FindFirstChild('Viewmodel')
+					if current then
+						current.RightHand.RightWrist.C1 = oldc1
+					end
+				end)
 				if noBob.enabled then
 					bedwars.ViewmodelController.playAnimation = function(self, animtype, ...)
 						if bedwars.AnimationType and animtype == bedwars.AnimationType.FP_WALK then return end
@@ -26187,7 +26210,7 @@ run(function()
 				end
 	
 				bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
-				if viewmodel then
+				if model then
 					gameCamera.Viewmodel.RightHand.RightWrist.C1 = oldc1 * CFrame.Angles(math.rad(rots[1].value), math.rad(rots[2].value), math.rad(rots[3].value))
 				end
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_DEPTH_OFFSET', -depth.value)
@@ -26197,19 +26220,14 @@ run(function()
 					muteBob()
 				end
 			else
-				bedwars.ViewmodelController.playAnimation = old
 				if exec.Knitless then
 					unmuteBob()
 				end
-				if viewmodel then
-					viewmodel.RightHand.RightWrist.C1 = oldc1
-				end
-	
+
 				bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_DEPTH_OFFSET', 0)
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_HORIZONTAL_OFFSET', 0)
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_VERTICAL_OFFSET', 0)
-				old = nil
 			end
 		end,
 		about = 'Moves and rotates the item you hold in first person.\nCan also stop it bobbing as you walk.'
@@ -26360,12 +26378,14 @@ run(function()
 				bedwars.UserInputController.getUserInputType = function()
 					return spoofedType
 				end
+				deviceSpoofer:clean(function()
+					bedwars.UserInputController.getUserInputType = realGetUserInputType
+				end)
 
 				sendInputType(spoofedType)
-			else
-				bedwars.UserInputController.getUserInputType = realGetUserInputType
+			elseif realInputType then
 				sendInputType(realInputType)
-				realGetUserInputType = nil
+				realInputType = nil
 			end
 		end,
 		info = function()

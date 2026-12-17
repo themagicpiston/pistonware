@@ -9059,7 +9059,11 @@ run(function()
 					if murderer == lplr then return true end
 					return murderer == ent.Player or sheriff == ent.Player
 				end
-	
+				murderMystery:clean(function()
+					entitylib.getEntityColor = oldgetcolor
+					entitylib.targetCheck = oldtargetable
+				end)
+
 				for _, v in playersService:GetPlayers() do
 					playerAdded(v)
 				end
@@ -9067,8 +9071,6 @@ run(function()
 				murderMystery:clean(playersService.PlayerAdded:Connect(playerAdded))
 				entitylib.refresh()
 			else
-				entitylib.getEntityColor = oldgetcolor
-				entitylib.targetCheck = oldtargetable
 				entitylib.refresh()
 			end
 		end,
@@ -9957,19 +9959,18 @@ Changes how wide your camera can see. ]]
 run(function()
 	local fov
 	local amount
-	local oldfov
 	
 	fov = legit:module('FOV', {
 		toggled = function(on)
-			if on then
-				oldfov = gameCamera.FieldOfView
-				repeat
-					gameCamera.FieldOfView = amount.value
-					task.wait()
-				until not fov.enabled
-			else
+			if not on then return end
+			local oldfov = gameCamera.FieldOfView
+			fov:clean(function()
 				gameCamera.FieldOfView = oldfov
-			end
+			end)
+			repeat
+				gameCamera.FieldOfView = amount.value
+				task.wait()
+			until not fov.enabled
 		end,
 		about = 'Changes how wide your camera can see.'
 	})
@@ -10307,17 +10308,15 @@ Sets the time of day to the hour you choose. ]]
 run(function()
 	local timeChanger
 	local amount
-	local old
 	
 	timeChanger = legit:module('Time Changer', {
 		toggled = function(on)
-			if on then
-				old = lightingService.TimeOfDay
-				lightingService.TimeOfDay = amount.value..':00:00'
-			else
+			if not on then return end
+			local old = lightingService.TimeOfDay
+			lightingService.TimeOfDay = amount.value..':00:00'
+			timeChanger:clean(function()
 				lightingService.TimeOfDay = old
-				old = nil
-			end
+			end)
 		end,
 		about = 'Sets the time of day to the hour you choose.'
 	})

@@ -721,11 +721,13 @@ run(function()
 					bedwars.SprintController:startSprinting()
 					return call
 				end
+				sprint:clean(function()
+					bedwars.SprintController.stopSprinting = old
+				end)
 				sprint:clean(entitylib.Events.LocalAdded:Connect(function() bedwars.SprintController:stopSprinting() end))
 				bedwars.SprintController:stopSprinting()
 			else
 				if inputService.TouchEnabled then pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = true end) end
-				bedwars.SprintController.stopSprinting = old
 				bedwars.SprintController:stopSprinting()
 			end
 		end,
@@ -1124,12 +1126,14 @@ run(function()
 				bedwars.UserInputController.getUserInputType = function()
 					return spoofedType
 				end
+				deviceSpoofer:clean(function()
+					bedwars.UserInputController.getUserInputType = realGetUserInputType
+				end)
 
 				sendInputType(spoofedType)
-			else
-				bedwars.UserInputController.getUserInputType = realGetUserInputType
+			elseif realInputType then
 				sendInputType(realInputType)
-				realGetUserInputType = nil
+				realInputType = nil
 			end
 		end,
 		info = function()
