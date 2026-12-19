@@ -131,7 +131,7 @@
 	"Death Adder Aimbot": {"__on": false},
 	"Device Spoofer": {"__on": false, "__lobby": false, "device": "Mobile"},
 	"Disguise": {"__on": false, "__lobby": false, "disguise": "4753819513", "mode": "Character"},
-	"FOV": {"__on": true, "__lobby": false, "fov": 90},
+	"FOV": {"__on": true, "__lobby": false, "fov": 120},
 	"FPS": {"__on": false, "__lobby": false, "__pos": {"x": 1767, "y": 30}, "color": {"r": 0.9529, "g": 0.3647, "b": 0.0706, "a": 0}, "font": "BuilderSansMedium", "font_asset": "", "synced_to_mod_overlay": false},
 	"FPS Boost": {"__on": false, "hide_nametags": false, "kill_effects": true, "visualizer": true},
 	"FPS Unlocker": {"__on": true, "__lobby": true, "fps_cap": 999},
