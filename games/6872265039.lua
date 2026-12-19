@@ -1086,10 +1086,7 @@ run(function()
 			end
 		end
 		synced = true
-		repeat
-			writeSettings()
-			task.wait(1)
-		until slinky.loaded == nil
+		writeSettings()
 	end)
 end)
 --[[ DeviceSpoofer

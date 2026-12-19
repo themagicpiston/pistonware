@@ -12791,12 +12791,12 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	the EntityDeathEvent remote had (entityInstance, fromEntity, finalKill, respawnDuration and the
 	rest). A game build without that event still has the remote, which is then waited for as before. ]]
 	local deathZap = bedwars.ZapNetworking.EntityDeathEventZap
-	--[[ Forwards the game's match end, death, bed break, balloon, angel and grappling hook remotes to
+	--[[ Forwards the game's match end, death, bed break and grappling hook remotes to
 	slinkyEvents, fired from the dispatch pump rather than inside the remote's own dispatch. Deaths
 	come from EntityDeathEventZap when deathZap exists. WaitFor rejects a name the game's remotes do
 	not define (without Knit, after a minute); that event then stays silent with a log line and the
 	others still connect. ]]
-	for _, event in {'MatchEndEvent', 'EntityDeathEvent', 'BedwarsBedBreak', 'BalloonPopped', 'AngelProgress', 'GrapplingHookFunctions'} do
+	for _, event in {'MatchEndEvent', 'EntityDeathEvent', 'BedwarsBedBreak', 'GrapplingHookFunctions'} do
 		if not slinky.connections then return end
 		local forward = store.dispatchSafe(function(...)
 			slinkyEvents[event]:Fire(...)
@@ -12843,104 +12843,12 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 		end
 	end))
 
-	--[[ cache projectile names we care about ]]
-	local validProjectiles = {
-		arrow = true,
-		snowball = true,
-		telepearl = true,
-		pearl = true
-	}
-	--[[ Remembered per name. The launch handler below asks this of every child of workspace
-	for every tracked launch in the server, and lowering each name again every time was a
-	fresh string per child per shot. Names repeat, so the table stays small; the cap is only
-	a backstop. ]]
-	local trackedNames, trackedNameCount = {}, 0
-	local function isTrackedProjectile(name)
-		local cached = trackedNames[name]
-		if cached ~= nil then return cached end
-		local lower = tostring(name):lower()
-		local result = validProjectiles[lower] or lower:find('telepearl', 1, true) ~= nil
-		if type(name) == 'string' then
-			if trackedNameCount >= 1024 then
-				table.clear(trackedNames)
-				trackedNameCount = 0
-			end
-			trackedNames[name] = result
-			trackedNameCount += 1
-		end
-		return result
-	end
-
-	--[[ Turns ProjectileLaunchZap into slinkyEvents.ProjectileFired with the projectile instance, the
-	launch time and the shooter's position and velocity at launch. The projectile is the first
-	tracked workspace child within 25 studs of the origin, looked for in a task.defer after the
-	launch. Runs from the dispatch pump, so neither the reads nor the defer happen inside Zap's
-	dispatch. ]]
-	slinky:clean(bedwars.ZapNetworking.ProjectileLaunchZap.On(store.dispatchSafe(function(origin, projectileType, tool, shooter)
-		local launchedAt = os.clock()
-		local shooterPosition, shooterVelocity
-		pcall(function()
-			local character = shooter
-			if typeof(shooter) == 'Instance' and shooter:IsA('Player') then
-				character = shooter.Character
-			end
-			local root = character and (character.PrimaryPart or character:FindFirstChild('HumanoidRootPart'))
-			if root then
-				shooterPosition = root.Position
-				shooterVelocity = root.AssemblyLinearVelocity
-			end
-		end)
-		task.defer(function()
-			local lowerType = tostring(projectileType):lower()
-			if isTrackedProjectile(lowerType) then
-				for _, obj in ipairs(workspace:GetChildren()) do
-					if isTrackedProjectile(obj.Name) then
-						local root = obj:FindFirstChildWhichIsA("BasePart")
-						if root and (root.Position - origin).Magnitude < 25 then
-							slinkyEvents.ProjectileFired:Fire({
-								origin = origin,
-								projectile = obj,
-								tool = tool,
-								shooter = shooter,
-								launchedAt = launchedAt,
-								shooterPosition = shooterPosition,
-								shooterVelocity = shooterVelocity
-							})
-							break
-						end
-					end
-				end
-			end
-		end)
-	end)))
-
-	local projectileNames = {arrow = true, snowball = true}
-	-- Deferred dispatch: run from the dispatch pump, so no thread is started inside ChildAdded
-	slinky:clean(workspace.ChildAdded:Connect(store.dispatchSafe(function(child)
-		if projectileNames[child.Name:lower()] then
-			task.defer(function()
-				local root = child:FindFirstChildWhichIsA("BasePart")
-				if root then
-					slinkyEvents.ProjectileFired:Fire({
-						origin = root.Position,
-						projectile = child,
-						tool = nil,
-						shooter = lplr.Character,
-						launchedAt = os.clock(),
-						shooterPosition = root.Position,
-						shooterVelocity = root.AssemblyLinearVelocity,
-						fallback = true
-					})
-				end
-			end)
-		end
-	end)))
-	
 	--[[ Re-fires PlaceBlockEventZap and BreakBlockEventZap as slinkyEvents with blockRef.blockPosition
 	and the player (the fifth argument), from the dispatch pump rather than inside Zap's dispatch.
-	]]
+	slinkyEvents makes an event when it is first asked for, and only AutoWin asks for these two, so
+	until it has been started a block anyone places or breaks costs one lookup. ]]
 	for _, event in {'PlaceBlockEvent', 'BreakBlockEvent'} do
-		slinky:clean(bedwars.ZapNetworking[event..'Zap'].On(store.dispatchSafe(function(...)
+		local forward = store.dispatchSafe(function(...)
 			local data = {
 				blockRef = {
 					blockPosition = ...,
@@ -12948,7 +12856,12 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 				player = select(5, ...)
 			}
 			slinkyEvents[event]:Fire(data)
-		end)))
+		end)
+		slinky:clean(bedwars.ZapNetworking[event..'Zap'].On(function(...)
+			if rawget(slinkyEvents, event) then
+				forward(...)
+			end
+		end))
 	end
 
 	--[[
@@ -25342,11 +25255,18 @@ sizes it to the strip less 24 px. Hidden, the button takes no room and docks bes
 the corner it would lie unseen over the game's last button and take its taps. The corner's room is
 kept with UI Cleanup off too, and the bar is laid out again whenever Hide Pistonware Mobile Button
 is switched. After a change the GUI places its button at once and again after the frame's layout
-pass, as moving the padding fires no size signal. ]]
+pass, as moving the padding fires no size signal.
+
+No Item Catalog closes ItemCatalogPopup, which the game opens for 15 s at the first find of an item.
+The game hides its own notifications (NotificationApp) meanwhile and shows them again only from the
+popup's own close, so they are put back here. The sound it starts just before the popup is turned
+down on that one player: the Tier Upgrade popup plays the same asset and keeps it. Not stopped, as
+the game takes a player back into its pool when the sound ends, and sets the volume anew on reuse. ]]
 run(function()
 	local uiCleanup
 	local openInv
 	local killFeed
+	local noItemCatalog
 	local oldTabList
 	local hotbarApp = fieldPatch.constants and getRoactRender(require(lplr.PlayerScripts.TS.controllers.global.hotbar.ui['hotbar-app']).HotbarApp.render) or nil
 	local hotbarOpenInventory = not exec.Knitless and require(lplr.PlayerScripts.TS.controllers.global.hotbar.ui['hotbar-open-inventory']).HotbarOpenInventory or nil
@@ -25933,8 +25853,47 @@ run(function()
 		topbar.queue()
 	end
 
+	local function muteItemCatalog()
+		local sound = bedwars.SoundList.CATALOG_DISCOVERY
+		local folder = lightingService:FindFirstChild('GameAudioPlayers')
+		local newest
+		for _, player in sound and folder and folder:GetChildren() or {} do
+			if player:IsA('AudioPlayer') and player.Asset == sound and player.TimePosition < 0.25
+				and (not newest or player.TimePosition < newest.TimePosition) then
+				newest = player
+			end
+		end
+		if newest then
+			newest.Volume = 0
+		end
+	end
+
+	local function closeItemCatalog()
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		local popup = playerGui and playerGui:FindFirstChild('ItemCatalogPopup')
+		if not (popup and uiCleanup.enabled and noItemCatalog and noItemCatalog.enabled) then return end
+		popup.Enabled = false
+		pcall(muteItemCatalog)
+		local notifications = playerGui:FindFirstChild('NotificationApp')
+		if notifications then
+			notifications.Enabled = true
+		end
+		pcall(function()
+			bedwars.AppController:closeApp('ItemCatalogPopup')
+		end)
+	end
+
 	uiCleanup = legit:module('UI Cleanup', {
 		toggled = function(on)
+			local playerGui = on and lplr:FindFirstChildOfClass('PlayerGui')
+			if playerGui then
+				uiCleanup:clean(playerGui.ChildAdded:Connect(function(child)
+					if child.Name == 'ItemCatalogPopup' then
+						task.defer(closeItemCatalog)
+					end
+				end))
+				closeItemCatalog()
+			end
 			if exec.Knitless then
 				if on then
 					hud.start()
@@ -25992,7 +25951,7 @@ run(function()
 			end
 			topbar.refresh()
 		end,
-		about = 'Tidies up the BedWars HUD and removes clutter.\nCovers the health bar, hotbar, kill feed, player list, queue card and top bar.'
+		about = 'Tidies up the BedWars HUD and removes clutter.\nCovers the health bar, hotbar, kill feed, item catalog, player list, queue card and top bar.'
 	})
 	topbarPosition = uiCleanup:dropdown('Topbar Position', {
 		choices = {'Default', 'Middle'},
@@ -26071,6 +26030,11 @@ run(function()
 			end
 		end,
 		default = true
+	})
+	noItemCatalog = uiCleanup:toggle('No Item Catalog', {
+		changed = closeItemCatalog,
+		default = true,
+		about = 'Hides the Item Catalog popup and its sound when you find a new item.'
 	})
 	oldTabList = uiCleanup:toggle('Old Player List', {
 		changed = function(callback)
@@ -26255,7 +26219,7 @@ run(function()
 		end
 	})
 	vertical = viewmodel:slider('Vertical', {
-		min = -0.2,
+		min = -1,
 		max = 2,
 		default = -0.2,
 		decimal = 10,
