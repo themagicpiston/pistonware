@@ -12513,7 +12513,8 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	hotbar slot and equips it as well, since block damage is worked out from what the character
 	actually holds (BlockEngine.calculateBlockDamage takes the player). Without autotool the tool is
 	swapped in only when the last sword attack is more than 0.4 s back, which keeps the sword in
-	hand mid-fight; with autotool it always is. aim ({head = bool, torso = bool}, nil for both) picks
+	hand mid-fight; with autotool it always is, and with autotool 'keep' never (AutoWin, through
+	Nuker): whatever is held does the hitting. aim ({head = bool, torso = bool}, nil for both) picks
 	where blockcheck's lines start; with neither on the head is used. firstOnly (only for an
 	allowHit that turns down every block but the target) ends blockcheck's lines onto the block's
 	own cells at their first block, which allowHit then turns down as it would have anyway. ]]
@@ -12604,7 +12605,7 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 
 			local blockmeta = bedwars.ItemMeta[dblock.Name]
 			blockmeta = blockmeta and blockmeta.block
-			if blockmeta and (autotool or (workspace:GetServerTimeNow() - bedwars.SwordController.lastAttack) > 0.4) then
+			if blockmeta and autotool ~= 'keep' and (autotool or (workspace:GetServerTimeNow() - bedwars.SwordController.lastAttack) > 0.4) then
 				local breaktype = blockmeta.breakType
 				local tool = breaktype and (store.tools[breaktype] or getTool(breaktype))
 				if not tool and autotool then
@@ -12693,6 +12694,8 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	--[[ And that it asks allowHit before every hit. One from before ignores the argument, so a
 	caller that must keep a hit off somewhere checks this first. ]]
 	bedwars.breakBlockAllowHit = true
+	-- And that autotool 'keep' leaves the hand alone; one from before would swap for it.
+	bedwars.breakBlockKeepsHand = true
 
 	for _, v in Enum.NormalId:GetEnumItems() do
 		table.insert(sides, Vector3.FromNormalId(v) * 3)
