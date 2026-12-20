@@ -4296,10 +4296,10 @@ end
 
 --[[ Saved state. A profile is one file, pistonware/profiles/<name>.json: an entry per module, legit
 module and overlay under the name the menu shows, shared by the lobby and matches. What is not per
-profile is in settings.json beside it. Both are written one entry per line, so a file reads and
-compares line by line; reading is the executor's own JSON decoder. Saving merges into what the file
-held when it was read: the lobby knows nothing of the match modules and writes their entries back as
-they were. ]]
+profile is in settings.json beside it, with the list of profiles every game has. Both are written one
+entry per line, so a file reads and compares line by line; reading is the executor's own JSON decoder.
+Saving merges into what the file held when it was read: the lobby knows nothing of the match modules
+and writes their entries back as they were. ]]
 local store = {
 	folder = 'pistonware/profiles',
 	settingsPath = 'pistonware/profiles/settings.json',
@@ -4352,11 +4352,16 @@ do
 	place has a file of its own beside it, so nothing saved there reaches the BedWars profile and
 	nothing saved in BedWars switches a module on there. ]]
 	function store.path(name)
-		local place = tostring(slinky.place)
-		if place == MATCH_PLACE or place == LOBBY_PLACE then
+		if store.inBedwars() then
 			return bedwarsPath(name)
 		end
-		return store.folder..'/'..name..'.'..place..'.json'
+		return store.folder..'/'..name..'.'..tostring(slinky.place)..'.json'
+	end
+
+	-- Whether this place is the lobby or a match, which share their profiles.
+	function store.inBedwars()
+		local place = tostring(slinky.place)
+		return place == MATCH_PLACE or place == LOBBY_PLACE
 	end
 
 	-- Where this place keeps a module's on/off. The lobby has its own key beside the matches' in the
@@ -4890,11 +4895,78 @@ do
 		return names, store.keys(names)
 	end
 
+	--[[ The rows of the profile list in the place this is, and the profile in use there. settings.json
+	holds BedWars' as profiles and profile, and any other place's under places, by place id.
+
+	The list was once one for every game, and so was the profile in use. A place without an entry of
+	its own starts with default and those listed profiles it has a file of. Blatant or Legit with no
+	default beside it was only carried over from BedWars, so its file becomes that place's default. ]]
+	function store.ownProfiles(settings)
+		if store.inBedwars() then
+			return settings.profiles, settings.profile
+		end
+		local own = named(named(settings.places)[tostring(slinky.place)])
+		if type(own.profiles) == 'table' then
+			return own.profiles, own.profile
+		end
+
+		local default = store.path('default')
+		for _, name in {settings.profile == 'legit' and 'legit' or 'blatant', 'blatant', 'legit'} do
+			if not isfile(default) and isfile(store.path(name)) then
+				pcall(function()
+					local text = readfile(store.path(name))
+					writefile(default, text)
+					if readfile(default) == text and delfile then
+						delfile(store.path(name))
+					end
+				end)
+			end
+		end
+		local rows, inUse = {{name = 'default'}}, 'default'
+		for _, row in type(settings.profiles) == 'table' and settings.profiles or {} do
+			local name = type(row) == 'table' and row.name
+			if usableProfileName(name) and name ~= 'default' and isfile(store.path(name)) then
+				table.insert(rows, {name = name, used = row.used})
+				if name == settings.profile then
+					inUse = name
+				end
+			end
+		end
+		return rows, inUse
+	end
+
+	--[[ Puts this place's list and its profile in use into a settings table about to be written. A place
+	outside BedWars gets an entry once it has more than an untouched default. ]]
+	local function keepProfiles(settings, selected, rows)
+		if store.inBedwars() then
+			settings.profile, settings.profiles = selected, rows
+			return
+		end
+		local place, places = tostring(slinky.place), table.clone(named(settings.places))
+		local only = #rows == 1 and rows[1]
+		if places[place] == nil and selected == 'default' and only and not only.keys and not only.mobile then
+			return
+		end
+		places[place] = {profile = selected, profiles = rows}
+		settings.places = places
+	end
+
+	--[[ The loader and the server before name a profile to start with, and mean BedWars'. Any other place
+	starts with the one it had in use; a BedWars profile picked there is kept as BedWars' choice. ]]
+	function store.handOver(settings, name)
+		for _, row in (store.ownProfiles(settings)) do
+			if type(row) == 'table' and row.name == name then return end
+		end
+		if usableProfileName(name) and isfile(bedwarsPath(name)) then
+			settings.profile = name
+		end
+	end
+
 	--[[ What both files should hold now: what they held, with every object's own state over it. An
 	object that registered after the profile was applied and has not been given its entry yet is
 	left as the file has it, so its defaults cannot replace saved settings; one with no entry to
-	wait for counts as given. The profile list is saved as the settings file's own profiles, not
-	inside its category. ]]
+	wait for counts as given. The profile list is saved beside the categories, not inside its own
+	(keepProfiles). ]]
 	function store.gather(selected)
 		local profile = table.clone(store.profile)
 		for _, object in store.objects() do
@@ -4909,14 +4981,14 @@ do
 		end
 
 		local settings = table.clone(store.settings)
-		settings.profile = selected
 		local categories = table.clone(named(settings.categories))
 		local names, keys = settingsCategories()
 		for _, name in names do
 			local own = slinky.categories[name]:save()
 			if type(own) == 'table' then
 				if name == 'Profiles' then
-					settings.profiles, own.__items = own.__items, nil
+					keepProfiles(settings, selected, own.__items)
+					own.__items = nil
 				end
 				categories[keys[name]] = mergeSettings(categories[keys[name]], own)
 			end
@@ -4947,12 +5019,13 @@ do
 		end
 
 		local categories = named(settings.categories)
+		local profiles = store.ownProfiles(settings)
 		names, keys = settingsCategories()
 		for _, name in names do
 			local entry = store.copy(categories[keys[name]])
-			if name == 'Profiles' and type(settings.profiles) == 'table' then
+			if name == 'Profiles' and type(profiles) == 'table' then
 				entry = type(entry) == 'table' and entry or {}
-				entry.__items = store.copy(settings.profiles)
+				entry.__items = store.copy(profiles)
 			end
 			if type(entry) == 'table' then
 				slinky.categories[name]:load(entry)
@@ -5935,8 +6008,15 @@ function slinky:load(skipSettings, profile)
 			self:notify('Pistonware', 'Failed to load GUI settings.', 10, 'alert')
 			canSave = false
 		end
-		self.profile = profile or (settings and settings.profile) or 'default'
-	elseif profile then
+		if profile and not skipSettings and not store.inBedwars() then
+			if settings then
+				store.handOver(settings, profile)
+			end
+			profile = nil
+		end
+		local inUse = settings and select(2, store.ownProfiles(settings))
+		self.profile = profile or inUse or 'default'
+	elseif profile and (skipSettings or store.inBedwars()) then
 		self.profile = profile
 	end
 	if not usableProfileName(self.profile) then
@@ -6532,6 +6612,7 @@ function build.lists()
 			if old then
 				if old.profile ~= nil then new.profile = old.profile end
 				if old.profiles ~= nil then new.profiles = old.profiles end
+				if old.places ~= nil then new.places = old.places end
 				local oldSettings = type(old.settings) == 'table' and old.settings.settings
 				local theme = type(oldSettings) == 'table' and oldSettings.gui_theme
 				if theme ~= nil and theme ~= false then
@@ -6819,9 +6900,13 @@ function build.lists()
 	make the next manual run headless, with no way to ask for a key.
 
 	slinky:load is wrapped so the button highlight follows the active profile, and passes every
-	return value on, as main.lua reads the second. ]]
+	return value on, as main.lua reads the second.
+
+	The row only shows in the places the shipped profiles are made for. A game that gets its own
+	profiles goes into SHIPPED_PROFILE_PLACES with its place ids. ]]
 	do
 		local busy = false
+		local SHIPPED_PROFILE_PLACES = {[6872265039] = true, [6872274481] = true, [8444591321] = true, [8560631822] = true}
 		local pending, syncmessage = false, nil
 		local refreshConfigButtons
 		local extras = profilescategory.extras
@@ -6829,7 +6914,8 @@ function build.lists()
 			Name = 'SyncRow',
 			BackgroundTransparency = 1,
 			LayoutOrder = 1,
-			Size = UDim2.new(1, 0, 0, 34)
+			Size = UDim2.new(1, 0, 0, 34),
+			Visible = SHIPPED_PROFILE_PLACES[game.PlaceId] == true
 		}, extras)
 		ui.list(row, 8, true)
 
@@ -9296,7 +9382,8 @@ either side, radius 9, text 12 em, inside a #141414 round-ended capsule as far c
 spacing says (10 px is as tall as Roblox's pill). The piston face sits in the capsule's left end, 16
 px at spacing 0 and 24 at 8, kept even so it centres on whole pixels, with a quarter of its vertical
 margin moved from its right to its left, where it looks centred. It sits on the top bar 8 px right
-of the game's buttons (TopbarInset's left end), centred on the 44 px buttons 2 px up from the
+of the game's buttons (TopbarInset's left end), or where they began when they are hidden
+(slinky.topbarLeft, UI Cleanup), centred on the 44 px buttons 2 px up from the
 strip's bottom, in real pixels in the ScreenGui itself and under the menu (ZIndex 0). A client
 without TopbarInset throws on its signal, so that connection is under pcall. 'Watermark text follows
 GUI color' is saved under its own key because a saved value outlasts a new default. On a phone the
@@ -9728,7 +9815,7 @@ function build.modOverlay()
 		pcall(function()
 			local inset = guiService.TopbarInset
 			if inset.Height >= 44 then
-				left = inset.Min.X + MARK_GAP
+				left = slinky.topbarLeft or inset.Min.X + MARK_GAP
 				middle = inset.Max.Y - 2 - 22
 			end
 		end)
@@ -11575,7 +11662,7 @@ else
 		root = 'applying binding blur currentTooltip cursor downloader editing gui guiscale hideMenuButton holder init legit'
 			..' menuBind menuButton menuButtonFace menuButtonStroke menuButtonTransparency menuOpen multiKeybind notifications'
 			..' overlays pendingProfileCreate placeMenuButton profileLabel rainbowMode rainbowSpeed rainbowUpdateSpeed recolorProfileCards'
-			..' saveDeadline saveFailed saveNeeded saveQueued saveTime scale searchBar sortQueued teleportHooked',
+			..' robloxUi saveDeadline saveFailed saveNeeded saveQueued saveTime scale searchBar sortQueued teleportHooked topbarLeft',
 		categoryWindow = 'enabled flip frame options',
 		categoryList = 'enabled flip frame cardActions colorUpdate extras grid headerRow importFlags packCode quarantineButton resetCurrent'
 			..' selected selectedBadge selectedStroke selectedTitle showQuarantine update view',

@@ -8262,7 +8262,9 @@ local spamGeneration = 0
 Sends the lines from the list in order, or at random without a repeat until every line has gone, at
 the set delay; nothing is sent while the list is empty. Hide removes the chat's wait warning. In
 TextChatService chat that means hiding the warning in CoreGui's chat window, which can be missing or
-refuse the read at a low identity (Solara, Xeno), and then the warning stays. Legacy chat's Hide
+refuse the read at a low identity (Solara, Xeno), and then the warning stays. The window is built
+anew each time the chat is shown (the Optimizer's Hide Chat takes it down), so the whole chat is
+watched for its lines and not the window there is at the start. Legacy chat's Hide
 hooks the game's own OnNewSystemMessage handler and needs getconnections and hookfunction. ]]
 chatSpammer = utility:module('ChatSpammer', {
 	toggled = function(on)
@@ -8276,8 +8278,11 @@ chatSpammer = utility:module('ChatSpammer', {
 
 			if textChatService.ChatVersion == Enum.ChatVersion.TextChatService then
 				local function hideWaitNotices()
-					chatSpammer:clean(coreGui.ExperienceChat.appLayout.chatWindow.contentFrame.scrollingView.bottomLockedScrollView.scrollView.ChildAdded:Connect(function(msg)
-						if msg.Name:sub(1, 2) == '0-' and msg.TextMessage.BodyText.Text == '<font color="#d4d4d4">You must wait before sending another message.</font>' then
+					chatSpammer:clean(coreGui.ExperienceChat.DescendantAdded:Connect(function(msg)
+						if msg.Name:sub(1, 2) ~= '0-' or not (msg.Parent and msg.Parent.Name == 'scrollView') then return end
+						local line = msg:FindFirstChild('TextMessage')
+						local body = line and line:FindFirstChild('BodyText')
+						if body and body.Text == '<font color="#d4d4d4">You must wait before sending another message.</font>' then
 							msg.Visible = false
 						end
 					end))
@@ -10656,6 +10661,175 @@ run(function()
 		end,
 		about = 'How far out the camera is allowed to go. 14 is the game default'
 	})
+end)
+
+--[[ slinky.robloxUi: what UI Cleanup's Hide Roblox UI and the Optimizer's Hide Chat do.
+
+buttons(true) hides the pill at the top left with Roblox's menu, chat and voice buttons
+(UnibarLeftFrame); the Roblox logo beside it stays, as it opens the menu to leave with. Roblox keeps
+the pill's room free in TopbarInset, so slinky.topbarLeft says where it began and the watermark
+moves there.
+
+chat(true) switches the chat off through StarterGui, which takes down the window, the input, the
+channel tabs and the chat button and frees the / key. It does nothing to the bubbles over players,
+nor does BubbleChatConfiguration to those already up or shown by the game, and neither does disabling
+the ScreenGui they sit in: that ScreenGui is taken out of the chat and put back. Messages still go
+out and still reach MessageReceived, so AutoToxic, ChatSpammer and NameHider work on, and what
+ChatMover sets meanwhile shows when the chat is back.
+
+Roblox can build either again, so both are looked for as they come. The work in a signal is deferred:
+writing from inside one crashes some phone executors. Everything is put back on uninject. ]]
+run(function()
+	local starterGui = cloneref(game:GetService('StarterGui'))
+	local robloxUi = {}
+	local pill, chat = {hidden = false}, {hidden = false}
+
+	local function raise()
+		if slinky.threadFix then
+			pcall(setthreadidentity, 8)
+		end
+	end
+
+	local function drop(connections)
+		for _, connection in connections or {} do
+			connection:Disconnect()
+		end
+		return {}
+	end
+
+	local function hidePill()
+		if not pill.hidden then return end
+		raise()
+		pcall(function()
+			local app = coreGui:FindFirstChild('TopBarApp')
+			app = app and app:FindFirstChild('TopBarApp')
+			local frame = app and app:FindFirstChild('UnibarLeftFrame')
+			if not app then
+				-- Not built yet, right after joining.
+				pill.tries = (pill.tries or 0) + 1
+				if pill.tries <= 30 then
+					task.delay(1, hidePill)
+				end
+				return
+			end
+			if pill.app ~= app or pill.frame ~= frame then
+				pill.connections = drop(pill.connections)
+				pill.app, pill.frame = app, frame
+				table.insert(pill.connections, app.ChildAdded:Connect(function(child)
+					if child.Name == 'UnibarLeftFrame' then
+						task.defer(hidePill)
+					end
+				end))
+				if frame then
+					table.insert(pill.connections, frame:GetPropertyChangedSignal('Visible'):Connect(function()
+						task.defer(hidePill)
+					end))
+				end
+			end
+			if not frame then return end
+			local menu = frame:FindFirstChild('UnibarMenu')
+			local left = menu and menu.AbsolutePosition.X or 0
+			if left > 0 and slinky.topbarLeft ~= left then
+				slinky.topbarLeft = left
+				if slinky.updateOverlay then
+					slinky:updateOverlay()
+				end
+			elseif left <= 0 and not slinky.topbarLeft then
+				task.delay(1, hidePill)
+			end
+			if frame.Visible then
+				frame.Visible = false
+			end
+		end)
+	end
+
+	function robloxUi:buttons(hide)
+		hide = hide == true
+		if pill.hidden == hide then return end
+		pill.hidden = hide
+		if hide then
+			pill.tries = 0
+			hidePill()
+		else
+			raise()
+			pill.connections = drop(pill.connections)
+			slinky.topbarLeft = nil
+			pcall(function()
+				pill.frame.Visible = true
+			end)
+			pill.app, pill.frame = nil, nil
+			if slinky.updateOverlay then
+				pcall(slinky.updateOverlay, slinky)
+			end
+		end
+	end
+
+	local function hideBubbles()
+		if not chat.hidden then return end
+		raise()
+		pcall(function()
+			local app = coreGui:FindFirstChild('ExperienceChat')
+			if chat.app ~= app then
+				chat.app = app
+				chat.connections = drop(chat.connections)
+				table.insert(chat.connections, coreGui.ChildAdded:Connect(function(child)
+					if child.Name == 'ExperienceChat' then
+						task.defer(hideBubbles)
+					end
+				end))
+				if app then
+					table.insert(chat.connections, app.ChildAdded:Connect(function(child)
+						if child.Name == 'bubbleChat' then
+							task.defer(hideBubbles)
+						end
+					end))
+				end
+			end
+			local bubbles = app and app:FindFirstChild('bubbleChat')
+			if bubbles then
+				chat.bubbles = bubbles
+				bubbles.Parent = nil
+			end
+		end)
+	end
+
+	function robloxUi:chat(hide)
+		hide = hide == true
+		if chat.hidden == hide then return end
+		chat.hidden = hide
+		raise()
+		local config = textChatService:FindFirstChildOfClass('BubbleChatConfiguration')
+		if hide then
+			local ok, shown = pcall(starterGui.GetCoreGuiEnabled, starterGui, Enum.CoreGuiType.Chat)
+			chat.shown = not ok or shown
+			chat.talking = config and config.Enabled
+			pcall(starterGui.SetCoreGuiEnabled, starterGui, Enum.CoreGuiType.Chat, false)
+			if config then
+				config.Enabled = false
+			end
+			hideBubbles()
+			return
+		end
+		chat.connections = drop(chat.connections)
+		pcall(function()
+			-- Roblox may have built a new one meanwhile; the old one is then no longer its.
+			if chat.bubbles and chat.app and not chat.app:FindFirstChild('bubbleChat') then
+				chat.bubbles.Parent = chat.app
+			end
+		end)
+		chat.app, chat.bubbles = nil, nil
+		if config and chat.talking ~= nil then
+			config.Enabled = chat.talking
+		end
+		pcall(starterGui.SetCoreGuiEnabled, starterGui, Enum.CoreGuiType.Chat, chat.shown)
+	end
+
+	slinky.robloxUi = robloxUi
+	slinky:clean(function()
+		robloxUi:buttons(false)
+		robloxUi:chat(false)
+		slinky.robloxUi = nil
+	end)
 end)
 
 --[[ ChatMover

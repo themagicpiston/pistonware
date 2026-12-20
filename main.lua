@@ -765,7 +765,10 @@ local function finishLoading()
 					teleportScript = 'shared.PistonwareYieldBudget = '..budget..'\n'..teleportScript
 				end
 			end
-			teleportScript = 'shared.SlinkyCustomProfile = '..string.format('%q', slinky.profile or customProfile or 'default')..'\n'..teleportScript
+			-- Only BedWars hands its profile on: every other game starts with the one it keeps as its own.
+			if slinky.place == 6872274481 or slinky.place == 6872265039 then
+				teleportScript = 'shared.SlinkyCustomProfile = '..string.format('%q', slinky.profile or customProfile or 'default')..'\n'..teleportScript
+			end
 			teleportScript = [==[
 local previousHold = shared.PistonwareDodgeHold
 local matchPlaces = {[6872274481] = true, [8444591321] = true, [8560631822] = true}
@@ -1816,7 +1819,8 @@ written again to script_key as a global, in getgenv() and in _G: a load finding 
 player, and on several mobile executors those are three different tables.
 
 The place file comes from the cache when hasContent accepts it, else from GitHub with 4 tries;
-developer mode replaces nothing and fails the boot on a copy that does not compile. A 404 means an
+developer mode replaces nothing and fails the boot on a copy that does not compile. A 404 (some
+executors throw it instead of returning the text), or in developer mode no file at all, means an
 unsupported game: universal.lua is then the whole module set and the profile still loads. A body is
 taken only when it is no error page and compiles. On a repair boot with GitHub out of reach the
 intact copy on disk runs. A file that did not land on disk sets shared.PistonwareCacheWriteFailed
@@ -1888,6 +1892,8 @@ if not shared.SlinkyIndependent then
 	end
 
 	local gamePath = 'pistonware/games/'..game.PlaceId..'.lua'
+	-- The places with a file of their own; anywhere else a missing one is no failure.
+	local ADAPTER_PLACES = {[6872265039] = true, [6872274481] = true, [8444591321] = true, [8560631822] = true}
 	local gameScriptStarted = false
 	local adapterMissing = false
 	local rejected, compileError
@@ -1896,6 +1902,7 @@ if not shared.SlinkyIndependent then
 		gameScriptStarted = runGameScript(cached, tostring(game.PlaceId))
 	end
 	if not cached and shared.PistonwareDeveloper then
+		adapterMissing = not isfile(gamePath) and not ADAPTER_PLACES[game.PlaceId]
 		local ok, text = pcall(readfile, gamePath)
 		if isfile(gamePath) and ok and type(text) == 'string' and text:find('%S') then
 			local compileOk, chunk, err = pcall(rawLoadstring, text, tostring(game.PlaceId))
@@ -1910,7 +1917,9 @@ if not shared.SlinkyIndependent then
 			local suc, body = pcall(function()
 				return pistonwareHttpGet(projectRawUrl('games/'..game.PlaceId..'.lua'), true)
 			end)
-			if suc and body == '404: Not Found' then
+			local reply = tostring(body):lower()
+			if suc and body == '404: Not Found'
+				or not suc and (reply:find('http 404', 1, true) or reply:find('404 %(?not ?found')) then
 				adapterMissing = true
 				break
 			end

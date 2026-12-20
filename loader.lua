@@ -1406,7 +1406,8 @@ end
 
 --[[ Merges a synced settings file into the one on disk, so a config sync replaces the theme and window
 layout but keeps the profiles the user made. In profiles/settings.json the profile in use and the
-profile list stay the user's (keepOwnProfiles in guilibrary.lua does the same for its Sync button).
+profile list stay the user's, as do those of other games, under places (keepOwnProfiles in
+guilibrary.lua does the same for its Sync button).
 In an older build's <GameId>.gui.txt the top-level Profiles and Profile stay, and so do
 Categories.Profiles.List and ListEnabled, where guilibrary.lua kept the profile list. On any decode
 failure the incoming text is returned unchanged. ]]
@@ -1419,6 +1420,7 @@ local function mergeGuiState(path, incoming)
 			if type(new) ~= 'table' or type(old) ~= 'table' then return incoming end
 			if old.profile ~= nil then new.profile = old.profile end
 			if old.profiles ~= nil then new.profiles = old.profiles end
+			if old.places ~= nil then new.places = old.places end
 			return httpService:JSONEncode(new)
 		end)
 		return (ok and type(merged) == 'string') and merged or incoming

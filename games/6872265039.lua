@@ -1527,6 +1527,7 @@ button's room and docking, so its flip is wrapped to lay the bar out again (a cl
 load). Unloading puts back every piece the game has not moved since. ]]
 run(function()
 	local uiCleanup
+	local hideRobloxUi
 	local noLimitedOffer
 	local topbarPosition
 	local nextToTopbar
@@ -1837,8 +1838,22 @@ run(function()
 		end))
 	end
 
+	local function refreshRobloxUi()
+		if slinky.robloxUi then
+			slinky.robloxUi:buttons(uiCleanup.enabled and hideRobloxUi ~= nil and hideRobloxUi.enabled)
+		end
+	end
+
 	uiCleanup = legit:module('UI Cleanup', {
 		toggled = function(on)
+			if on then
+				uiCleanup:clean(function()
+					if slinky.robloxUi then
+						slinky.robloxUi:buttons(false)
+					end
+				end)
+				refreshRobloxUi()
+			end
 			local playerGui = on and lplr:FindFirstChildOfClass('PlayerGui')
 			if playerGui then
 				uiCleanup:clean(showOffer)
@@ -1876,6 +1891,12 @@ run(function()
 		default = true,
 		about = 'Hides the Limited Offer button on the left side of the lobby.'
 	})
+	if slinky.robloxUi then
+		hideRobloxUi = uiCleanup:toggle('Hide Roblox UI', {
+			changed = refreshRobloxUi,
+			about = "Hides Roblox's menu, chat and voice buttons at the top left."
+		})
+	end
 	topbar.refresh()
 	slinky:clean(function()
 		topbar.Unloaded = true

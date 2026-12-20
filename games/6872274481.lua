@@ -25267,6 +25267,7 @@ down on that one player: the Tier Upgrade popup plays the same asset and keeps i
 the game takes a player back into its pool when the sound ends, and sets the volume anew on reuse. ]]
 run(function()
 	local uiCleanup
+	local hideRobloxUi
 	local openInv
 	local killFeed
 	local noItemCatalog
@@ -25886,8 +25887,22 @@ run(function()
 		end)
 	end
 
+	local function refreshRobloxUi()
+		if slinky.robloxUi then
+			slinky.robloxUi:buttons(uiCleanup.enabled and hideRobloxUi ~= nil and hideRobloxUi.enabled)
+		end
+	end
+
 	uiCleanup = legit:module('UI Cleanup', {
 		toggled = function(on)
+			if on then
+				uiCleanup:clean(function()
+					if slinky.robloxUi then
+						slinky.robloxUi:buttons(false)
+					end
+				end)
+				refreshRobloxUi()
+			end
 			local playerGui = on and lplr:FindFirstChildOfClass('PlayerGui')
 			if playerGui then
 				uiCleanup:clean(playerGui.ChildAdded:Connect(function(child)
@@ -26057,6 +26072,12 @@ run(function()
 		end,
 		default = true
 	})
+	if slinky.robloxUi then
+		hideRobloxUi = uiCleanup:toggle('Hide Roblox UI', {
+			changed = refreshRobloxUi,
+			about = "Hides Roblox's menu, chat and voice buttons at the top left."
+		})
+	end
 	topbar.refresh()
 	slinky:clean(function()
 		topbar.Unloaded = true
@@ -26376,57 +26397,79 @@ run(function()
 end)
 
 --[[ HideNametag
-Hides the nametag over your own head. ]]
+Hides the nametag over your own head, or over every player's with All Players. The game mounts it on
+the head as a BillboardGui named Nametag a moment after each spawn and never writes its Enabled, so
+each character is watched for one until it is gone. Mobs and dummies keep theirs, and so does
+NameTags, which draws its own. ]]
 run(function()
 	local hideNametag
-	local nametagWatch = {}
+	local allPlayers
+	local watched = {}
 
-	local function clearNametagWatch()
-		for _, c in nametagWatch do
-			pcall(function() c:Disconnect() end)
-		end
-		table.clear(nametagWatch)
-	end
-
-	local function eachNametag(char, fn)
-		if not char then return end
+	local function setNametags(char, shown)
 		for _, v in char:GetDescendants() do
 			if v:IsA('BillboardGui') and v.Name == 'Nametag' then
-				pcall(fn, v)
+				pcall(function() v.Enabled = shown end)
 			end
 		end
 	end
 
-	local function setNametagEnabled(state, char)
-		clearNametagWatch()
-		char = char or lplr.Character
+	local function release(char, shown)
+		if not watched[char] then return end
+		watched[char]:Disconnect()
+		watched[char] = nil
+		if shown then
+			setNametags(char, true)
+		end
+	end
+
+	local function update(plr, char)
 		if not char then return end
-
-		eachNametag(char, function(v) v.Enabled = state end)
-		if state then return end
-
-		nametagWatch[#nametagWatch + 1] = char.DescendantAdded:Connect(function(v)
+		if not (plr == lplr or (allPlayers and allPlayers.enabled)) then
+			release(char, true)
+			return
+		end
+		if watched[char] then return end
+		watched[char] = char.DescendantAdded:Connect(function(v)
 			if v:IsA('BillboardGui') and v.Name == 'Nametag' then
 				pcall(function() v.Enabled = false end)
 			end
 		end)
+		setNametags(char, false)
+	end
+
+	local function watchPlayer(plr)
+		hideNametag:clean(plr.CharacterAdded:Connect(function(char)
+			update(plr, char)
+		end))
+		hideNametag:clean(plr.CharacterRemoving:Connect(release))
+		update(plr, plr.Character)
 	end
 
 	hideNametag = utility:module('HideNametag', {
 		tab = 'Visual',
 		toggled = function(on)
-			if on then
-				setNametagEnabled(false)
-				hideNametag:clean(lplr.CharacterAdded:Connect(function(char)
-					if hideNametag.enabled then
-						setNametagEnabled(false, char)
-					end
-				end))
-			else
-				setNametagEnabled(true)
+			if not on then return end
+			hideNametag:clean(function()
+				for char in table.clone(watched) do
+					release(char, true)
+				end
+			end)
+			hideNametag:clean(playersService.PlayerAdded:Connect(watchPlayer))
+			for _, plr in playersService:GetPlayers() do
+				watchPlayer(plr)
 			end
 		end,
 		about = 'Hides the nametag over your own head.'
+	})
+	allPlayers = hideNametag:toggle('All Players', {
+		changed = function()
+			if not hideNametag.enabled then return end
+			for _, plr in playersService:GetPlayers() do
+				update(plr, plr.Character)
+			end
+		end,
+		about = "Hides every player's nametag, not just yours."
 	})
 end)
 
