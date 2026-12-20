@@ -1495,7 +1495,12 @@ run(function()
 end)
 
 --[[ UI Cleanup
-Tidies up the BedWars HUD; in the lobby it covers the top bar. The BedWars top bar (its row of
+Tidies up the BedWars HUD; in the lobby it covers the top bar and, with No Limited Offer, the Limited
+Offer button on the left: BundleWrapper in LobbyHudSideGui, which the game makes anew whenever that
+menu is rebuilt, so it is hidden each time it comes. An empty spacer of the game's then leaves the
+event button above the coins with twice the gap of the other rows, less its border, so the row is
+let down by the difference with a negative padding (not on a small screen, where it runs sideways).
+The BedWars top bar (its row of
 buttons, the Settings menu that drops from them and, in a match, the scores and timer beside them)
 sits at the right of the strip Roblox leaves free along the top of the screen, which is
 GuiService.TopbarInset where the client reports one; TopBarAppGui itself covers the whole screen.
@@ -1522,8 +1527,11 @@ button's room and docking, so its flip is wrapped to lay the bar out again (a cl
 load). Unloading puts back every piece the game has not moved since. ]]
 run(function()
 	local uiCleanup
+	local noLimitedOffer
 	local topbarPosition
 	local nextToTopbar
+	local hiddenOffers = setmetatable({}, {__mode = 'k'})
+	local offerPadding
 	local topbar = {
 		Original = setmetatable({}, {__mode = 'k'}),
 		Placed = setmetatable({}, {__mode = 'k'}),
@@ -1771,11 +1779,84 @@ run(function()
 		topbar.queue()
 	end
 
+	local function showOffer()
+		for offer in hiddenOffers do
+			offer.Visible = true
+		end
+		table.clear(hiddenOffers)
+		if offerPadding then
+			offerPadding:Destroy()
+			offerPadding = nil
+		end
+	end
+
+	local function spaceOffer(row)
+		local list, column = row:FindFirstChildOfClass('UIListLayout'), row.Parent:FindFirstChildOfClass('UIListLayout')
+		if not (list and column) or list.FillDirection ~= Enum.FillDirection.Vertical then return end
+		local border = 0
+		for _, button in row:GetChildren() do
+			local stroke = button:IsA('GuiButton') and button.Visible and button:FindFirstChildOfClass('UIStroke')
+			if stroke and stroke.Enabled then
+				border = stroke.Thickness
+			end
+		end
+		if not offerPadding or offerPadding.Parent ~= row then
+			if offerPadding then
+				offerPadding:Destroy()
+			end
+			offerPadding = Instance.new('UIPadding')
+		end
+		offerPadding.PaddingBottom = UDim.new(0, math.min(border - column.Padding.Offset, 0))
+		offerPadding.Parent = row
+	end
+
+	local function refreshOffer()
+		if not (uiCleanup.enabled and noLimitedOffer and noLimitedOffer.enabled) then
+			showOffer()
+			return
+		end
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		local side = playerGui and playerGui:FindFirstChild('LobbyHudSideGui')
+		local offer = side and side:FindFirstChild('BundleWrapper', true)
+		if offer and offer:IsA('GuiObject') and offer.Visible then
+			hiddenOffers[offer] = true
+			offer.Visible = false
+		end
+		local row = side and side:FindFirstChild('ExtraButtons', true)
+		if row then
+			spaceOffer(row)
+		end
+	end
+
+	local function watchOffer(side)
+		uiCleanup:clean(side.DescendantAdded:Connect(function(object)
+			local row = object.Parent
+			if object:IsA('GuiObject') and row and row.Name == 'ExtraButtons' then
+				task.defer(refreshOffer)
+			end
+		end))
+	end
+
 	uiCleanup = legit:module('UI Cleanup', {
-		toggled = function()
+		toggled = function(on)
+			local playerGui = on and lplr:FindFirstChildOfClass('PlayerGui')
+			if playerGui then
+				uiCleanup:clean(showOffer)
+				uiCleanup:clean(playerGui.ChildAdded:Connect(function(child)
+					if child.Name == 'LobbyHudSideGui' then
+						watchOffer(child)
+						task.defer(refreshOffer)
+					end
+				end))
+				local side = playerGui:FindFirstChild('LobbyHudSideGui')
+				if side then
+					watchOffer(side)
+				end
+				refreshOffer()
+			end
 			topbar.refresh()
 		end,
-		about = 'Tidies up the BedWars HUD and removes clutter.\nIn the lobby it covers the top bar.'
+		about = 'Tidies up the BedWars HUD and removes clutter.\nIn the lobby it covers the top bar and the Limited Offer button.'
 	})
 	topbarPosition = uiCleanup:dropdown('Topbar Position', {
 		choices = {'Default', 'Middle'},
@@ -1789,6 +1870,11 @@ run(function()
 			topbar.refresh()
 		end,
 		about = 'Puts the mobile menu button next to the top bar instead of in the top-right corner.'
+	})
+	noLimitedOffer = uiCleanup:toggle('No Limited Offer', {
+		changed = refreshOffer,
+		default = true,
+		about = 'Hides the Limited Offer button on the left side of the lobby.'
 	})
 	topbar.refresh()
 	slinky:clean(function()
