@@ -560,7 +560,7 @@ end
 local priorityTargetOutput = {}
 --[[ The target under a priority setting: the nearest with 'Closest', else the first entity of the best
 rank in the order entitylib.AllPosition returns them. It picks without sorting, so nothing is
-allocated per call; AimAssist calls it every frame. ]]
+allocated per call; it is called every frame. ]]
 local function priorityTarget(options, priority)
 	if not priority or priority.value == 'Closest' then
 		return entitylib.EntityPosition(options)
@@ -11861,11 +11861,20 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	NoClickDelay on. Knitless with no namecall hook (Xeno), SetInvItem goes through
 	knitless.jadeEquipGate while a jade slam hold is up; where the hook is in, it does this itself. In
 	developer mode EquipItem sends that bypass switchItem are traced. Knitless, ConsumeItem becomes
-	knitless.consumeRemote; the Knit path leaves it to bedwars.getConsumeRemote. ]]
+	knitless.consumeRemote; the Knit path leaves it to bedwars.getConsumeRemote.
+
+	ProjectileHit is looked up once and then handed back at once. The game's own lookup takes two frames,
+	and it is made between a projectile's hit and its removal, so the projectile was still there on the
+	next frame, hit again and was reported twice: every shot cost two of the 300 ProjectileHit a minute
+	the server allows. ]]
+	local hitCall
 	client.Get = function(self, remoteName)
+		if hitCall and remoteName == 'ProjectileHit' then return hitCall end
 		local call = oldGet(self, remoteName)
 
-		if remoteName == remotes.AttackEntity then
+		if remoteName == 'ProjectileHit' then
+			hitCall = call
+		elseif remoteName == remotes.AttackEntity then
 			return {
 				instance = call.instance,
 				SendToServer = function(_, attackTable, ...)
@@ -13321,8 +13330,22 @@ Turns your camera towards a nearby enemy while you hold a sword, and with Projec
 hold a bow or launcher, aiming where the shot will land. Click Aim means a swing in the last 0.4 s
 for a sword and the attack button held for a launcher; on a phone a launcher always counts.
 
+It stays on one enemy (findAimTarget). Damage sorts by who was hit longest ago, so taking the first
+of that order moved the aim to somebody else after every hit, and to anyone further off you had not
+hit yet. Sorting by Damage or Distance the one it is on is kept until it is lost or another is NEARER
+studs closer; Damage only decides between enemies about as close as each other. Any other order may
+change it once every HOLD seconds. A better Target Priority always wins, and going by distance so
+does a player you marked as a target. With Use killaura target it follows Killaura's target the same
+way, and picks for itself while Killaura is off. Only enemies inside Max angle are looked at, measured
+from the camera: your character faces where it walks in third person, and an enemy behind you used to
+hide the one in front.
+
 Aim Speed is held for a random 0.25-0.6 s before it is rolled again from its range, so the pull
-speeds up and eases off like a hand instead of averaging to the middle. Projectile aim uses
+speeds up and eases off like a hand instead of averaging to the middle. The share of the gap closed
+in a frame is 1 - exp(-speed * dt), the same pull at every frame rate; speed * dt passes 1 in a slow
+frame and threw the camera past the target. With mobile controls the game's Shift Lock
+(MobileShiftLockController) puts its savedFrame back before every camera update, so the turn is
+written there as well. Projectile aim uses
 prediction.SolveTrajectory with the ammo you carry (telepearls are skipped) and turns the camera
 along the launch velocity, since a bow fires where the crosshair points. Airborne is read from
 FloorMaterial, because a standing humanoid's vertical velocity keeps crossing SolveTrajectory's 0.01
@@ -13333,8 +13356,9 @@ its focus as the stand-in.
 Shake is an angle, so it means the same at any range; 100% is shakemax, 5 degrees. It is a wander
 re-rolled every 15-45 ms and chased with a dt-scaled lerp, plus per-frame noise, weighted 60/40. The
 shake sits outside the aim lerp and last frame's is stripped before aiming: at the default speed the
-camera closes only about 10% of the gap per frame, which would average a faster shake away. Models
-named Falcon with no Player behind them are decoys and are ignored. ]]
+camera closes only about 10% of the gap per frame, which would average a faster shake away. letGo
+forgets it when the aim stops, or the next target would start with a jump. Models named Falcon with
+no Player behind them are decoys and are ignored. ]]
 run(function()
 	local aimAssist
 	local targets
@@ -13351,6 +13375,9 @@ run(function()
 	local projectiles
 	local projectileRange
 	local speedRoll, speedRollAt = 0, 0
+	local HOLD, NEARER = 1, 3
+	local held, heldAt = nil, 0
+	local candidates = {}
 	local projectileRay = RaycastParams.new()
 	projectileRay.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -13453,17 +13480,78 @@ run(function()
 		return name ~= nil and (name == 'Falcon' or name:match('^Falcon%-') ~= nil)
 	end
 
-	local function findAimTarget(range)
-		if killauraTarget.enabled and not range then return store.KillauraTarget end
-		return priorityTarget({
+	local function letGo()
+		held = nil
+		shakeapplied = CFrame.identity
+	end
+
+	local function inAngle(ent, view)
+		local flat = Vector3.new(1, 0, 1)
+		local look, delta = view.LookVector * flat, (ent.RootPart.Position - view.Position) * flat
+		if look.Magnitude < 0.001 or delta.Magnitude < 0.001 then return true end
+		return math.acos(math.clamp(look.Unit:Dot(delta.Unit), -1, 1)) < math.rad(angleSlider.value) / 2
+	end
+
+	local function away(ent)
+		return (ent.RootPart.Position - entitylib.character.RootPart.Position).Magnitude
+	end
+
+	local function followKillaura(view)
+		local now = os.clock()
+		local target = store.KillauraTarget
+		if not target then return end
+		if target ~= held and held and now - heldAt < HOLD and held.Targetable and held.RootPart
+			and entitylib.getEntity(held.Character) == held and entitylib.isVulnerable(held) then
+			target = held
+		else
+			held, heldAt = target, now
+		end
+		return not isFalconDecoy(target) and inAngle(target, view) and target or nil
+	end
+
+	local function findAimTarget(range, view)
+		local killaura = slinky.modules.Killaura
+		if killauraTarget.enabled and not range and killaura and killaura.enabled then
+			return followKillaura(view)
+		end
+
+		local mode = targetPriority.value
+		local order = mode == 'Closest' and 'Distance' or sort.value
+		local best, bestRank, heldRank, nearest
+		for _, ent in entitylib.AllPosition({
 			Range = range or distance.value,
 			Part = 'RootPart',
 			Wallcheck = targets.walls.enabled,
 			Milo = targets.milo and targets.milo.enabled or nil,
 			Players = targets.players.enabled,
 			NPCs = targets.npcs.enabled,
-			Sort = sortmethods[sort.value]
-		}, targetPriority)
+			Sort = sortmethods[order],
+			Cache = true,
+			Output = candidates
+		}) do
+			if not isFalconDecoy(ent) and inAngle(ent, view) then
+				local rank = mode == 'Closest' and 0 or priorityRank(ent, mode)
+				if ent == held then heldRank = rank end
+				if not best or rank < bestRank then
+					best, bestRank, nearest = ent, rank, ent
+				elseif rank == bestRank and away(ent) < away(nearest) then
+					nearest = ent
+				end
+			end
+		end
+
+		local keep = heldRank ~= nil and heldRank == bestRank
+		if keep and os.clock() - heldAt < HOLD then
+			best = held
+		elseif best and (order == 'Damage' or order == 'Distance') then
+			if order == 'Distance' then nearest = best end
+			if keep and (order == 'Damage' or held.Target or not best.Target) then best = held end
+			if away(best) - away(nearest) >= NEARER then best = nearest end
+		end
+		if best ~= held then
+			held, heldAt = best, os.clock()
+		end
+		return best
 	end
 
 	aimAssist = combat:module('AimAssist', {
@@ -13474,45 +13562,45 @@ run(function()
 		end,
 		toggled = function(on)
 			if not on then
-				shakeapplied = CFrame.identity
+				letGo()
 				shakeoffset, shaketarget = Vector2.zero, Vector2.zero
 			end
 			if on then
 				aimAssist:clean(runService.Heartbeat:Connect(function(dt)
-					if not entitylib.isAlive or (firstPersonOnly.enabled and not inFirstPerson()) then return end
+					if not entitylib.isAlive or (firstPersonOnly.enabled and not inFirstPerson()) then return letGo() end
 
 					local projectile
 					if store.hand.toolType == 'sword' then
-						if clickAim.enabled and (tick() - bedwars.SwordController.lastSwing) >= 0.4 then return end
+						if clickAim.enabled and (tick() - bedwars.SwordController.lastSwing) >= 0.4 then return letGo() end
 					else
 						projectile = projectiles.enabled and heldProjectile()
-						if not projectile then return end
-						if clickAim.enabled and not (inputService.TouchEnabled or inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) then return end
+						if not projectile then return letGo() end
+						if clickAim.enabled and not (inputService.TouchEnabled or inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) then return letGo() end
 					end
 
-					do
-						local ent = findAimTarget(projectile and projectileRange.value or nil)
+					local base = gameCamera.CFrame * shakeapplied:Inverse()
+					local ent = findAimTarget(projectile and projectileRange.value or nil, base)
+					if not ent then return letGo() end
+					local direction = projectile and projectileDirection(ent, projectile)
+					if projectile and not direction then
+						shakeapplied = CFrame.identity
+						return
+					end
+					local goal = direction and base.Position + direction or ent.RootPart.Position
+					if (goal - base.Position).Magnitude < 0.1 then return end
 
-						if ent then
-							if isFalconDecoy(ent) then return end
-							local delta = (ent.RootPart.Position - entitylib.character.RootPart.Position)
-							local localfacing = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
-							local angle = math.acos(localfacing:Dot((delta * Vector3.new(1, 0, 1)).Unit))
-							if angle >= (math.rad(angleSlider.value) / 2) then return end
-							local direction = projectile and projectileDirection(ent, projectile)
-							if projectile and not direction then return end
-							targetinfo.Targets[ent] = tick() + 1
-							local aimspeed = aimSpeed() + (strafeIncrease.enabled and (inputService:IsKeyDown(Enum.KeyCode.A) or inputService:IsKeyDown(Enum.KeyCode.D)) and 10 or 0)
-							local base = gameCamera.CFrame * shakeapplied:Inverse()
-							local goal = direction and base.p + direction or ent.RootPart.Position
-							local aimed = base:Lerp(CFrame.lookAt(base.p, goal), aimspeed * dt)
-							shakeapplied = shakeRotation(dt)
-							gameCamera.CFrame = aimed * shakeapplied
-						end
-						end
-					end))
-				end
-			end,
+					targetinfo.Targets[ent] = tick() + 1
+					local aimspeed = aimSpeed() + (strafeIncrease.enabled and (inputService:IsKeyDown(Enum.KeyCode.A) or inputService:IsKeyDown(Enum.KeyCode.D)) and 10 or 0)
+					local aimed = base:Lerp(CFrame.lookAt(base.Position, goal), 1 - math.exp(-aimspeed * dt))
+					shakeapplied = shakeRotation(dt)
+					gameCamera.CFrame = aimed * shakeapplied
+					local shiftLock = bedwars.MobileShiftLockController
+					if shiftLock and shiftLock.savedFrame then
+						shiftLock.savedFrame = gameCamera.CFrame
+					end
+				end))
+			end
+		end,
 		about = 'Pulls your aim towards nearby enemies.\nWorks with swords, plus bows and launchers if turned on.'
 	})
 	aimAssist:divider('Aim')
@@ -17564,13 +17652,14 @@ run(function()
 		sub = true
 	})
 	santaChimneys = kitESP:toggle('Santa Chimneys', {
-		about = 'Also shows Santa\'s chimneys when you play another kit, with the present each one takes.'
+		label = 'Show Chimneys',
+		about = 'Keeps chimney icons on while you play other kits.'
 	})
 	present = kitESP:dropdown('Chimney Present', {
 		choices = {'All', 'Silver', 'Green', 'Red'}
 	})
 	unclaimedOnly = kitESP:toggle('Unclaimed Chimneys Only', {
-		about = 'Hides chimneys somebody already claimed.'
+		about = 'Skips chimneys that already have an owner.'
 	})
 end)
 

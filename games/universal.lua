@@ -1373,9 +1373,11 @@ entitylib.start()
 Pulls your aim towards the enemy nearest the mouse inside the FOV circle, optionally only while you
 hold right-click. A speed from the range is held for a random 0.25-0.6 s before a new one is rolled:
 rolled every frame it would average out to the middle of the range, held it visibly speeds up and
-eases off the way a hand does. Without mousemoverel the camera is turned directly by the same share
-of the yaw and pitch gap; the default camera module carries on from Camera.CFrame's look each frame,
-so the pull builds up the same way. ]]
+eases off the way a hand does. The mouse only moves in whole pixels, and at a high frame rate the
+share of a frame is less than one, so what is left over is carried into the next frame; it used to
+be lost and the pull stopped short of the target. Without mousemoverel the camera is turned directly
+by the same share of the yaw and pitch gap; the default camera module carries on from Camera.CFrame's
+look each frame, so the pull builds up the same way. ]]
 run(function()
 	local aimAssist
 	local targets
@@ -1430,6 +1432,7 @@ run(function()
 	
 			if on then
 				local ent
+				local leftover = Vector2.zero
 				local rightClicked = not rightClick.enabled or inputService:IsMouseButtonPressed(1)
 				aimAssist:clean(runService.RenderStepped:Connect(function(dt)
 					if circleObject then
@@ -1460,16 +1463,20 @@ run(function()
 							if new ~= Vector3.zero then
 								local diffYaw = wrapAngle(math.atan2(facing.X, facing.Z) - math.atan2(new.X, new.Z))
 								local diffPitch = math.asin(facing.Y) - math.asin(new.Y)
-								local angle = Vector2.new(diffYaw, diffPitch) // (moveConst * UserSettings():GetService('UserGameSettings').MouseSensitivity)
+								local angle = Vector2.new(diffYaw, diffPitch) / (moveConst * UserSettings():GetService('UserGameSettings').MouseSensitivity)
 	
 								local share = math.min(aimSpeed() * dt, 1)
 								if exec.MouseMove then
-									angle *= share
-									mousemoverel(angle.X, angle.Y)
+									angle = angle * share + leftover
+									local move = Vector2.new(math.round(angle.X), math.round(angle.Y))
+									leftover = angle - move
+									if move ~= Vector2.zero then mousemoverel(move.X, move.Y) end
 								else
 									turnCamera(diffYaw, diffPitch, share)
 								end
 							end
+						else
+							leftover = Vector2.zero
 						end
 					end
 				end))
