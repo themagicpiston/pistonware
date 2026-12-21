@@ -1602,7 +1602,8 @@ end)
 --[[ AutoClicker
 Clicks at a speed from the CPS range: swings the held tool while you hold left-click, or sends real
 left or right clicks. Click and RightClick are offered only where the executor has mouse1click and
-mouse2click. ]]
+mouse2click. Clicks are due one gap after the last one was due, so waiting for a frame does not add up:
+a wait of a whole gap after each click made 8 a second come out as 7.5 at 60 fps. ]]
 run(function()
 	local autoClicker
 	local mode
@@ -1616,6 +1617,7 @@ run(function()
 		end,
 		toggled = function(on)
 			if on then
+				local due = os.clock()
 				repeat
 					if mode.value == 'Tool' then
 						local tool = getTool()
@@ -1633,7 +1635,10 @@ run(function()
 						end
 					end
 	
-					task.wait(1 / cps.random())
+					due = math.max(due + 1 / math.max(cps.random(), 1), os.clock())
+					repeat
+						task.wait()
+					until os.clock() + 0.0015 >= due or not autoClicker.enabled
 				until not autoClicker.enabled
 			end
 		end,

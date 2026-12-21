@@ -12191,6 +12191,85 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 		return {root}
 	end
 
+	--[[ What a mouse cannot mine through. The game's block selector casts from the camera and stops at
+	the first part GameQueryUtil does not ignore, so a player, the Hephaestus mech they ride (a mount
+	welded into their character), a mob or a lit TNT in front of a block keeps you off it. The block
+	march above only knows blocks, so clearShot asks bodyInFront as well when breakBlock's aim has
+	bodies set. Parts marked as ignored are passed through, which is how Piercing mines through
+	people. Lit TNT is a part tagged 'tnt' and is met as a box, whatever its query settings; one that
+	still stands in the block store blocks the line too (TNT_BLOCKS). Both lists are made once per
+	breakBlock and are nil with nobody and no TNT near, so nothing is cast then. ]]
+	local TNT_BLOCKS = {tnt = true, siege_tnt = true}
+	local BODY_REACH = 40
+	local bodies, litTnt, solidTnt
+	local bodyParams = RaycastParams.new()
+	bodyParams.FilterType = Enum.RaycastFilterType.Include
+	local function findBodies()
+		bodies, litTnt = nil, nil
+		local own = lplr.Character
+		local origin = entitylib.character.RootPart.Position
+		for _, ent in entitylib.List do
+			local character, root = ent.Character, ent.RootPart
+			if character and root and character ~= own and (root.Position - origin).Magnitude <= BODY_REACH then
+				bodies = bodies or {}
+				table.insert(bodies, character)
+			end
+		end
+		if bodies then
+			bodyParams.FilterDescendantsInstances = bodies
+		end
+		for _, tnt in collectionService:GetTagged('tnt') do
+			if tnt:IsA('BasePart') and tnt:IsDescendantOf(workspace) and (tnt.Position - origin).Magnitude <= BODY_REACH then
+				litTnt = litTnt or {}
+				table.insert(litTnt, {tnt.CFrame, tnt.Size / 2})
+			end
+		end
+	end
+
+	-- How far along origin + direction (0 to 1) a box is entered, nil when it is not. A line that starts
+	-- inside it enters at 0.
+	local function boxEntry(origin, direction, cframe, half)
+		local from, step = cframe:PointToObjectSpace(origin), cframe:VectorToObjectSpace(direction)
+		local enter, leave = 0, 1
+		for _, axis in {'X', 'Y', 'Z'} do
+			local at, by, size = from[axis], step[axis], half[axis]
+			if math.abs(by) < 1e-6 then
+				if math.abs(at) > size then return nil end
+			else
+				local near, far = (-size - at) / by, (size - at) / by
+				if near > far then near, far = far, near end
+				enter, leave = math.max(enter, near), math.min(leave, far)
+				if enter > leave then return nil end
+			end
+		end
+		return enter
+	end
+
+	local CELL_HALF = Vector3.new(1.5, 1.5, 1.5)
+	-- Whether somebody or a lit TNT stands between origin and the block of the cell at center, which the
+	-- line to point meets first.
+	local function bodyInFront(origin, point, center)
+		local direction = point - origin
+		local length = direction.Magnitude
+		if length < 0.01 then return false end
+		local entry = boxEntry(origin, direction, CFrame.new(center), CELL_HALF) or 1
+		for _, tnt in litTnt or {} do
+			local at = boxEntry(origin, direction, tnt[1], tnt[2])
+			if at and at < entry - 0.001 then return true end
+		end
+		if not bodies then return false end
+		local unit, at, left = direction / length, origin, entry * length - 0.05
+		for _ = 1, 12 do
+			if left <= 0 then return false end
+			local hit = workspace:Raycast(at, unit * left, bodyParams)
+			if not hit then return false end
+			if not bedwars.QueryUtil:isQueryIgnored(hit.Instance) then return true end
+			at = hit.Position + unit * 0.05
+			left -= hit.Distance + 0.05
+		end
+		return false
+	end
+
 	--[[ Marches cell by cell along the line from origin (one of eyes()) to a dig spot and returns the
 	first block on it (or the spot), whether the line is sealed, and the hits every block on it will
 	take. An unbreakable block anywhere on the line returns the spot, true and math.huge, so a
@@ -12244,7 +12323,7 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			end
 			if block then
 				if entry.prot == nil then
-					entry.prot = isProtectedBlock(block, cell * 3) and true or false
+					entry.prot = solidTnt and TNT_BLOCKS[block.Name] == true or isProtectedBlock(block, cell * 3) and true or false
 				end
 				if entry.prot then return worldpos, true, math.huge end
 				if firstOnly then return cell * 3, false, 0 end
@@ -12310,8 +12389,8 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	called the spot sealed though the top was only behind wool. Fewest hits also keeps a block
 	that is part-way broken in front, it being the cheaper one. A line with anything
 	unbreakable on it never clears and does not count; only when that is every line is the way
-	sealed, at a cost of math.huge. A line whose first block allowHit refuses does not count
-	either: stopping at the refusal left a bed standing from spots where another line began
+	sealed, at a cost of math.huge. A line whose first block allowHit refuses, or that somebody
+	stands in front of (bodyInFront), does not count either: stopping at the refusal left a bed standing from spots where another line began
 	with a block that could be struck.
 
 	Of lines that take equally many hits, the one whose first block is nearest to the player
@@ -12333,6 +12412,9 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			for _, offset in aimOffsets(origin, pos) do
 				local point = pos + offset
 				local first, blocked, cost = frontOf(point, origin, goal, firstOnly)
+				if (bodies or litTnt) and not blocked and bodyInFront(origin, point, first == point and pos or first) then
+					first, blocked, cost = point, true, math.huge
+				end
 				if first == point and not blocked then
 					return pos, false, 0, ((pos - root) * FLAT).Magnitude
 				end
@@ -12515,13 +12597,19 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	swapped in only when the last sword attack is more than 0.4 s back, which keeps the sword in
 	hand mid-fight; with autotool it always is, and with autotool 'keep' never (AutoWin, through
 	Nuker): whatever is held does the hitting. aim ({head = bool, torso = bool}, nil for both) picks
-	where blockcheck's lines start; with neither on the head is used. firstOnly (only for an
+	where blockcheck's lines start; with neither on the head is used. aim.bodies has blockcheck treat
+	people, mechs, mobs and TNT as in the way (bodyInFront); with every line behind one of them nothing
+	is sent. firstOnly (only for an
 	allowHit that turns down every block but the target) ends blockcheck's lines onto the block's
 	own cells at their first block, which allowHit then turns down as it would have anyway. ]]
 	bedwars.breakBlock = function(block, effects, anim, customHealthbar, blockcheck, method, autotool, pin, allowHit, aim, firstOnly)
 		table.clear(cellCache)
 		if lplr:GetAttribute('DenyBlockBreak') or not entitylib.isAlive then return end
 		aimHead, aimTorso = aim == nil or aim.head ~= false, aim == nil or aim.torso ~= false
+		bodies, litTnt, solidTnt = nil, nil, blockcheck and aim ~= nil and aim.bodies == true
+		if solidTnt then
+			findBodies()
+		end
 		if not aimHead and not aimTorso then
 			aimHead = true
 		end
@@ -17145,7 +17233,11 @@ end)
 	
 --[[ KitESP
 Shows an icon over the things your kit collects (bees, orbs, flowers, stars, hidden metal and more)
-for every kit you play, Kit Fusion's second kit included. The game adds these tags on its own thread
+for every kit you play, Kit Fusion's second kit included, and Santa's chimneys on any kit with that
+option on. A chimney's icon is the present it takes; the sweep below changes or drops it when the
+chimney does, or when Chimney Present or Unclaimed Chimneys Only do. The game puts a marker of its own
+over every chimney, within 80 studs for a Santa player and 20 for anyone else, so those are switched
+off while ours are up, the filtered out ones too, and on again with the module. The game adds these tags on its own thread
 at identity 2, and a billboard parented to slinky.gui (CoreGui or gethui where the identity can be
 set) from that thread fails, so the tag signals only note what came and went and the module's own
 loop builds and removes. Some executors drop a raised identity when the thread yields, so it is
@@ -17170,7 +17262,25 @@ run(function()
 	local menuFailed = false
 	local playerGuiFailed = false
 
+	local santaChimneys
+	local present
+	local unclaimedOnly
+
+	local PRESENTS = {Silver = 'silver_present', Green = 'green_present', Red = 'red_present'}
+	--[[ The icon of a Santa chimney: the present it takes, or nil when the options leave it out. The game
+	shows silver for one whose ClaimPresent it does not know, so this does too. ]]
+	local function chimneyIcon(chimney)
+		local icon = chimney:GetAttribute('ClaimPresent')
+		if icon ~= 'green_present' and icon ~= 'red_present' then
+			icon = 'silver_present'
+		end
+		if PRESENTS[present.value] and PRESENTS[present.value] ~= icon then return nil end
+		if unclaimedOnly.enabled and chimney:GetAttribute('IsClaimed') == true then return nil end
+		return icon
+	end
+
 	local espKits = {
+		santa = {'SantaChimney', chimneyIcon},
 		alchemist = {'alchemist_ingedients', 'wild_flower'},
 		beekeeper = {'bee', 'bee'},
 		bigman = {'treeOrb', 'natures_essence_1'},
@@ -17180,6 +17290,32 @@ run(function()
 		sorcerer = {'alchemy_crystal', 'wild_flower'},
 		star_collector = {'stars', 'crit_star'}
 	}
+
+	-- The game's own chimney markers that are switched off: ChimneyBillboardController hangs a BillboardGui
+	-- under a part inside the chimney and never writes Enabled.
+	local gameMarkers = setmetatable({}, {__mode = 'k'})
+	local function hideGameMarker(chimney)
+		for _, marker in chimney:GetDescendants() do
+			if marker:IsA('BillboardGui') and marker.Enabled then
+				gameMarkers[marker] = true
+				marker.Enabled = false
+			end
+		end
+	end
+
+	local function showGameMarkers()
+		for marker in gameMarkers do
+			pcall(function() marker.Enabled = true end)
+		end
+		table.clear(gameMarkers)
+	end
+
+	-- The item whose icon goes over ent, nil for none.
+	local function iconFor(kit, ent)
+		local icon = kit[2]
+		if type(icon) == 'function' then return icon(ent) end
+		return icon
+	end
 
 	local function raiseIdentity()
 		if not slinky.threadFix then return end
@@ -17299,6 +17435,7 @@ run(function()
 		table.clear(reference)
 		table.clear(pending)
 		table.clear(removing)
+		showGameMarkers()
 		pcall(function() folder:ClearAllChildren() end)
 		if playerHolder then
 			local holder = playerHolder
@@ -17325,6 +17462,9 @@ run(function()
 					if now >= nextSweep then
 						nextSweep = now + 1
 						local kits = store.activeKits()
+						if santaChimneys.enabled and not table.find(kits, 'santa') then
+							table.insert(kits, 'santa')
+						end
 						local key = table.concat(kits, ',')
 						if key ~= current then
 							current = key
@@ -17334,7 +17474,7 @@ run(function()
 								if kit then
 									table.insert(connections, collectionService:GetInstanceAddedSignal(kit[1]):Connect(function(ent)
 										removing[ent] = nil
-										pending[ent] = kit[2]
+										pending[ent] = iconFor(kit, ent)
 									end))
 									table.insert(connections, collectionService:GetInstanceRemovedSignal(kit[1]):Connect(function(ent)
 										pending[ent] = nil
@@ -17347,8 +17487,16 @@ run(function()
 							local kit = espKits[name]
 							if kit then
 								for _, v in collectionService:GetTagged(kit[1]) do
-									if not reference[v] then
-										pending[v] = kit[2]
+									if name == 'santa' then
+										pcall(hideGameMarker, v)
+									end
+									local icon, shown = iconFor(kit, v), reference[v]
+									if shown and shown.Name ~= icon then
+										removing[v] = true
+										shown = nil
+									end
+									if not shown then
+										pending[v] = icon
 									end
 								end
 							end
@@ -17414,6 +17562,15 @@ run(function()
 			end)
 		end,
 		sub = true
+	})
+	santaChimneys = kitESP:toggle('Santa Chimneys', {
+		about = 'Also shows Santa\'s chimneys when you play another kit, with the present each one takes.'
+	})
+	present = kitESP:dropdown('Chimney Present', {
+		choices = {'All', 'Silver', 'Green', 'Red'}
+	})
+	unclaimedOnly = kitESP:toggle('Unclaimed Chimneys Only', {
+		about = 'Hides chimneys somebody already claimed.'
 	})
 end)
 
