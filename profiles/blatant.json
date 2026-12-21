@@ -75,6 +75,7 @@
 	"Auto Ragnar": {"__on": false, "delay": 0.2, "range": 30},
 	"Auto Ramil": {"__on": false, "legit_range": false, "range": 20, "target_mode": "Damage", "target_priority": "Players first", "targets": {"players": true, "npcs": false, "walls": false, "invisible": false, "milo": false}, "tornado_range": 20, "use_moving_sandstorm": true},
 	"Auto Reaper": {"__on": false, "health": 25, "legit_range": false, "range": 30},
+	"Auto Santa": {"__on": false, "delay": 0.1, "range": 100},
 	"Auto Shoot": {"__on": false, "fire_rate": {"min": 0.03, "max": 0.09}, "projectiles": ["arrow", "snowball"], "switch_back": 0.08, "switch_projectile": 0.08, "target_priority": "Players first", "targets": {"players": true, "npcs": false, "walls": false, "invisible": false, "milo": false}, "use_lasso": true, "use_nazar": false, "use_sophia": true, "use_umeko": true, "use_whim": false},
 	"Auto Sigrid": {"__on": false, "charge_attack": false, "delay": 0.3, "only_in_combat": false, "range": 30},
 	"Auto Silas": {"__on": false, "damage_aura": true, "heal_allies": true, "ignore_behind_walls": false, "ignore_milo": false, "range": 30, "shield_ability": true, "target_priority": "Players first"},
