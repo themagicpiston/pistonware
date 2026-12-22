@@ -2331,7 +2331,8 @@ and a module is on. Registrations arrive inside signal handlers, and hooking fro
 nested dispatch this avoids, so a watch registered at enable takes effect up to one frame later,
 first time only. hookmetamethod may leave a wrapper in the slot, so the previous hook is recognised
 by PistonwareNamecallTop and PistonwareNamecallRest. On uninject the original goes back only while
-this hook is the live one. ]]
+this hook is the live one. The install also waits while namecallGuard.hold, set once Knit is up,
+answers true. ]]
 if namecallGuard.supported then
 local getnamecallmethod = getnamecallmethod
 local mt = getrawmetatable(game)
@@ -2455,9 +2456,10 @@ local function installDelta()
     shared.PistonwareNamecallHook = namecallHook
     shared.PistonwareNamecallTop = deltaTop
     shared.PistonwareNamecallRest = nil
-    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s, %s) %.2fs after Knit started',
+    local now = os.clock()
+    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s, %s) %.2fs after Knit started, held %.2fs',
         deltaMode, rawequal(deltaTop, current) and 'hooked in place' or 'slot replaced',
-        os.clock() - (namecallGuard.knitReadyAt or os.clock())))
+        now - (namecallGuard.knitReadyAt or now), now - (namecallGuard.heldSince or now)))
     return true
 end
 
@@ -2471,11 +2473,15 @@ function namecallGuard.observe(...)
     return observe(...)
 end
 
-slinky:clean(runService.Heartbeat:Connect(function()
+slinky:clean(runService.Heartbeat:Connect(function(step)
     if deltaMode or deltaClosed then return end
     if next(namecallWatch) == nil and next(namecallObservers) == nil then return end
     for _, module in slinky.modules do
         if module.enabled then
+            if namecallGuard.hold then
+                local ok, held = pcall(namecallGuard.hold, step)
+                if ok and held then return end
+            end
             installDelta()
             return
         end
@@ -13068,6 +13074,54 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 		end
 	end))
 
+	--[[ Holds the namecall hook back while the game's first calls are still waiting. Where hookmetamethod
+	rewrites the original in place (Potassium), a call waiting at the install returns its own self: no
+	ranks or pictures in a ranked draft, no sound, an empty shop. Most answers arrive in the first
+	frames after the freeze of our own loading, so the hook waits for the settings and the stats, then
+	for half a second in which no rank or draft picture came in, 1.5 s while a picture is missing. A
+	frame counts for 0.05 s at most, so a freeze is not taken for quiet. It waits 5 s at most before the
+	match starts, when nobody can fight, and 1 s in a match already running. ]]
+	if not knitless.active then
+		local quiet, scannedAt, mark, waiting, blank, pixel = 0, 0, nil, false, 0, nil
+		pcall(function()
+			pixel = require(replicatedStorage.rbxts_include.node_modules['@easy-games']['game-core'].out).ImageId.PIXEL
+		end)
+		function namecallGuard.hold(step)
+			local now = os.clock()
+			namecallGuard.heldSince = namecallGuard.heldSince or now
+			if now - namecallGuard.heldSince >= (store.matchState == 0 and 5 or 1) then return false end
+			quiet += math.min(step, 0.05)
+			if now - scannedAt >= 0.1 then
+				scannedAt = now
+				local settings, ranks = knit.Controllers.SettingsController, knit.Controllers.RankController
+				local stats = bedwars.Store:getState().Leaderboard
+				waiting = (type(settings) == 'table' and settings.settings == nil)
+					or (type(stats) == 'table' and stats.globalStats == nil)
+				local answers = 0
+				blank = 0
+				for _ in type(ranks) == 'table' and ranks.rankCache or {} do
+					answers += 1
+				end
+				local draft = lplr.PlayerGui:FindFirstChild('MatchDraftApp')
+				for _, v in draft and draft:GetDescendants() or {} do
+					if v.ClassName == 'ImageLabel' then
+						local image = v.Image
+						if image == pixel then
+							blank += 1
+						elseif image:sub(1, 11) == 'rbxthumb://' then
+							answers += 1
+						end
+					end
+				end
+				local seen = string.format('%d %d %s', answers, blank, tostring(waiting))
+				if seen ~= mark then
+					mark, quiet = seen, 0
+				end
+			end
+			return waiting or quiet < (blank > 0 and 1.5 or 0.5)
+		end
+	end
+
 	--[[ Fetches the game's settings again when its own request came back broken. SettingsController asks
 	once from KnitStart (GetSettings), and AudioVolumeController leaves the master bus at 0 until
 	they arrive. A request still pending when the deferred __namecall hook goes in returns the
@@ -19056,7 +19110,7 @@ run(function()
 		pending[v] = true
 		local chest = v:WaitForChild('ChestFolderValue', 3)
 		pending[v] = nil
-		chest = chest and chest.Value
+		chest = chest and chest:IsA('ObjectValue') and chest.Value
 		if not (chest and storageESP.enabled and v.Parent) or reference[v] then return end
 		if slinky.threadFix then
 			setthreadidentity(8)
