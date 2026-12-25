@@ -16796,7 +16796,7 @@ run(function()
 	})
 	amount = speed:slider('Speed', {
 		min = 1,
-		max = 23,
+		max = 100,
 		default = 23,
 		suffix = 'studs/s'
 	})
