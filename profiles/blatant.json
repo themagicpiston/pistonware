@@ -97,7 +97,7 @@
 	"Auto Warrior": {"__on": false, "delay": 0.2, "range": 14, "targets": 1},
 	"Auto Whim": {"__on": false, "fire_rate": {"min": 0.7, "max": 0.85}, "range": 60, "switch_delay": 0.3},
 	"Auto Whisper": {"__on": false, "fly": true, "fov": 1000, "fov_circle": false, "fov_circle_color": {"r": 0.9529, "g": 0.3647, "b": 0.0706}, "fov_circle_filled": false, "fov_circle_thickness": 1, "fov_circle_transparency": 0.5, "heal": true, "health": 99, "ignore_behind_walls": true, "ignore_milo": false, "range": 120, "shoot": true, "teammate_whitelist": false},
-	"Auto Win": {"__on": false, "bed_tower": true, "bed_update_rate": 3, "buy_bow_arrows": false, "combat_update_rate": 5, "keep_session_logs": false, "reasoning_log": true, "render_nav": false, "render_world": false, "save_map_on_queue": false, "target_recheck_rate": 2, "use_test_fly": true, "visualizer_update_rate": 10, "write_log": true},
+	"Auto Win": {"__on": false, "bed_tower": true, "bed_update_rate": 3, "buy_bow_arrows": false, "combat_update_rate": 5, "keep_session_logs": false, "reasoning_log": true, "render_nav": true, "render_world": false, "save_map_on_queue": false, "show_route": true, "target_recheck_rate": 2, "use_test_fly": true, "visualizer_update_rate": 10, "write_log": true},
 	"Auto Win Target": {"__on": false},
 	"Auto Xurot": {"__on": false, "delay": 1, "legit_delay": false, "legit_range": false, "range": 25, "target_priority": "Players first"},
 	"Auto Yeti": {"__on": false, "range": 30, "targets": 1},
