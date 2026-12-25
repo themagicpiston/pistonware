@@ -3972,6 +3972,14 @@ run(function()
 		return math.clamp(room / SLOW_FROM, 0, speed)
 	end
 
+	-- Where to feel for a wall: half a stud above the floor. Measured each time, since a mount changes how high
+	-- you stand. In the Hephaestus mech it was inside the floor, and no wall was ever found.
+	local function atFeet(root)
+		local humanoid = entitylib.character.Humanoid
+		local stand = humanoid.HipHeight + root.Size.Y / 2 + (humanoid.RigType == Enum.HumanoidRigType.R6 and 2 or 0)
+		return root.Position - Vector3.new(0, stand - 0.5, 0)
+	end
+
 	local function placeTruss(pos)
 		if trussAt ~= truss or trussPos ~= pos then
 			truss.Position = pos
@@ -4019,7 +4027,7 @@ run(function()
 	
 						if mode.value ~= 'Part' then
 							local vec = entitylib.character.Humanoid.MoveDirection * 2.5
-							local ray = workspace:Raycast(root.Position - Vector3.new(0, entitylib.character.HipHeight - 0.5, 0), vec, rayCheck)
+							local ray = workspace:Raycast(atFeet(root), vec, rayCheck)
 							if active and not ray then
 								root.Velocity = Vector3.new(root.Velocity.X, 0, root.Velocity.Z)
 							end
@@ -4043,7 +4051,7 @@ run(function()
 								end
 							end
 						else
-							local ray = workspace:Raycast(root.Position - Vector3.new(0, entitylib.character.HipHeight - 0.5, 0), entitylib.character.RootPart.CFrame.LookVector * 2, rayCheck)
+							local ray = workspace:Raycast(atFeet(root), entitylib.character.RootPart.CFrame.LookVector * 2, rayCheck)
 							if ray and (not phase.enabled or not spiderShift) then
 								placeTruss(ray.Position - ray.Normal * 0.9 or Vector3.zero)
 							else
