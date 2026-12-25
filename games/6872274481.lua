@@ -272,7 +272,6 @@ do
 		ArmorSwitch = "cannot equip armor through the server inventory on this executor yet (being rebuilt)",
 		AutoHotbar = "cannot sort the server inventory on this executor yet (being rebuilt)",
 		['Bed Break Effect'] = "needs the game's own effect controllers, which Solara and Xeno cannot reach (being rebuilt)",
-		Crosshair = "changes the game's own viewmodel code, which Solara and Xeno cannot reach (being rebuilt)",
 		HitFix = "not enabled on this executor yet (being rebuilt)",
 		Interface = "changes the game's own hotbar code, which Solara and Xeno cannot reach (being rebuilt)",
 		SoundChanger = "needs the game's own audio manager, which Solara and Xeno cannot reach (being rebuilt)",
@@ -364,9 +363,11 @@ module here and in bedwars.lua used to be built back to back -- the modules, the
 and the GUI objects behind all of it -- in one uninterrupted stretch, which is one long
 freeze on every inject and reinject. The whole file is written to survive a yield between
 any two blocks, so this yields only when the frame is actually spent: a boot that fits in a
-frame is exactly as fast as before. SlinkySmoothBoot used to yield before every block, a full
-frame each even for small blocks; it now gets a smaller budget instead. ]]
-local FRAME_BUDGET = shared.SlinkySmoothBoot and 0.008 or 0.012
+frame is exactly as fast as before. At 30 fps a step of 12 ms left most of every frame waiting, and
+the more steps a slow phone needs the more of its boot went by like that, so a step may take 30 ms.
+SlinkySmoothBoot used to yield before every block, a full frame each even for small blocks; it now
+gets a smaller budget instead. ]]
+local FRAME_BUDGET = shared.SlinkySmoothBoot and 0.008 or 0.03
 local lastBootYield = os.clock()
 -- A reinject replaces shared.slinky; the blocks of the boot it superseded then stop building.
 local bootSlinky = shared.slinky
@@ -521,6 +522,8 @@ local lplr = playersService.LocalPlayer
 local assetfunction = getcustomasset
 
 local slinky = shared.slinky
+-- On phones the menu library's own, made of GUI objects.
+local Drawing = slinky.drawing or Drawing
 local combat = slinky.categories.Combat
 local blatant = slinky.categories.Blatant
 local render = slinky.categories.Render
@@ -599,8 +602,16 @@ local store = {
 }
 
 --[[ downloadBedwars' request, started here and collected there, so its network wait overlaps
-match setup instead of following it. Kept in memory only; developer mode skips it. ]]
-if not shared.PistonwareDeveloper then
+match setup instead of following it. Kept in memory only; developer mode skips it. The loader has made
+it already in a match boot, with an early start of the payload where that is possible. ]]
+store.payloadStart = shared.PistonwarePayload
+if type(store.payloadStart) == 'table' and not store.payloadStart.taken then
+	store.payloadStart.taken = true
+	store.payloadFetch = store.payloadStart
+else
+	store.payloadStart = nil
+end
+if not store.payloadFetch and not shared.PistonwareDeveloper then
 	local fetch = {done = false}
 	store.payloadFetch = fetch
 	task.spawn(function()
@@ -2329,10 +2340,14 @@ and Delta's client died at the next place load with this code always on, so the 
 hookmetamethod (a raw write only without it), from a Heartbeat step, once something is registered
 and a module is on. Registrations arrive inside signal handlers, and hooking from there is the
 nested dispatch this avoids, so a watch registered at enable takes effect up to one frame later,
-first time only. hookmetamethod may leave a wrapper in the slot, so the previous hook is recognised
-by PistonwareNamecallTop and PistonwareNamecallRest. On uninject the original goes back only while
-this hook is the live one. The install also waits while namecallGuard.hold, set once Knit is up,
-answers true. ]]
+first time only. The install also waits while namecallGuard.hold, set once Knit is up, answers true.
+
+What goes in is a relay that is never taken out again: shared.PistonwareNamecallRelay passes every
+call to the handler of the boot that is loaded, or straight on when there is none. A call that yields
+(WaitForChild, InvokeServer, the game's own too) sits inside the hook until it comes back, and putting
+the original back meanwhile frees the hook under it: the client closed about two seconds after an
+uninject or reinject, as soon as such a wait ended. The next boot in the same server takes the relay
+over after a call of its own has shown that calls still reach it. ]]
 if namecallGuard.supported then
 local getnamecallmethod = getnamecallmethod
 local mt = getrawmetatable(game)
@@ -2417,49 +2432,61 @@ slinky:clean(function()
     end
 end)
 else
-local deltaMode, deltaClosed, deltaTop
+local deltaMode, deltaClosed
+local function relayReaches(relay)
+    local reached = false
+    relay.handler = function(self, ...)
+        reached = true
+        return relay.original(self, ...)
+    end
+    pcall(function() return game:GetService('Players') end)
+    relay.handler = nil
+    return reached
+end
 local function installDelta()
     if deltaMode then return true end
     if deltaClosed then return false end
 
-    local current = mt.__namecall
-    local first = shared.PistonwareOldNamecall
-    local reuse = first ~= nil and (current == (shared.PistonwareNamecallTop or shared.PistonwareNamecallHook)
-        or current == shared.PistonwareNamecallRest)
-    oldNamecall = reuse and first or current
-
-    if type(hookmetamethod) == 'function' then
-        local ok, original = pcall(hookmetamethod, game, '__namecall', namecallHook)
-        if not ok then
-            deltaClosed = true
-            return false
-        end
-        if not reuse and type(original) == 'function' then
-            oldNamecall = original
-        end
-        deltaMode = 'hookmetamethod'
+    local relay = shared.PistonwareNamecallRelay
+    if type(relay) == 'table' and type(relay.original) == 'function' and relayReaches(relay) then
+        deltaMode = 'relay taken over'
     else
-        local ok = pcall(function()
-            setreadonly(mt, false)
-            mt.__namecall = namecallHook
-            setreadonly(mt, true)
-        end)
-        if not ok then
-            deltaClosed = true
-            return false
+        relay = {original = mt.__namecall}
+        local relayHook = function(self, ...)
+            local handler = relay.handler
+            if handler then return handler(self, ...) end
+            return relay.original(self, ...)
         end
-        deltaMode = 'raw'
+        if type(hookmetamethod) == 'function' then
+            local ok, original = pcall(hookmetamethod, game, '__namecall', relayHook)
+            if not ok then
+                deltaClosed = true
+                return false
+            end
+            if type(original) == 'function' then
+                relay.original = original
+            end
+            deltaMode = 'hookmetamethod'
+        else
+            local ok = pcall(function()
+                setreadonly(mt, false)
+                mt.__namecall = relayHook
+                setreadonly(mt, true)
+            end)
+            if not ok then
+                deltaClosed = true
+                return false
+            end
+            deltaMode = 'raw'
+        end
+        shared.PistonwareNamecallRelay = relay
     end
-
-    deltaTop = mt.__namecall
-    shared.PistonwareOldNamecall = oldNamecall
-    shared.PistonwareNamecallHook = namecallHook
-    shared.PistonwareNamecallTop = deltaTop
-    shared.PistonwareNamecallRest = nil
+    oldNamecall = relay.original
+    relay.handler = namecallHook
+    shared.PistonwareNamecallTop = mt.__namecall
     local now = os.clock()
-    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s, %s) %.2fs after Knit started, held %.2fs',
-        deltaMode, rawequal(deltaTop, current) and 'hooked in place' or 'slot replaced',
-        now - (namecallGuard.knitReadyAt or now), now - (namecallGuard.heldSince or now)))
+    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s) %.2fs after Knit started, held %.2fs',
+        deltaMode, now - (namecallGuard.knitReadyAt or now), now - (namecallGuard.heldSince or now)))
     return true
 end
 
@@ -2492,23 +2519,10 @@ slinky:clean(function()
     deltaClosed = true
     table.clear(namecallWatch)
     table.clear(namecallObservers)
-    local mode = deltaMode
     deltaMode = nil
-    if not mode then return end
-    if mt.__namecall == deltaTop then
-        if mode == 'hookmetamethod' then
-            pcall(hookmetamethod, game, '__namecall', oldNamecall)
-        else
-            pcall(function()
-                setreadonly(mt, false)
-                mt.__namecall = oldNamecall
-                setreadonly(mt, true)
-            end)
-        end
-        shared.PistonwareNamecallRest = mt.__namecall
-    end
-    if shared.PistonwareNamecallHook == namecallHook then
-        shared.PistonwareNamecallHook = nil
+    local relay = shared.PistonwareNamecallRelay
+    if type(relay) == 'table' and relay.handler == namecallHook then
+        relay.handler = nil
         shared.PistonwareNamecallTop = nil
     end
 end)
@@ -11689,7 +11703,7 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			stopObserving()
 			error('Knit startup and controllers did not become ready within 60s', 0)
 		end
-		task.wait(0.1)
+		task.wait()
 	end
 
 	--[[ Knitless: no upvalues to read. The projectile controller's ConstantManager attributes stand in,
@@ -13230,6 +13244,45 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 		end
 	end)
 
+	--[[ Keeps finished key handlers from coming back. SAVE on the keybind page of the game's settings
+	binds every action of the match again, and ActionBinderController never forgets one: a sword put
+	away, a used ability and an owl ride that is over all return under maids nobody cleans. The dead
+	owl handler then swallows every left click until the match ends, so no sword swings and no click
+	switches the spectated player. An action whose maid is empty has a finished owner and is forgotten
+	before the game binds them, and the maid of each one still in use also cleans its new binding. ]]
+	pcall(function()
+		local binder = flamework.resolveDependency('@easy-games/game-core:client/controllers/keybind/action-binder-controller@ActionBinderController')
+		local handle = fieldPatch.wrap(binder, 'reloadRegisteredActions', function(reload)
+			return function(self, ...)
+				local owners = {}
+				pcall(function()
+					for id, maid in self.actionMaids do
+						local tasks = rawget(maid, '_tasks')
+						if type(tasks) == 'table' and next(tasks) == nil then
+							self.registeredActions[id] = nil
+						else
+							owners[id] = maid
+						end
+					end
+				end)
+				reload(self, ...)
+				pcall(function()
+					for id, owner in owners do
+						local maid = self.actionMaids[id]
+						if maid and maid ~= owner then
+							owner:GiveTask(function()
+								maid:DoCleaning()
+							end)
+						end
+					end
+				end)
+			end
+		end)
+		if handle then
+			slinky:clean(handle.remove)
+		end
+	end)
+
 	--[[ Loads the game's BedwarsShop for AutoBuy into bedwars.Shop and bedwars.ShopItems, retrying every
 	0.5 s for up to 60 s. Delta and the knitless layer require it at the thread's own identity: on
 	Delta bedwars-shop is already in the module cache (builder-util and the game's shop controllers
@@ -13690,15 +13743,14 @@ run(function()
 		min = 1,
 		max = 30,
 		default = 30,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	angleSlider = aimAssist:slider('Max angle', {
 		label = 'FOV',
 		min = 1,
 		max = 360,
-		default = 70
+		default = 70,
+		suffix = '°'
 	})
 	aimAssist:divider('Conditions')
 	clickAim = aimAssist:toggle('Click Aim', {
@@ -13734,9 +13786,7 @@ run(function()
 		default = 80,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 end)
 	
@@ -13955,14 +14005,13 @@ run(function()
 		min = 0,
 		max = 18,
 		default = 16,
+		decimal = 10,
 		changed = function(val)
 			if reach.enabled then
 				bedwars.CombatConstant.RAYCAST_SWORD_CHARACTER_DISTANCE = val + 2
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	reach:divider('Extras')
 	airChance = reach:range('Air Hit Chance', {
@@ -13970,6 +14019,7 @@ run(function()
 		max = 100,
 		defaultMin = 100,
 		defaultMax = 100,
+		suffix = '%',
 		about = 'Percent of swings that get the extra range while you are in the air.\nEach swing rolls its chance from this range.'
 	})
 	placeBlocks = reach:toggle('Place Blocks', {
@@ -13996,9 +14046,7 @@ run(function()
 				patchPlaceReach()
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	if placeRange.row then
 		placeRange.row.Visible = placeBlocks.enabled
@@ -14237,7 +14285,7 @@ run(function()
 		info = function()
 			if not cps then return nil end
 			local low, high = cps.min, cps.max
-			return (low == high and tostring(low) or low..'-'..high)..' cps'
+			return low == high and tostring(low) or low..'-'..high
 		end,
 		toggled = function(on)
 			if on then
@@ -14647,6 +14695,7 @@ run(function()
 		max = 100,
 		defaultMin = 100,
 		defaultMax = 100,
+		suffix = '%',
 		about = 'Percent of hits whose knockback gets reduced. Each hit rolls its chance from this range.'
 	})
 	horizontal = velocity:slider('Horizontal', {
@@ -14654,14 +14703,14 @@ run(function()
 		min = 0,
 		max = 100,
 		default = 0,
-		suffix = function(val) return '%' end
+		suffix = '%'
 	})
 	velocity:divider('Extras')
 	vertical = velocity:slider('Vertical', {
 		min = 0,
 		max = 100,
 		default = 0,
-		suffix = function(val) return '%' end
+		suffix = '%'
 	})
 	targetCheck = velocity:toggle('Only when targeting')
 	afkCheck = velocity:toggle('AFK check', {
@@ -14955,7 +15004,7 @@ run(function()
 		max = 0.3,
 		default = 0.25,
 		decimal = 100,
-		suffix = function(val) return 's' end
+		suffix = 's'
 	})
 	fastBreak:divider('Extras')
 	blacklistBeds = fastBreak:toggle('Blacklist Bed', {
@@ -15220,10 +15269,92 @@ run(function()
 		max = 1,
 		default = 0.15,
 		decimal = 100,
-		suffix = function(val) return val == 1 and 'second' or 'seconds' end,
+		suffix = 's',
 		about = 'How early before TPDown Air Time expires AutoZephyr requests a jump'
 	})
 end)
+
+--[[ The Yuzi dash, Yamini pounce and Void Regent axe dash are one impulse each. Speed, Fly and TestFly
+write the root's velocity every physics step, which wiped them: a dash went 0.3 studs instead of 18. So
+they write what kitLaunch.velocity returns: the walking they want, and what is left of a launch on top.
+
+kitLaunch.watch(module) watches the methods that launch (METHODS) while the module is on. What the root
+gains along the launch in the WINDOW after one is the launch, KitExtender's extra included; the axe's
+impulse comes a moment after its method returns, so it is looked for in every step of it. It wears off the
+way it does by itself, measured 2026-12-23: 144 studs/s every second in the air, 180 on the ground, and
+running into something ends it. Only one of the three writes at a time, so a launch goes on when you
+switch from one to another. ]]
+local kitLaunch = {
+	METHODS = {
+		{controller = 'DaoController', method = 'dashForward', direction = 1},
+		{controller = 'CatController', method = 'leap', direction = 2},
+		{controller = 'VoidAxeController', method = 'useVoidAxe'}
+	},
+	WINDOW = 0.3,
+	GAIN = 20,
+	OVER = 10,
+	AIR_BRAKE = 144,
+	GROUND_BRAKE = 180,
+	written = Vector3.zero,
+	writtenAt = 0
+}
+
+function kitLaunch.note(direction)
+	local current = kitLaunch.current
+	if current and current.speed > 0 then return end
+	local root = entitylib.isAlive and entitylib.character.RootPart
+	if not root then return end
+	local way = (typeof(direction) == 'Vector3' and direction or root.CFrame.LookVector) * Vector3.new(1, 0, 1)
+	if way.Magnitude > 0.01 then
+		kitLaunch.current = {way = way.Unit, at = os.clock(), speed = 0}
+	end
+end
+
+function kitLaunch.watch(module)
+	local hooks = {}
+	for _, entry in kitLaunch.METHODS do
+		table.insert(hooks, fieldPatch.wrap(bedwars[entry.controller], entry.method, function(current)
+			return function(self, ...)
+				kitLaunch.note(entry.direction and (select(entry.direction, ...)) or nil)
+				return current(self, ...)
+			end
+		end))
+	end
+	module:clean(function()
+		for _, hook in hooks do
+			hook.remove()
+		end
+	end)
+end
+
+function kitLaunch.remaining(root, hum, walking, dt)
+	local current = kitLaunch.current
+	if not current then return Vector3.zero end
+	local now = os.clock()
+	local waiting = now - current.at < kitLaunch.WINDOW
+	local moving = root.AssemblyLinearVelocity:Dot(current.way)
+	local before = (now - kitLaunch.writtenAt < 0.1 and kitLaunch.written or walking):Dot(current.way)
+	if waiting and moving - before > kitLaunch.GAIN then
+		current.speed += moving - before
+		current.going = true
+	elseif current.going then
+		current.speed -= dt * (hum.FloorMaterial == Enum.Material.Air and kitLaunch.AIR_BRAKE or kitLaunch.GROUND_BRAKE)
+		if current.speed <= kitLaunch.OVER or moving < before * 0.3 then
+			kitLaunch.current = nil
+			return Vector3.zero
+		end
+	elseif not waiting then
+		kitLaunch.current = nil
+		return Vector3.zero
+	end
+	return current.way * current.speed
+end
+
+function kitLaunch.velocity(root, hum, walking, dt)
+	kitLaunch.written = walking + kitLaunch.remaining(root, hum, walking, dt)
+	kitLaunch.writtenAt = os.clock()
+	return kitLaunch.written
+end
 
 --[[ Fly
 Flies by moving the root up to Speed each physics step and setting its vertical velocity; jump rises
@@ -15259,6 +15390,7 @@ run(function()
 					end
 				end))
 
+				kitLaunch.watch(fly)
 				fly:clean(runService.PreSimulation:Connect(function(dt)
 					if entitylib.isAlive and isnetworkowner(entitylib.character.RootPart) then
 						local char = entitylib.character
@@ -15282,7 +15414,7 @@ run(function()
 						end
 
 						root.CFrame += destination
-						root.AssemblyLinearVelocity = (moveDirection * velo) + Vector3.new(0, mass, 0)
+						root.AssemblyLinearVelocity = kitLaunch.velocity(root, char.Humanoid, moveDirection * velo, dt) + Vector3.new(0, mass, 0)
 					end
 				end))
 
@@ -15334,18 +15466,14 @@ run(function()
 		min = 1,
 		max = 23,
 		default = 23,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	verticalValue = fly:slider('Vertical Speed', {
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	wallCheck = fly:toggle('Wall Check', {
@@ -15586,7 +15714,8 @@ run(function()
 		up, down = 0, 0
 	end
 
-	local function applyHorizontal(dt, maxSpeed)
+	-- exact: nothing but its own speed, so no kit launch goes into it.
+	local function applyHorizontal(dt, maxSpeed, exact)
 		if not (entitylib.isAlive and isnetworkowner(entitylib.character.RootPart)) then return end
 
 		local char = entitylib.character
@@ -15612,8 +15741,10 @@ run(function()
 		end
 
 		root.CFrame += destination
-		root.AssemblyLinearVelocity = (moveDirection * walk) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
-		return root, moveDirection, velo
+		local walking = moveDirection * walk
+		root.AssemblyLinearVelocity = (exact and walking or kitLaunch.velocity(root, char.Humanoid, walking, dt))
+			+ Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+		return root
 	end
 
 	local function runBounceOnce(context, baseOption, increaseOption, apply)
@@ -15639,12 +15770,13 @@ run(function()
 	registerMode('Heatseeker', {
 		Start = startFlightMode,
 		PreSimulation = function(_, dt)
-			local root, moveDirection, velo = applyHorizontal(dt)
+			local root = applyHorizontal(dt)
 			if root then
 				local balloons = lplr.Character:GetAttribute('InflatedBalloons')
 				local flyAllowed = (balloons and balloons > 0) or store.matchState == 2
 				local mass = (1.5 + (flyAllowed and 6 or 0) * (os.clock() % 0.4 < 0.2 and -1 or 1)) + ((up + down) * verticalValue.value)
-				root.AssemblyLinearVelocity = (moveDirection * velo) + Vector3.new(0, mass, 0)
+				local velocity = root.AssemblyLinearVelocity
+				root.AssemblyLinearVelocity = Vector3.new(velocity.X, mass, velocity.Z)
 			end
 		end,
 		End = endFlightMode,
@@ -15702,6 +15834,9 @@ run(function()
 
 	local jumpCeiling = {}
 	local JUMP_CEILING_PERCENTILE = 0.8
+	-- Studs/s upwards. Dashes used above it were pulled back to the start by the server in 4 of 9 tries,
+	-- below it in none of 14, so above it a launch is written over.
+	local LAUNCH_RISE = 100
 	local function jumpCeilingCurrent(blockStore)
 		return jumpCeiling.Store == blockStore
 			and jumpCeiling.MatchState == store.matchState
@@ -15764,7 +15899,7 @@ run(function()
 		if not grounded then
 			arc.Launched = true
 		elseif not moving or (arc.Launched and distance <= 4.5) then
-			applyHorizontal(dt)
+			applyHorizontal(dt, nil, true)
 			return
 		end
 
@@ -15774,7 +15909,7 @@ run(function()
 		elseif (vy >= 0 and dy > -clearance) or dy > 1.5 then
 			minimum = arcSeconds(dy + clearance, dy, gravity)
 		elseif dy > 0 then
-			applyHorizontal(dt)
+			applyHorizontal(dt, nil, true)
 			return
 		else
 			minimum = (vy + math.sqrt(vy * vy - 2 * gravity * dy)) / gravity
@@ -15782,7 +15917,7 @@ run(function()
 
 		local speed = math.max(amount.value, getSpeed(), 1)
 		local seconds = math.max(moving and distance / speed or 0, minimum, 2 * dt)
-		root = applyHorizontal(dt, distance / seconds)
+		root = applyHorizontal(dt, distance / seconds, true)
 		if not root then return end
 
 		local velocityY = dy / seconds + gravity * seconds / 2
@@ -15804,8 +15939,9 @@ run(function()
 				return
 			end
 
-			local root = applyHorizontal(dt)
 			local jump = context.State and context.State.Jump
+			local rising = jump and entitylib.isAlive and entitylib.character.RootPart.AssemblyLinearVelocity.Y or 0
+			local root = applyHorizontal(dt, nil, rising > LAUNCH_RISE)
 			if not root or not jump then return end
 
 			local remaining = jump.Duration - (os.clock() - jump.Started)
@@ -15899,6 +16035,7 @@ run(function()
 				waitForLandingGeneration = nil
 				startMode(modeDropdown.value)
 
+				kitLaunch.watch(testFly)
 				testFly:clean(runService.PreSimulation:Connect(function(dt)
 					callModeHook(activeMode, 'PreSimulation', dt)
 				end))
@@ -15962,18 +16099,14 @@ run(function()
 		min = 1,
 		max = 23,
 		default = 23,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	verticalValue = testFly:slider('Vertical Speed', {
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	velocityBounceValue = testFly:slider('Velocity', {
@@ -15982,9 +16115,7 @@ run(function()
 		default = 25,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	cFrameBounceValue = testFly:slider('CFrame', {
@@ -15994,9 +16125,7 @@ run(function()
 		default = 1,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 
 	bounceRepeat = testFly:slider('Repeat', {
@@ -16014,9 +16143,7 @@ run(function()
 		default = 0.1,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 
 	velocityIncrease = testFly:slider('Increase Velocity', {
@@ -16025,9 +16152,7 @@ run(function()
 		default = 0,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return (val == 1 or val == -1) and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	cFrameIncrease = testFly:slider('Increase CFrame', {
@@ -16037,9 +16162,7 @@ run(function()
 		default = 0,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return (val == 1 or val == -1) and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 
 	verticalClipVelocity = testFly:slider('Clip Velocity', {
@@ -16048,9 +16171,7 @@ run(function()
 		default = 120,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return (val == 1 or val == -1) and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	verticalClipIncrement = testFly:slider('Clip Increment', {
@@ -16059,9 +16180,7 @@ run(function()
 		default = 0,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return (val == 1 or val == -1) and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 
 	verticalClipWait = testFly:slider('Clip Wait', {
@@ -16071,9 +16190,7 @@ run(function()
 		default = 0.17,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 
 	verticalClipLoops = testFly:slider('Clip Loop Count', {
@@ -16091,6 +16208,7 @@ run(function()
 		default = 180,
 		sub = true,
 		visible = false,
+		suffix = 'studs',
 		about = 'Exact absolute world-space Y to clip to after the velocity sequence'
 	})
 
@@ -16101,9 +16219,7 @@ run(function()
 		default = 1.2,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end,
+		suffix = 's',
 		about = 'Time the Jump rise takes to reach its apex (for an aimed arc, the latest it may peak)'
 	})
 
@@ -16113,9 +16229,7 @@ run(function()
 		default = 125,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'Max Y before damage: the highest map block top plus this many studs'
 	})
 
@@ -16126,9 +16240,7 @@ run(function()
 		default = 5,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'How far below Max Y the Jump apex stops'
 	})
 
@@ -16377,9 +16489,7 @@ run(function()
 				end
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	hitBoxes:divider('Extras')
 	mode = hitBoxes:dropdown('Mode', {
@@ -16540,7 +16650,9 @@ pauses. The Zephyr boost is turned from a moveSpeedMultiplier into a constantSpe
 debug.setconstant, by replacing WindWalkerController.updateSpeed with the same function changed in
 that key, or knitless through the stand-in's setSpeedConversion. AutoJump reads the bare global
 Attacking, which bedwars.lua's Killaura sets every Heartbeat in the shared environment; it stays a
-global unless it moves onto genv. ]]
+global unless it moves onto genv.
+
+Any push on the root is written over, knockback above all, except a kit's launch (kitLaunch). ]]
 run(function()
 	local speed
 	local mode
@@ -16610,6 +16722,7 @@ run(function()
 			end
 	
 			if on then
+				kitLaunch.watch(speed)
 				speed:clean(runService.PreSimulation:Connect(function(dt)
 					bedwars.StatefulEntityKnockbackController.lastImpulseTime = on and math.huge or time()
 						if entitylib.isAlive and not fly.enabled and not testFly.enabled and not (slinky.modules.LongJump and slinky.modules.LongJump.enabled) and ownsCharacter(entitylib.character.RootPart) then
@@ -16633,7 +16746,7 @@ run(function()
 						end
 
 						root.CFrame += destination
-						root.AssemblyLinearVelocity = (moveDirection * velo) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+						root.AssemblyLinearVelocity = kitLaunch.velocity(root, hum, moveDirection * velo, dt) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
 						if autoJump.enabled and (state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.Landed) and moveDirection ~= Vector3.zero and (Attacking or alwaysJump.enabled) then
 							hum:ChangeState(Enum.HumanoidStateType.Jumping)
 						end
@@ -16658,9 +16771,7 @@ run(function()
 		min = 1,
 		max = 23,
 		default = 23,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	wallCheck = speed:toggle('Wall Check', {
 		default = true
@@ -16682,8 +16793,8 @@ end)
 	
 --[[ BedESP
 Draws every bed with the Drawing library, like ESP: a 2D or 3D box, fill, health bar, team name with
-a background, a distance range, and Priority Only to hide your own team's bed. Nothing is parented
-anywhere, so no executor can refuse a GUI permission; without a Drawing library it does not start.
+a background, a distance range, and Priority Only to hide your own team's bed. Without a Drawing
+library it does not start.
 
 The 'bed' tag sits on the model's invisible Root, one block. The bed lies across that block and the
 next along the Root's +Z, and the block engine files both under it
@@ -17182,7 +17293,8 @@ run(function()
 		defaultMin = 0,
 		defaultMax = 512,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs'
 	})
 	color = bedESP:color('Bed Color', {
 		changed = function()
@@ -17677,7 +17789,8 @@ run(function()
 		default = 1,
 		min = 0.1,
 		max = 1.5,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 	background = kitESP:toggle('Background', {
 		changed = function(callback)
@@ -18809,7 +18922,8 @@ run(function()
 		default = 1,
 		min = 0.1,
 		max = 1.5,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 	distanceCheck = nameTags:toggle('Distance Check', {
 		changed = function(callback)
@@ -18823,7 +18937,8 @@ run(function()
 		defaultMin = 0,
 		defaultMax = 64,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs'
 	})
 	nameTags:divider('Extra info')
 	health = nameTags:toggle('Health', {
@@ -19617,6 +19732,247 @@ run(function()
 	end
 end)
 
+--[[ WeatherChanger
+Shows the game's own weather around you, for your screen only. Snow, rain, sandstorm and wind are the
+particles the weather controllers of the winter, rain, desert and forest maps use
+(ReplicatedStorage.Assets.Effects), the fireflies are the night map's, toxic rain is the rain in the
+colour of that disaster, and a thunderstorm is the rain with the rain map's lightning and thunder.
+The lobby file has the same module.
+
+The particles are copied into a part of this module's own that goes along with the camera, never one
+of the controllers'. Optimizer's Weather Effects switches off the emitters those made, so it goes on
+hiding the map's weather while this one shows, and neither brings back or ends the other's. Hide
+Particles empties an effect through its original, with a Lifetime of 0 that every copy inherits: the
+Lifetime is set on the copy here. The lightning is a colour correction in the camera, where Simple
+Lighting and Atmosphere, which work on what is in Lighting, do not reach it. Low Render Quality
+takes no particles away (counted: 120 of the same dots at Level01, 116 at Level21).
+
+Speeds are the controllers' and run from their least to their most with the intensity, and a
+particle lives for the distance at the slowest speed. The controllers drop theirs from 100 studs up
+over 250 by 250 studs, which leaves a few flakes in view even in a blizzard and next to no rain, so
+the box is smaller here and COPIES times as many emitters fill it. A part without CanQuery and
+CanCollide is in nobody's way: no raycast, placement or step meets it. The sounds are the game's by
+their ids, as plain Sounds, since the lobby file has no AudioManager. ]]
+run(function()
+	local weatherChanger
+	local weather
+	local intensity
+	local sound
+	local soundService = cloneref(game:GetService('SoundService'))
+
+	-- rate: a second from one emitter. offset: from the camera. scale: of the particle's size.
+	local RAIN = {asset = 'RainParticlePart', rate = {40, 400}, slowest = {160, 170}, fastest = {200, 210}, distance = 95,
+		box = Vector3.new(90, 1, 90), offset = Vector3.new(0, 55, 0), scale = 2, sound = 'rbxassetid://10726009196'}
+	local WIND = {slowest = {80, 90}, fastest = {130, 140}, distance = 150, box = Vector3.new(80, 1, 140),
+		offset = Vector3.new(75, 10, 0), turn = CFrame.Angles(0, 0, math.rad(-90)), sound = 'rbxassetid://10649780258'}
+	local function like(base, own)
+		local kind = table.clone(base)
+		for key, value in own do
+			kind[key] = value
+		end
+		return kind
+	end
+	local KINDS = {
+		Snow = {asset = 'SnowParticlePart', rate = {15, 400}, slowest = {8, 48}, fastest = {18, 55}, distance = 100,
+			box = Vector3.new(170, 1, 170), offset = Vector3.new(0, 55, 0), sound = 'rbxassetid://11832263108'},
+		Rain = RAIN,
+		Thunderstorm = like(RAIN, {thunder = 'rbxassetid://10722682361'}),
+		['Toxic Rain'] = like(RAIN, {color = Color3.fromRGB(0, 255, 0), sound = 'rbxassetid://9112794264'}),
+		Sandstorm = like(WIND, {asset = 'SandstormParticlePart', rate = {15, 200}, scale = 1.5}),
+		Wind = like(WIND, {asset = 'WindParticlePart', rate = {5, 60}}),
+		Fireflies = {asset = 'FireFly', rate = {15, 200}, life = 1, box = Vector3.new(110, 30, 110), offset = Vector3.new(0, 5, 0), scale = 1.5}
+	}
+	-- Roblox stops one emitter at 400 particles a second, 100 on a phone.
+	local COPIES = 4
+	-- Seconds and brightness of one lightning, the game's: up, down, up, and a slow fade.
+	local LIGHTNING = {{0.12, 1}, {0.2, 0.15}, {0.12, 1}, {1.3, 0}}
+	local LIGHTNING_PEAK = 0.3
+	local random = Random.new()
+
+	-- turn counts every change, so a wait that is over late finds out it is no longer wanted.
+	local turn = 0
+	local part, place, flash, loop, thunder
+	local emitters = {}
+
+	local function remove(object)
+		if object then
+			object:Destroy()
+		end
+	end
+
+	local function play(id, volume, looped)
+		local playing = Instance.new('Sound')
+		playing.SoundId = id
+		playing.Volume = volume
+		playing.Looped = looped
+		playing.Parent = soundService
+		playing:Play()
+		return playing
+	end
+
+	local function clear()
+		turn += 1
+		remove(part)
+		remove(flash)
+		remove(loop)
+		remove(thunder)
+		part, flash, loop, thunder = nil, nil, nil, nil
+		table.clear(emitters)
+	end
+
+	local function setIntensity()
+		if not part then return end
+		local kind, share = KINDS[weather.value], intensity.value / 100
+		local function between(range)
+			return range[1] + (range[2] - range[1]) * share
+		end
+		for _, emitter in emitters do
+			if kind.slowest then
+				local slowest = between(kind.slowest)
+				emitter.Speed = NumberRange.new(slowest, between(kind.fastest))
+				emitter.Lifetime = NumberRange.new(kind.distance / slowest)
+			else
+				emitter.Lifetime = NumberRange.new(kind.life)
+			end
+			emitter.Rate = between(kind.rate)
+		end
+	end
+
+	local function setSound()
+		remove(loop)
+		remove(thunder)
+		loop, thunder = nil, nil
+		local id = part and sound.enabled and KINDS[weather.value].sound
+		if id then
+			loop = play(id, 0.5, true)
+		end
+	end
+
+	local function strike(kind)
+		local strength = random:NextNumber(0.4, 1)
+		if sound.enabled then
+			remove(thunder)
+			thunder = play(kind.thunder, 0.5 * strength, false)
+		end
+		local effect = Instance.new('ColorCorrectionEffect')
+		flash = effect
+		effect.Parent = workspace.CurrentCamera
+		for _, step in LIGHTNING do
+			tweenService:Create(effect, TweenInfo.new(step[1], Enum.EasingStyle.Linear), {Brightness = step[2] * strength * LIGHTNING_PEAK}):Play()
+			task.wait(step[1])
+			if flash ~= effect then return end
+		end
+		flash = nil
+		effect:Destroy()
+	end
+
+	local function scaled(sequence, by)
+		local points = {}
+		for _, point in sequence.Keypoints do
+			table.insert(points, NumberSequenceKeypoint.new(point.Time, point.Value * by, point.Envelope * by))
+		end
+		return NumberSequence.new(points)
+	end
+
+	local function follow()
+		local camera = workspace.CurrentCamera
+		if part and camera then
+			part.CFrame = CFrame.new(camera.CFrame.Position) * place
+		end
+	end
+
+	local function show()
+		clear()
+		local mine, kind = turn, KINDS[weather.value]
+		local original
+		repeat
+			local assets = replicatedStorage:FindFirstChild('Assets')
+			local effects = assets and assets:FindFirstChild('Effects')
+			original = effects and effects:FindFirstChild(kind.asset)
+			if not original then
+				task.wait(1)
+			end
+			if mine ~= turn then return end
+		until original
+
+		part = Instance.new('Part')
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Transparency = 1
+		part.Size = kind.box
+		for _, object in original:GetDescendants() do
+			if object:IsA('ParticleEmitter') then
+				for _ = 1, COPIES do
+					local emitter = object:Clone()
+					emitter.Enabled = true
+					if kind.color then
+						emitter.Color = ColorSequence.new(kind.color)
+					end
+					if kind.scale then
+						emitter.Size = scaled(emitter.Size, kind.scale)
+					end
+					emitter.Parent = part
+					table.insert(emitters, emitter)
+				end
+			end
+		end
+		setIntensity()
+		place = CFrame.new(kind.offset) * (kind.turn or CFrame.identity)
+		follow()
+		part.Parent = workspace.Terrain
+		setSound()
+		if not kind.thunder then return end
+		task.wait(random:NextNumber(2, 5))
+		while mine == turn do
+			strike(kind)
+			task.wait(random:NextNumber(6, 18))
+		end
+	end
+
+	weatherChanger = slinky.categories.Render:module('WeatherChanger', {
+		toggled = function(on)
+			if not on then return end
+			weatherChanger:clean(clear)
+			weatherChanger:clean(runService.Heartbeat:Connect(follow))
+			task.spawn(show)
+		end,
+		info = function()
+			return weather and weather.value or nil
+		end,
+		about = 'Shows weather from the game around you, like snow or rain.\nOnly you can see it.'
+	})
+	weather = weatherChanger:dropdown('Weather', {
+		choices = {'Snow', 'Rain', 'Thunderstorm', 'Toxic Rain', 'Sandstorm', 'Wind', 'Fireflies'},
+		default = 'Snow',
+		changed = function()
+			if weatherChanger.enabled then
+				task.spawn(show)
+			end
+		end,
+		about = 'Which weather you see.'
+	})
+	intensity = weatherChanger:slider('Intensity', {
+		min = 1,
+		max = 100,
+		default = 50,
+		changed = setIntensity,
+		suffix = '%',
+		about = 'How heavy it is.'
+	})
+	sound = weatherChanger:toggle('Sound', {
+		default = true,
+		changed = function()
+			if weatherChanger.enabled then
+				setSound()
+			end
+		end,
+		about = 'Plays the sound of the weather too.'
+	})
+end)
+
 --[[ AutoBalloon
 Inflates balloons once you fall 50 studs below the bottom of the lowest block on the map. The map's
 tens of thousands of blocks are scanned from a copy, 2,000 a frame: the live list swap-removes, so a
@@ -19778,9 +20134,7 @@ run(function()
 				end)
 			end
 		end,
-		suffix = function(val)
-			return val <= 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'How far away batteries get picked up.'
 	})
 end)
@@ -20396,16 +20750,14 @@ run(function()
 		min = 1,
 		max = 10,
 		default = 10,
-		suffix = function(val) 
-			return val == 1 and 'stud' or 'studs' 
-		end
+		suffix = 'studs'
 	})
 	delaySlider = pickupRange:slider('Delay', {
 		min = 0.2,
 		max = 5,
 		default = 1,
 		decimal = 10,
-		suffix = function(val) return 's' end,
+		suffix = 's',
 		about = 'How long before it retries the same drop. New drops are\nalways grabbed the moment they show up, so this only\naffects retries. Go too low and a floor full of items\nwill blow past the 299/min the server allows.'
 	})
 	network = pickupRange:toggle('Network TP', {
@@ -21043,9 +21395,7 @@ run(function()
 		min = 1,
 		max = 20,
 		default = 20,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	limitItem = autoSuffocate:toggle('Limit to Items', {
 		default = true
@@ -22071,9 +22421,7 @@ run(function()
 		min = 0,
 		max = 18,
 		default = 18,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'How far to reach for a chest.'
 	})
 	delaySlider = chestSteal:slider('Delay', {
@@ -22081,7 +22429,7 @@ run(function()
 		max = 3,
 		default = 0.5,
 		decimal = 10,
-		suffix = function(val) return 's' end,
+		suffix = 's',
 		about = 'Wait between every action - item, chest and deposit.'
 	})
 	steal = chestSteal:toggle('Steal', {
@@ -22097,9 +22445,7 @@ run(function()
 		max = 18,
 		default = 18,
 		sub = true,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'How far to reach for a crate.'
 	})
 	deposit = chestSteal:toggle('Deposit', {
@@ -22119,9 +22465,7 @@ run(function()
 		default = 7.5,
 		decimal = 10,
 		sub = true,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'How close to your personal chest to deposit.'
 	})
 	stolenWithin = chestSteal:slider('Stolen Within', {
@@ -22130,7 +22474,7 @@ run(function()
 		default = 10,
 		decimal = 10,
 		sub = true,
-		suffix = function(val) return 's' end,
+		suffix = 's',
 		about = 'Only deposits loot taken this recently.'
 	})
 	if lootRange.row then
@@ -22232,9 +22576,7 @@ run(function()
 		min = 1,
 		max = 30,
 		default = 30,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 end)
 	
@@ -22802,7 +23144,7 @@ run(function()
 		min = 1,
 		max = 99,
 		default = 70,
-		suffix = function(val) return '%' end
+		suffix = '%'
 	})
 	speedPotion = autoConsume:toggle('Speed Potions', {
 		default = true
@@ -23956,112 +24298,675 @@ run(function()
 	})
 end)
 	
---[[ Crosshair
-Replaces your crosshair with the image id in Image. Not on knitless executors.
+--[[ Crosshair (shown as Crosshair Changer)
+Puts a crosshair of yours in place of the game's. Mode Custom draws one here: a preset (PRESETS) sets the
+options under it to its look, and every one of them can be changed after. Mode Import shows an image, a
+file from pistonware/crosshairs (.png, .jpg, .bmp or .tga) or the one behind a Roblox id, and has only a
+size. Each mode shows its own options and nothing of the other's. The folder is made at build when it is
+missing and listed each time Image is pressed open (once at build when its button cannot be found), only
+where the executor has listfiles and getcustomasset; elsewhere Asset Id is the only choice. While there
+is no image to show, the game's crosshair stays.
 
-Without debug.setconstant (Solara, Xeno) ViewmodelController.showCrosshair is wrapped. On a computer
-it hands the image to setMouseIcon, and calls made from inside it get Image instead; they are told
-apart by thread, as the phone path can wait. On a phone it mounts a ScreenGui with an ImageLabel,
-which is given Image after the call. ]]
+The game's crosshair is the mouse icon on a computer, set in first person and shift lock and cleared
+after, and a small picture in PlayerGui on a phone. An icon has no size or colour, so yours is drawn over
+the screen. While the mouse sits in the middle the game's icon is swapped for one that cannot be seen; a
+phone's picture is made see-through. The mouse's place is looked at because MouseBehavior does not tell: a
+menu, the game's or ours, frees the mouse with a Modal button and leaves it at LockCenter, and swapping
+the icon then would leave no cursor. The swapped icon (CLEAR_PNG, written to CLEAR_FILE) is not quite
+empty: Windows takes a cursor whose every pixel is clear, like Roblox's own Blank.png, for one without
+transparency, and draws a black box. Without getcustomasset the game's crosshair stays under yours.
+
+First Person Only keeps yours to first person, leaves shift lock its own cursor and hides yours while one
+of the game's menus (inventory, chest, shop) is open. With Show In Menus yours is the cursor in those and
+in our own menu, and with First Person Only off it is the cursor everywhere. It is drawn at the mouse then
+and MouseIconEnabled is off for as long as that lasts, as Roblox shows its own arrow over a button
+whatever the icon is. The game uses that property too: a missile, a satellite or a ballista (the mouse
+locked without an icon) and a turret's camera view hide the cursor. Yours is hidden there and the property
+left as it is, as a ballista puts back the value it found. On the way into first person the mouse is
+locked without an icon as well, until the camera has arrived, so that counts only once it has lasted
+LOCK_GRACE. Roblox's Esc menu turns its own cursor on, so yours leaves it alone.
+
+Our menu is where yours is changed, so there it has to stay usable: an image or a dot wider than
+MENU_LIMIT is shown at that size, and a color too faint to see brings the normal cursor back. The menu
+draws an arrow of its own while MouseIconEnabled is off (slinky.cursor), which is made see-through. With
+Show In Menus off yours shows in the middle there. A phone has no cursor, so there yours stays in the
+middle.
+
+No code of the game's is touched, so this works the same on every executor. It used to write constants of
+ViewmodelController.showCrosshair, and did nothing any more once an update had moved them. The icon is
+looked at each frame instead of from its property signal, as a handler that writes properties can crash
+some executors.
+
+Lines and dots sit on whole pixels: an odd width has its middle on a pixel, an even one between two, and
+the centre dot takes the parity of the lines round it. The outline is a layer of its own under the fill,
+so where lines meet it does not cross them. Turned (the X) it is a quarter of a pixel thicker, as Roblox
+draws nothing of a turned outline of one pixel.
+
+An id from the website is often a decal's, which holds the image under another id and does not load as
+one, so when an id does not load its thumbnail is shown: Roblox makes one for both.
+
+The module and Asset Id keep the names they saved under, Crosshair and Image. An entry with an id from
+before there were modes goes to Import, once: Image Moved is saved with it, as a mode set back to Custom
+is its default and is not written. ]]
 run(function()
 	if exec.skip('Crosshair') then return end
-	if exec.Knitless then
-		exec.hide('Crosshair', "needs BedWars' Knit, which this executor cannot load")
-		return
+	local FOLDER = 'pistonware/crosshairs'
+	local IMAGE_TYPES = {png = true, jpg = true, jpeg = true, bmp = true, tga = true}
+	local CLEAR_FILE = 'pistonware/assets/clearcursor.png'
+	-- 16 x 16 pixels, black at 1/255.
+	local CLEAR_PNG = '\137PNG\13\10\26\10\0\0\0\13IHDR\0\0\0\16\0\0\0\16\8\6\0\0\0\31\243\255a\0\0\0\24IDATx\218c````\164\16\143\0260j\192\168\1\195\195\0\0\10\174\1\1\136K\4\142\0\0\0\0IEND\174B`\130'
+	-- Over everything of ours, the menu's own arrow (50) included.
+	local CURSOR_LAYER = 60
+	-- Seconds; the camera has arrived in first person well before.
+	local LOCK_GRACE = 0.4
+	-- Pixels, and the opacity under which it is hard to find.
+	local MENU_LIMIT = 64
+	local FAINT = 0.3
+	local PRESET_NAMES = {'Cross', 'Cross Dot', 'Plus', 'T Shape', 'X Shape', 'Circle', 'Circle Dot', 'Dot'}
+	local PRESETS = {
+		Cross = {shape = 'lines', size = 8, thickness = 2, gap = 4},
+		['Cross Dot'] = {shape = 'lines', size = 8, thickness = 2, gap = 6, dot = true},
+		Plus = {shape = 'lines', size = 9, thickness = 2, gap = 0},
+		['T Shape'] = {shape = 'lines', noTop = true, size = 8, thickness = 2, gap = 4},
+		['X Shape'] = {shape = 'lines', turn = 45, size = 8, thickness = 2, gap = 4},
+		Circle = {shape = 'ring', size = 14, thickness = 2},
+		['Circle Dot'] = {shape = 'ring', size = 14, thickness = 2, dot = true},
+		Dot = {shape = 'dot', size = 6}
+	}
+	local contentProvider = cloneref(game:GetService('ContentProvider'))
+	local crosshair
+	local mode
+	local preset
+	local size
+	local thickness
+	local gap
+	local outline
+	local centerDot
+	local dotSize
+	local tint
+	local outlineTint
+	local picture
+	local imageId
+	local imageSize
+	local firstPersonOnly
+	local showInMenus
+	local moved
+	local built = false
+
+	local holder
+	local ready = false
+	local fills, edges = {}, {}
+	local gameIcon = ''
+	local clearIcon
+	local iconHidden = false
+	local iconSeen = 0
+	local arrowHidden = false
+	local shrink
+	local bulk = 0
+	local faint = false
+	local phoneLabels = {}
+	local files = {}
+	local fileAssets = {}
+	local idImages = {}
+	local offered = {}
+	local refresh
+
+	local function hasFiles()
+		return type(assetfunction) == 'function' and type(listfiles) == 'function'
 	end
-	local old
-	local image
 
-	local showHook, iconHook
-	local showThreads = setmetatable({}, {__mode = 'k'})
-
-	local function unwrapCrosshair()
-		if showHook then
-			showHook.remove()
-			showHook = nil
+	local function fileAsset(path)
+		if fileAssets[path] == nil then
+			local ok, id = pcall(function()
+				return isfile(path) and assetfunction(path) or nil
+			end)
+			fileAssets[path] = ok and type(id) == 'string' and id:match('^rbx%a*://') and id or false
 		end
-		if iconHook then
-			iconHook.remove()
-			iconHook = nil
+		return fileAssets[path] or nil
+	end
+
+	local function makeClearIcon()
+		if clearIcon or type(assetfunction) ~= 'function' then return end
+		pcall(function()
+			if not isfile(CLEAR_FILE) then
+				writefile(CLEAR_FILE, CLEAR_PNG)
+			end
+			local id = assetfunction(CLEAR_FILE)
+			clearIcon = type(id) == 'string' and id:match('^rbx%a*://') and id or nil
+		end)
+	end
+
+	local function loads(image)
+		local probe, good = Instance.new('ImageLabel'), false
+		probe.Image = image
+		pcall(function()
+			contentProvider:PreloadAsync({probe}, function(_, status)
+				good = status == Enum.AssetFetchStatus.Success
+			end)
+		end)
+		probe:Destroy()
+		return good
+	end
+
+	-- What an id shows: itself, its thumbnail once it did not load, or false when neither does.
+	local function idImage(number)
+		if idImages[number] == nil then
+			local image = 'rbxassetid://'..number
+			idImages[number] = image
+			task.spawn(function()
+				if loads(image) then return end
+				local thumbnail = 'rbxthumb://type=Asset&id='..number..'&w=420&h=420'
+				idImages[number] = loads(thumbnail) and thumbnail or false
+				refresh()
+			end)
 		end
-		table.clear(showThreads)
+		return idImages[number] or nil
 	end
 
-	local function wrapCrosshair()
-		unwrapCrosshair()
-		local controller = bedwars.ViewmodelController
-		iconHook = fieldPatch.wrap(controller, 'setMouseIcon', function(setIcon)
-			return function(self, icon, ...)
-				if showThreads[coroutine.running()] then
-					icon = image.value
-				end
-				return setIcon(self, icon, ...)
-			end
-		end)
-		showHook = fieldPatch.wrap(controller, 'showCrosshair', function(show)
-			return function(self, ...)
-				local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
-				local before = {}
-				if playerGui then
-					for _, child in playerGui:GetChildren() do
-						before[child] = true
-					end
-				end
-				local thread = coroutine.running()
-				showThreads[thread] = (showThreads[thread] or 0) + 1
-				local results = table.pack(pcall(show, self, ...))
-				local depth = (showThreads[thread] or 1) - 1
-				showThreads[thread] = depth > 0 and depth or nil
-				if playerGui then
-					for _, child in playerGui:GetChildren() do
-						if not before[child] and child:IsA('ScreenGui') then
-							local label = child:FindFirstChildWhichIsA('ImageLabel')
-							if label then
-								label.Image = image.value
-							end
-						end
-					end
-				end
-				if not results[1] then error(results[2], 0) end
-				return table.unpack(results, 2, results.n)
-			end
-		end)
+	local function importedImage()
+		if picture.value ~= 'Asset Id' then
+			local path = files[picture.value]
+			return path and fileAsset(path) or nil
+		end
+		local text = tostring(imageId.value or ''):match('^%s*(.-)%s*$')
+		if text:match('^rbx%a*://') and not text:match('^rbxassetid://') then return text end
+		local number = text:match('%d+')
+		return number and idImage(number) or nil
 	end
 
-	local crosshair = legit:module('Crosshair', {
-		toggled = function(on)
-			if not fieldPatch.constants then
-				if on then
-					wrapCrosshair()
-				else
-					unwrapCrosshair()
-				end
-			elseif on then
-				old = debug.getconstant(bedwars.ViewmodelController.showCrosshair, 25)
-				debug.setconstant(bedwars.ViewmodelController.showCrosshair, 25, image.value)
-				debug.setconstant(bedwars.ViewmodelController.showCrosshair, 37, image.value)
+	local function piece(x, y, width, height, round, layer)
+		local frame = Instance.new('Frame')
+		frame.BackgroundTransparency = 1
+		frame.BorderSizePixel = 0
+		frame.Position = UDim2.fromOffset(x, y)
+		frame.Size = UDim2.fromOffset(width, height)
+		frame.ZIndex = layer
+		if round then
+			local corner = Instance.new('UICorner')
+			corner.CornerRadius = UDim.new(1, 0)
+			corner.Parent = frame
+		end
+		frame.Parent = holder
+		return frame
+	end
+
+	local function border(frame, width, list)
+		local stroke = Instance.new('UIStroke')
+		stroke.LineJoinMode = frame:FindFirstChildOfClass('UICorner') and Enum.LineJoinMode.Round or Enum.LineJoinMode.Miter
+		stroke.Thickness = holder.Rotation ~= 0 and width + 0.25 or width
+		stroke.Parent = frame
+		table.insert(list, stroke)
+	end
+
+	local function solid(x, y, width, height, round)
+		if outline.value > 0 then
+			border(piece(x, y, width, height, round, 1), outline.value, edges)
+		end
+		table.insert(fills, piece(x, y, width, height, round, 2))
+	end
+
+	-- A ring from the inner radius outwards, round 0, 0.
+	local function ring(inner, width, layer, list)
+		if width > 0 and inner >= 0 then
+			border(piece(-inner, -inner, inner * 2, inner * 2, true, layer), width, list)
+		end
+	end
+
+	local function paint(list, option)
+		local color, transparency = Color3.fromHSV(option.hue, option.sat, option.value), 1 - option.opacity
+		for _, object in list do
+			if object:IsA('UIStroke') then
+				object.Color = color
+				object.Transparency = transparency
 			else
-				debug.setconstant(bedwars.ViewmodelController.showCrosshair, 25, old)
-				debug.setconstant(bedwars.ViewmodelController.showCrosshair, 37, old)
-				old = nil
+				object.BackgroundColor3 = color
+				object.BackgroundTransparency = transparency
 			end
+		end
+	end
 
-			if bedwars.ViewmodelController.crosshair then
-				bedwars.ViewmodelController:hideCrosshair()
-				bedwars.ViewmodelController:showCrosshair()
+	local function recolor()
+		if not built then return end
+		faint = mode.value == 'Custom' and tint.opacity < FAINT
+		paint(fills, tint)
+		paint(edges, outlineTint)
+	end
+
+	local function drawCustom()
+		local kind = PRESETS[preset.value]
+		local long, wide, edge = size.value, thickness.value, outline.value
+		local odd = kind.shape == 'lines' and wide % 2 or kind.shape == 'dot' and long % 2 or 0
+		local middle = odd / 2
+		holder.Rotation = kind.turn or 0
+		if kind.shape == 'lines' then
+			local side, start = middle - wide / 2, wide / 2 + gap.value
+			if gap.value == 0 then
+				solid(side, side, wide, wide)
+			end
+			solid(middle + start, side, long, wide)
+			solid(middle - start - long, side, long, wide)
+			solid(side, middle + start, wide, long)
+			if not kind.noTop then
+				solid(side, middle - start - long, wide, long)
+			end
+		elseif kind.shape == 'dot' or long <= wide then
+			local across = kind.shape == 'dot' and long or long * 2
+			bulk = across
+			solid(middle - across / 2, middle - across / 2, across, across, true)
+		else
+			ring(long - wide, wide, 2, fills)
+			ring(long, edge, 1, edges)
+			ring(long - wide - edge, edge, 1, edges)
+		end
+		if kind.shape ~= 'dot' and centerDot.enabled then
+			local round = dotSize.value + (dotSize.value + odd) % 2
+			solid(middle - round / 2, middle - round / 2, round, round, true)
+		end
+	end
+
+	local function draw()
+		if not (holder and built) then return end
+		holder:ClearAllChildren()
+		table.clear(fills)
+		table.clear(edges)
+		holder.Rotation = 0
+		shrink = Instance.new('UIScale')
+		shrink.Parent = holder
+		bulk, faint = 0, false
+		if mode.value == 'Custom' then
+			ready = true
+			drawCustom()
+			recolor()
+			return
+		end
+		local image = importedImage()
+		ready = image ~= nil
+		if image then
+			local label = Instance.new('ImageLabel')
+			label.AnchorPoint = Vector2.new(0.5, 0.5)
+			label.BackgroundTransparency = 1
+			label.Image = image
+			label.ScaleType = Enum.ScaleType.Fit
+			label.Size = UDim2.fromOffset(imageSize.value, imageSize.value)
+			label.Parent = holder
+			bulk = imageSize.value
+		end
+	end
+
+	local function showRows()
+		local custom, shape = mode.value == 'Custom', PRESETS[preset.value].shape
+		preset.row.Visible = custom
+		size.row.Visible = custom
+		thickness.row.Visible = custom and shape ~= 'dot'
+		gap.row.Visible = custom and shape == 'lines'
+		outline.row.Visible = custom
+		centerDot.row.Visible = custom and shape ~= 'dot'
+		dotSize.row.Visible = custom and shape ~= 'dot' and centerDot.enabled
+		tint.row.Visible = custom
+		outlineTint.row.Visible = custom and outline.value > 0
+		picture.row.Visible = not custom
+		imageId.row.Visible = not custom and picture.value == 'Asset Id'
+		imageSize.row.Visible = not custom
+		showInMenus.row.Visible = firstPersonOnly.enabled
+	end
+
+	function refresh()
+		if not built then return end
+		showRows()
+		draw()
+	end
+
+	local function menuOpen()
+		local ok, open = pcall(function()
+			return bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN)
+		end)
+		return ok and open == true
+	end
+
+	local function turretView()
+		local ok, turret = pcall(function()
+			return bedwars.Store:getState().Game.selectedTurret
+		end)
+		return ok and turret ~= nil
+	end
+
+	local function step()
+		local camera = workspace.CurrentCamera
+		if not camera then return end
+		local icon = inputService.MouseIcon
+		if icon ~= clearIcon then
+			gameIcon = icon
+		end
+		local view, mouse = camera.ViewportSize, inputService:GetMouseLocation()
+		local x, y = view.X // 2, view.Y // 2
+		local first = (camera.CFrame.Position - camera.Focus.Position).Magnitude <= 1
+		local onlyFirst, inMenus = firstPersonOnly.enabled, showInMenus.enabled
+		local allowed = ready and (first or not onlyFirst)
+		local gameMenu = allowed and menuOpen()
+		local ourMenu, escMenu, hasMouse = slinky.menuOpen, guiService.MenuIsOpen, inputService.MouseEnabled
+		local inMenu = gameMenu or ourMenu
+		local centred = inputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+		local locked = centred and gameIcon ~= ''
+		local still = math.abs(mouse.X - x) <= 2 and math.abs(mouse.Y - y) <= 2
+		local now = os.clock()
+		if not centred or locked or not escMenu and (inMenu or not still) then
+			iconSeen = now
+		end
+		local taken = now - iconSeen > LOCK_GRACE or iconHidden and turretView()
+		local inMiddle, asCursor = false, false
+		if allowed and not taken and (iconHidden or inputService.MouseIconEnabled) then
+			asCursor = hasMouse and not escMenu and not (ourMenu and faint)
+				and (not onlyFirst or inMenu and locked and inMenus)
+			inMiddle = not (asCursor or gameMenu) and (locked or not first and (ourMenu or not hasMouse))
+		end
+		for theirs, transparency in phoneLabels do
+			if theirs:IsDescendantOf(game) then
+				theirs.ImageTransparency = allowed and 1 or transparency
+				inMiddle, asCursor = allowed and (not gameMenu or first and onlyFirst and inMenus), false
+			else
+				phoneLabels[theirs] = nil
+			end
+		end
+		local wanted = inMiddle and locked and still and not (ourMenu or escMenu) and clearIcon or gameIcon
+		if icon ~= wanted then
+			inputService.MouseIcon = wanted
+		end
+		if asCursor then
+			x, y = mouse.X, mouse.Y
+			iconHidden = true
+			if inputService.MouseIconEnabled then
+				inputService.MouseIconEnabled = false
+			end
+		elseif iconHidden and not taken then
+			iconHidden = false
+			inputService.MouseIconEnabled = true
+		end
+		local overOurs = asCursor and ourMenu
+		if arrowHidden ~= overOurs and slinky.cursor then
+			arrowHidden = overOurs
+			slinky.cursor.ImageTransparency = overOurs and 1 or 0
+		end
+		local scale = overOurs and bulk > MENU_LIMIT and MENU_LIMIT / bulk or 1
+		if shrink.Scale ~= scale then
+			shrink.Scale = scale
+		end
+		local shown = inMiddle or asCursor
+		if holder.Visible ~= shown then
+			holder.Visible = shown
+		end
+		if shown then
+			holder.Position = UDim2.fromOffset(x, y)
+			holder.ZIndex = asCursor and CURSOR_LAYER or 1
+		end
+	end
+
+	-- On a phone the crosshair is alone in a ScreenGui: a small picture without a background in the middle.
+	local function watchPhone(gui)
+		if not (crosshair.enabled and inputService.TouchEnabled and gui:IsA('ScreenGui')) then return end
+		local theirs = gui:FindFirstChildOfClass('ImageLabel')
+		if theirs and not phoneLabels[theirs] and #gui:GetChildren() == 1 and theirs.BackgroundTransparency == 1
+			and theirs.Position.X.Scale == 0.5 and theirs.Position.Y.Scale == 0.5 and theirs.AbsoluteSize.Y <= 80 then
+			phoneLabels[theirs] = theirs.ImageTransparency
+		end
+	end
+
+	local function release()
+		if clearIcon and inputService.MouseIcon == clearIcon then
+			inputService.MouseIcon = gameIcon
+		end
+		if iconHidden then
+			iconHidden = false
+			inputService.MouseIconEnabled = true
+		end
+		if arrowHidden then
+			arrowHidden = false
+			slinky.cursor.ImageTransparency = 0
+		end
+		for theirs, transparency in phoneLabels do
+			theirs.ImageTransparency = transparency
+		end
+		table.clear(phoneLabels)
+		gameIcon = ''
+		if holder then
+			holder:Destroy()
+			holder = nil
+		end
+	end
+
+	local function listImages()
+		table.clear(files)
+		local found, paths = {}, {}
+		if hasFiles() then
+			local ok, listed = pcall(function()
+				return isfolder(FOLDER) and listfiles(FOLDER) or {}
+			end)
+			for _, path in ok and type(listed) == 'table' and listed or {} do
+				table.insert(paths, (tostring(path):gsub('\\', '/')))
+			end
+		end
+		table.sort(paths)
+		for _, path in paths do
+			local name = path:match('[^/]+$') or ''
+			local stem, extension = name:match('^(.+)%.([^.]+)$')
+			if extension and IMAGE_TYPES[extension:lower()] then
+				local shown = (files[stem] or stem == 'Asset Id') and name or stem
+				files[shown] = FOLDER..'/'..name
+				table.insert(found, shown)
+			end
+		end
+		table.insert(found, 'Asset Id')
+		if table.concat(found, '\n') ~= table.concat(offered, '\n') then
+			offered = found
+			picture:setChoices(found)
+		end
+	end
+
+	crosshair = legit:module('Crosshair', {
+		label = 'Crosshair Changer',
+		toggled = function(on)
+			if not on then return end
+			table.clear(fileAssets)
+			makeClearIcon()
+			crosshair:clean(release)
+			holder = Instance.new('Frame')
+			holder.BackgroundTransparency = 1
+			holder.Size = UDim2.new()
+			holder.Visible = false
+			holder.Parent = slinky.gui
+			draw()
+			crosshair:clean(runService.RenderStepped:Connect(step))
+			local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+			if playerGui then
+				crosshair:clean(playerGui.ChildAdded:Connect(function(gui)
+					task.defer(watchPhone, gui)
+				end))
+				for _, gui in playerGui:GetChildren() do
+					watchPhone(gui)
+				end
 			end
 		end,
-		about = 'Replaces your crosshair with an image of your choice.'
+		about = 'Replaces your crosshair and cursor with one you design here, or with your own image.\nPut images in pistonware/crosshairs.'
 	})
-	image = crosshair:textbox('Image', {
+	mode = crosshair:dropdown('Mode', {
+		choices = {'Custom', 'Import'},
+		changed = function(_, isClick)
+			if isClick and moved and not moved.enabled then
+				moved:flip()
+			end
+			refresh()
+		end,
+		about = 'Custom is a crosshair you design here, Import is an image of your own.'
+	})
+	preset = crosshair:dropdown('Preset', {
+		choices = PRESET_NAMES,
+		changed = function(value, isClick)
+			local kind = PRESETS[value]
+			if isClick and built and kind then
+				size:set(kind.size)
+				thickness:set(kind.thickness or thickness.value)
+				gap:set(kind.gap or gap.value)
+				if centerDot.enabled ~= (kind.dot == true) then
+					centerDot:flip()
+				end
+			end
+			refresh()
+		end,
+		about = 'What to start from. Everything below can be changed after.'
+	})
+	size = crosshair:slider('Size', {
+		min = 1,
+		max = 100,
+		default = PRESETS.Cross.size,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How long the lines are, or how big the circle or dot is.'
+	})
+	thickness = crosshair:slider('Thickness', {
+		min = 1,
+		max = 20,
+		default = PRESETS.Cross.thickness,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How thick the lines are.'
+	})
+	gap = crosshair:slider('Gap', {
+		min = 0,
+		max = 50,
+		default = PRESETS.Cross.gap,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How far the lines start from the middle.'
+	})
+	outline = crosshair:slider('Outline', {
+		min = 0,
+		max = 5,
+		default = 1,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How thick the outline is.'
+	})
+	centerDot = crosshair:toggle('Center Dot', {
+		changed = function()
+			refresh()
+		end,
+		about = 'Adds a dot in the middle.'
+	})
+	dotSize = crosshair:slider('Dot Size', {
+		min = 1,
+		max = 20,
+		default = 2,
+		sub = true,
+		visible = false,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How big the dot is.'
+	})
+	tint = crosshair:color('Color', {
+		hue = 0,
+		sat = 0,
+		value = 1,
+		opacity = 1,
+		changed = recolor,
+		about = 'The color of the crosshair.'
+	})
+	outlineTint = crosshair:color('Outline Color', {
+		hue = 0,
+		sat = 0,
+		value = 0,
+		opacity = 1,
+		changed = recolor,
+		about = 'The color of the outline.'
+	})
+	picture = crosshair:dropdown('Picture', {
+		label = 'Image',
+		choices = {'Asset Id'},
+		visible = false,
+		changed = function()
+			refresh()
+		end,
+		about = 'An image from pistonware/crosshairs, or a Roblox asset id.'
+	})
+	imageId = crosshair:textbox('Image', {
+		label = 'Asset Id',
 		placeholder = 'image id (roblox)',
-		changed = function(enter)
-			if enter and crosshair.enabled then
-				crosshair:flip(nil, true)
-				crosshair:flip(nil, true)
+		sub = true,
+		visible = false,
+		changed = function()
+			refresh()
+		end,
+		about = 'The id of the Roblox image or decal.'
+	})
+	imageSize = crosshair:slider('Image Size', {
+		label = 'Size',
+		min = 8,
+		max = 300,
+		default = 48,
+		visible = false,
+		changed = function()
+			refresh()
+		end,
+		suffix = 'px',
+		about = 'How big the image is.'
+	})
+	firstPersonOnly = crosshair:toggle('First Person Only', {
+		changed = function()
+			refresh()
+		end,
+		about = 'Only shows the crosshair in first person, your normal cursor stays everywhere else.'
+	})
+	showInMenus = crosshair:toggle('Show In Menus', {
+		default = true,
+		sub = true,
+		about = 'Makes the crosshair your cursor in menus too, like your inventory, shops and this one.'
+	})
+	moved = crosshair:toggle('Image Moved', {visible = false})
+
+	local loadModule = crosshair.load
+	crosshair.load = function(self, data, ...)
+		if type(data) == 'table' then
+			local marker = slinky:optionKey(self, 'Image Moved')
+			local id = data[slinky:optionKey(self, 'Image')]
+			if data[marker] ~= true and type(id) == 'string' and id ~= '' then
+				data = table.clone(data)
+				data[marker] = true
+				local key = slinky:optionKey(self, 'Mode')
+				if data[key] == nil then
+					data[key] = 'Import'
+				end
 			end
 		end
-	})
+		return loadModule(self, data, ...)
+	end
+
+	if hasFiles() then
+		pcall(function()
+			if not isfolder(FOLDER) then
+				makefolder(FOLDER)
+			end
+		end)
+	end
+	listImages()
+	built = true
+	refresh()
+	local opener = picture.row and picture.row:FindFirstChild('Value', true)
+	if opener and opener:IsA('GuiButton') then
+		slinky:clean(opener.MouseButton1Down:Connect(function()
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+			listImages()
+		end))
+	end
 end)
 	
 --[[ Damage Indicator
@@ -24206,7 +25111,8 @@ run(function()
 				setConstant('textSize', val)
 				setConstant('blowUpSize', val)
 			end
-		end
+		end,
+		suffix = 'px'
 	})
 	anchor = damageIndicator:slider('Anchor', {
 		min = 0,
@@ -24217,7 +25123,8 @@ run(function()
 				tab.anchoredDuration = val
 				setConstant('anchoredDuration', val)
 			end
-		end
+		end,
+		suffix = 's'
 	})
 	strokeToggle = damageIndicator:toggle('Stroke', {
 		changed = function(callback)
@@ -24263,7 +25170,8 @@ run(function()
 	})
 	amount = fov:slider('FOV', {
 		min = 30,
-		max = 120
+		max = 120,
+		suffix = '°'
 	})
 end)
 	
@@ -25414,7 +26322,7 @@ run(function()
 		min = 0,
 		max = 200,
 		default = 100,
-		suffix = function(val) return '%' end,
+		suffix = '%',
 		changed = function(value)
 			if quiet then return end
 			local record = editingName and recordOf(editingName)
@@ -26529,7 +27437,8 @@ run(function()
 			if viewmodel.enabled then
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_DEPTH_OFFSET', -val)
 			end
-		end
+		end,
+		suffix = 'studs'
 	})
 	horizontal = viewmodel:slider('Horizontal', {
 		min = 0,
@@ -26540,7 +27449,8 @@ run(function()
 			if viewmodel.enabled then
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_HORIZONTAL_OFFSET', val)
 			end
-		end
+		end,
+		suffix = 'studs'
 	})
 	vertical = viewmodel:slider('Vertical', {
 		min = -1,
@@ -26551,7 +27461,8 @@ run(function()
 			if viewmodel.enabled then
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_VERTICAL_OFFSET', val)
 			end
-		end
+		end,
+		suffix = 'studs'
 	})
 	for _, name in {'Rotation X', 'Rotation Y', 'Rotation Z'} do
 		table.insert(rots, viewmodel:slider(name, {
@@ -26561,7 +27472,8 @@ run(function()
 				if viewmodel.enabled then
 					gameCamera.Viewmodel.RightHand.RightWrist.C1 = oldc1 * CFrame.Angles(math.rad(rots[1].value), math.rad(rots[2].value), math.rad(rots[3].value))
 				end
-			end
+			end,
+			suffix = '°'
 		}))
 	end
 	noBob = viewmodel:toggle('No Bobbing', {
@@ -26981,6 +27893,30 @@ local function republishKey()
     return true
 end
 
+--[[ A payload that the loader started early waits for shared.bedwars, or soon will: from here it goes on in
+its own thread, and main.lua waits for its signal. One that shows no sign of life within 90 s (it
+reports in, or its modules turn up), or that failed before it could, is loaded below as if there had
+been no early start. ]]
+if store.payloadStart then
+	local start = store.payloadStart
+	while not start.done do
+		task.wait()
+	end
+	if start.early then
+		if shared.slinky ~= slinky then return end
+		shared.bedwars.modulesBefore = slinky.moduleCount
+		start.ready = true
+		local deadline = os.clock() + 90
+		repeat
+			if shared.slinky ~= slinky or start.arrived or shared.PistonwareBedwarsLoaded
+				or slinky.moduleCount > shared.bedwars.modulesBefore then
+				return
+			end
+			task.wait()
+		until start.failed or os.clock() > deadline
+	end
+end
+
 local bedwarsSource, bedwarsFailure, bedwarsCompiled = downloadBedwars()
 if not bedwarsSource then
     local failure = bedwarsFailure or bootFailure('bedwars.download', 'no usable BedWars payload')
@@ -27018,6 +27954,8 @@ if not republishKey() then
 end
 
 if shared.slinky ~= slinky then return end
+-- For main.lua, once the payload is through.
+shared.bedwars.modulesBefore = slinky.moduleCount
 local ok, result = xpcall(bedwarsFn, errorTrace)
 if not ok then
     local failure = bootFailure('bedwars.payload.execute', result)

@@ -408,6 +408,24 @@ local ACCENT_PRESETS = {
 	Color3.fromRGB(232, 96, 152)
 }
 
+--[[ The Christmas colours: on December 24th and 25th 2026 the menu and the watermark are red, and the Mod
+Overlay is red with its details in green, whatever colours are picked. Only what is shown changes. The
+colour options keep their picks and save them as always, so everyone's own colours are back on the 26th.
+guiTheme is the GUI Theme option, which holds the user's own accent all along. picked(option) says it,
+once a session, when a colour is picked meanwhile; a load or a running rainbow sets its colour as well
+and is no pick. ]]
+local season = {
+	on = table.find({'2026-12-24', '2026-12-25'}, os.date('%Y-%m-%d')) ~= nil,
+	red = Color3.fromRGB(250, 50, 56),
+	green = Color3.fromRGB(82, 196, 106)
+}
+
+function season.picked(option)
+	if not season.on or season.told or not slinky.loaded or option.rainbow then return end
+	season.told = true
+	slinky:notify('Pistonware', 'Christmas colors until December 25th, then yours come back.', 8)
+end
+
 local function savedAccentEntry()
 	local ok, entry = pcall(function()
 		local path = 'pistonware/profiles/settings.json'
@@ -429,6 +447,7 @@ do
 	elseif entry and isFiniteNumber(entry.preset) then
 		color = ACCENT_PRESETS[entry.preset] or ACCENT_PRESETS[2]
 	end
+	color = season.on and season.red or color
 	if color then
 		slinky.accent.hue, slinky.accent.sat, slinky.accent.value = color:ToHSV()
 	end
@@ -6494,6 +6513,329 @@ function build.root()
 	fonts.init()
 end
 
+--[[ slinky.drawing, which stands in for the executor's Drawing on phones: the same objects and properties,
+made of GUI objects. Theirs cannot be relied on there. With a camera cutout Delta draws everything
+the width of the cutout to the left and below, and it takes a radius and a line width in physical
+pixels, so a FOV circle came out at about a third of its size. This layer starts where the camera's
+view does, so a position from WorldToViewportPoint is right on every phone.
+
+Sizes and positions are given in shares of the layer, since whole offsets are coarse on a phone's
+screen. A write only marks its drawing, and everything marked in a frame is painted once before that
+frame shows. Lines are turned frames, longer by half the width where they form an outline, so the
+corners close. A filled triangle is split at the height on its longest side into two right-angled
+halves, each a frame cut off along its diagonal by a gradient; a filled quad is two triangles.
+Triangles and quads need other frames filled than as an outline, so theirs are made again when
+Filled changes. Colours, layers and text are written only when one of them has changed. ]]
+function build.drawing()
+	local layer, closed
+	local perX, perY = 0, 0
+	local living, marked = {}, {}
+	local waiting = false
+	local states = setmetatable({}, {__mode = 'k'})
+
+	local GEOMETRY = {Position = true, From = true, To = true, PointA = true, PointB = true, PointC = true, PointD = true, Radius = true}
+
+	local function raise()
+		if slinky.threadFix and not pcall(setthreadidentity, 8) then
+			pcall(setthreadidentity, 7)
+		end
+	end
+
+	local function at(x, y)
+		return UDim2.fromScale(x * perX, y * perY)
+	end
+
+	local function newPart(state, class)
+		local part = Instance.new(class or 'Frame')
+		part.AnchorPoint = Vector2.new(0.5, 0.5)
+		part.BackgroundTransparency = 1
+		part.BorderSizePixel = 0
+		part.Visible = false
+		part.Parent = layer
+		table.insert(state.parts, part)
+		return part
+	end
+
+	local function stretch(part, from, to, thickness, more)
+		local along, middle = to - from, (from + to) / 2
+		part.Position = at(middle.X, middle.Y)
+		part.Size = at(along.Magnitude + (more or 0), thickness)
+		part.Rotation = math.deg(math.atan2(along.Y, along.X))
+	end
+
+	local function cut(part, from, to, corner)
+		local width, height = (corner - from).Magnitude, (to - corner).Magnitude
+		local x, y = corner - from, to - corner
+		local middle = (from + to) / 2
+		part.Position = at(middle.X, middle.Y)
+		part.Size = at(width, height)
+		part.Rotation = math.deg(math.atan2(x.Y, x.X))
+		local flipped = x.X * y.Y - x.Y * y.X < 0
+		part.UIGradient.Rotation = math.deg(math.atan2(flipped and -width or width, -height))
+	end
+
+	local function fill(first, second, a, b, c)
+		local ab, bc, ca = (b - a).Magnitude, (c - b).Magnitude, (a - c).Magnitude
+		if ab >= bc and ab >= ca then
+			a, b, c = c, a, b
+		elseif ca >= bc then
+			a, b, c = b, c, a
+		end
+		local side = c - b
+		local length = side.Magnitude
+		if length == 0 then return end
+		local foot = b + side * ((a - b):Dot(side) / (length * length))
+		cut(first, b, a, foot)
+		cut(second, c, a, foot)
+	end
+
+	local KINDS = {
+		Line = {
+			build = function(state)
+				newPart(state)
+			end,
+			paint = function(state, parts)
+				stretch(parts[1], state.From, state.To, state.Thickness)
+			end
+		},
+		Square = {
+			build = function(state)
+				local stroke = Instance.new('UIStroke')
+				stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				stroke.LineJoinMode = Enum.LineJoinMode.Miter
+				stroke.Parent = newPart(state)
+				state.stroke = stroke
+			end,
+			paint = function(state, parts)
+				local size, position = state.Size, state.Position
+				local line = state.Filled and 0 or state.Thickness
+				local width, height = math.abs(size.X), math.abs(size.Y)
+				parts[1].Position = at(position.X + size.X / 2, position.Y + size.Y / 2)
+				parts[1].Size = at(math.max(width - line, 0), math.max(height - line, 0))
+			end
+		},
+		Circle = {
+			build = function(state)
+				local part = newPart(state)
+				local stroke, corner = Instance.new('UIStroke'), Instance.new('UICorner')
+				stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				corner.CornerRadius = UDim.new(0.5, 0)
+				corner.Parent, stroke.Parent = part, part
+				state.stroke = stroke
+			end,
+			paint = function(state, parts)
+				local across = math.max(state.Radius * 2 - (state.Filled and 0 or state.Thickness), 0)
+				parts[1].Position = at(state.Position.X, state.Position.Y)
+				parts[1].Size = at(across, across)
+			end
+		},
+		Text = {
+			build = function(state)
+				local label = newPart(state, 'TextLabel')
+				label.AnchorPoint = Vector2.zero
+				label.TextYAlignment = Enum.TextYAlignment.Top
+				label.Text = ''
+				fonts.track(label)
+			end,
+			paint = function(state, parts)
+				parts[1].Position = at(state.Position.X, state.Position.Y)
+			end
+		},
+		Triangle = {
+			build = function(state)
+				for _ = 1, state.Filled and 2 or 3 do newPart(state) end
+			end,
+			paint = function(state, parts)
+				if state.Filled then
+					fill(parts[1], parts[2], state.PointA, state.PointB, state.PointC)
+					return
+				end
+				local points = {state.PointA, state.PointB, state.PointC}
+				for i = 1, 3 do
+					stretch(parts[i], points[i], points[i % 3 + 1], state.Thickness, state.Thickness / 2)
+				end
+			end
+		},
+		Quad = {
+			build = function(state)
+				for _ = 1, 4 do newPart(state) end
+			end,
+			paint = function(state, parts)
+				local a, b, c, d = state.PointA, state.PointB, state.PointC, state.PointD
+				if state.Filled then
+					fill(parts[1], parts[2], a, b, c)
+					fill(parts[3], parts[4], a, c, d)
+					return
+				end
+				local points = {a, b, c, d}
+				for i = 1, 4 do
+					stretch(parts[i], points[i], points[i % 4 + 1], state.Thickness, state.Thickness / 2)
+				end
+			end
+		}
+	}
+
+	local CUT = NumberSequence.new({NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.499, 0), NumberSequenceKeypoint.new(0.501, 1), NumberSequenceKeypoint.new(1, 1)})
+
+	local function style(state)
+		local clear = 1 - state.Transparency
+		if state.kind == 'Text' then
+			local label = state.parts[1]
+			label.Text = tostring(state.Text)
+			label.TextSize = state.Size
+			label.TextColor3 = state.Color
+			label.TextTransparency = clear
+			label.TextStrokeColor3 = state.OutlineColor
+			label.TextStrokeTransparency = state.Outline and clear or 1
+			label.TextXAlignment = state.Center and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
+			label.ZIndex = state.ZIndex
+			return
+		end
+		local solid = state.stroke == nil or state.Filled
+		for _, part in state.parts do
+			part.BackgroundColor3 = state.Color
+			part.BackgroundTransparency = solid and clear or 1
+			part.ZIndex = state.ZIndex
+		end
+		if state.stroke then
+			state.stroke.Enabled = not state.Filled
+			state.stroke.Color = state.Color
+			state.stroke.Thickness = state.Thickness
+			state.stroke.Transparency = clear
+		end
+	end
+
+	local function rebuild(state)
+		for _, part in state.parts do part:Destroy() end
+		table.clear(state.parts)
+		state.built = state.Filled
+		KINDS[state.kind].build(state)
+		if state.Filled and (state.kind == 'Triangle' or state.kind == 'Quad') then
+			for _, part in state.parts do
+				local gradient = Instance.new('UIGradient')
+				gradient.Transparency = CUT
+				gradient.Parent = part
+			end
+		end
+	end
+
+	local function paint(state)
+		state.marked = nil
+		if not living[state] then return end
+		if state.Visible ~= state.shown then
+			state.shown = state.Visible
+			for _, part in state.parts do part.Visible = state.Visible end
+		end
+		if not state.Visible then return end
+		if state.built ~= state.Filled and (state.kind == 'Triangle' or state.kind == 'Quad') then
+			rebuild(state)
+			for _, part in state.parts do part.Visible = true end
+			state.restyle = true
+		end
+		if state.restyle then
+			state.restyle = nil
+			style(state)
+		end
+		KINDS[state.kind].paint(state, state.parts)
+	end
+
+	local function flush()
+		waiting = false
+		raise()
+		local batch = marked
+		marked = {}
+		for _, state in batch do
+			local ok = pcall(paint, state)
+			if not ok then state.marked = nil end
+		end
+	end
+
+	local function mark(state)
+		if state.marked then return end
+		state.marked = true
+		table.insert(marked, state)
+		if not waiting then
+			waiting = true
+			task.defer(flush)
+		end
+	end
+
+	local function remove(object)
+		local state = states[object]
+		if not state or not living[state] then return end
+		living[state] = nil
+		raise()
+		for _, part in state.parts do part:Destroy() end
+	end
+
+	local meta = {
+		__index = function(object, key)
+			local state = states[object]
+			if key == 'Remove' or key == 'Destroy' then return remove end
+			if key == 'TextBounds' then
+				if state.restyle then
+					raise()
+					state.restyle = nil
+					style(state)
+				end
+				return state.parts[1].TextBounds
+			end
+			return state[key]
+		end,
+		__newindex = function(object, key, value)
+			local state = states[object]
+			if state[key] == value then return end
+			state[key] = value
+			if not GEOMETRY[key] and key ~= 'Visible' and not (key == 'Size' and state.kind ~= 'Text') then
+				state.restyle = true
+			end
+			mark(state)
+		end
+	}
+
+	local function open()
+		layer = Instance.new('ScreenGui')
+		layer.Name = randomString()
+		layer.IgnoreGuiInset = true
+		layer.ResetOnSpawn = false
+		layer.DisplayOrder = gui.DisplayOrder - 1
+		layer.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		pcall(function() layer.ClipToDeviceSafeArea = false end)
+		layer.Parent = gui.Parent
+		local function resize()
+			local size = layer.AbsoluteSize
+			perX, perY = size.X > 0 and 1 / size.X or 0, size.Y > 0 and 1 / size.Y or 0
+			for state in living do mark(state) end
+		end
+		layer:GetPropertyChangedSignal('AbsoluteSize'):Connect(resize)
+		resize()
+	end
+
+	slinky.drawing = {
+		new = function(kind)
+			assert(KINDS[kind] and not closed, 'nothing to draw this with')
+			raise()
+			if not layer then open() end
+			local state = {kind = kind, parts = {}, Visible = false, ZIndex = 0, Transparency = 1, Color = Color3.new(1, 1, 1), Thickness = 1, Filled = false,
+				Position = Vector2.zero, Size = kind == 'Text' and 16 or Vector2.zero, From = Vector2.zero, To = Vector2.zero, Radius = 0,
+				PointA = Vector2.zero, PointB = Vector2.zero, PointC = Vector2.zero, PointD = Vector2.zero,
+				Text = '', Center = false, Outline = false, OutlineColor = Color3.new(), restyle = true, shown = false}
+			rebuild(state)
+			living[state] = true
+			local object = setmetatable({}, meta)
+			states[object] = state
+			return object
+		end
+	}
+	slinky:clean(function()
+		closed = true
+		table.clear(living)
+		if layer then
+			layer:Destroy()
+		end
+	end)
+end
+
 --[[ Creates the menu and its category windows. Minigames always exists: bedwars.lua and other place
 files put modules in it, and without it their calls index nil and take the game script down.
 slinky.guiscale is the GUI's UIScale, which games/6872274481.lua reads to size two scrolling frames.
@@ -8814,7 +9156,8 @@ function build.settings()
 		end,
 		default = 1,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'x'
 	})
 	
 	--[[ Hides the phone menu button by making it fully transparent rather than invisible: an invisible
@@ -8840,6 +9183,7 @@ function build.settings()
 		max = 10,
 		decimal = 10,
 		default = 1,
+		suffix = 'x',
 		about = 'Adjusts the speed of rainbow values'
 	})
 	
@@ -8848,7 +9192,7 @@ function build.settings()
 		max = 144,
 		default = 60,
 		about = 'Adjusts the update rate of rainbow values',
-		suffix = 'hz'
+		suffix = 'Hz'
 	})
 	
 	guipane:dropdown('Search bar style', {
@@ -8932,16 +9276,24 @@ function build.settings()
 	--[[ The accent. Every change of it comes through changed, the rainbow's steps and a profile's
 	load among them, so slinky:followAccent's paints are handed it here (paintAccent paces them
 	while the rainbow runs) before the menu repaints. The saved GUI Theme is loaded into it straight
-	away (savedAccentEntry), as the accent before it already was, instead of with the profile. ]]
-	slinky.accent = slinky.categories.Main.settings:guiSlider('GUI Theme', {
+	away (savedAccentEntry), as the accent before it already was, instead of with the profile. In the
+	Christmas colours the accent stays the red it already is, and the option only keeps the pick. ]]
+	season.guiTheme = slinky.categories.Main.settings:guiSlider('GUI Theme', {
 		changed = function(h, s, v)
+			if season.on then
+				season.picked(season.guiTheme)
+				return
+			end
 			paintAccent(h, s, v)
 			slinky:recolor(h, s, v, true)
 		end
 	})
+	if not season.on then
+		slinky.accent = season.guiTheme
+	end
 	local savedTheme = savedAccentEntry()
 	if savedTheme then
-		pcall(slinky.accent.load, slinky.accent, savedTheme)
+		pcall(season.guiTheme.load, season.guiTheme, savedTheme)
 	end
 	
 	slinky.menuBind = slinky.categories.Main.settings:keybind('Rebind GUI', {
@@ -9421,7 +9773,6 @@ function build.modOverlay()
 	local tabFilters = {}
 	local hideModules
 	local hideModulesList
-	local hideRender
 	local customText
 	local customTextBox
 	local customTextFont
@@ -9470,19 +9821,22 @@ function build.modOverlay()
 		changed = function(val)
 			uiScale.Scale = val * ui.hudZoom()
 			refresh()
-		end
+		end,
+		suffix = 'x'
 	})
 	paddingX = textGUI:slider('Padding X', {
 		min = 0,
 		max = 8,
 		default = 4,
-		changed = refresh
+		changed = refresh,
+		suffix = 'px'
 	})
 	paddingY = textGUI:slider('Padding Y', {
 		min = 0,
 		max = 5,
 		default = 1,
-		changed = refresh
+		changed = refresh,
+		suffix = 'px'
 	})
 	rounding = textGUI:slider('Rounding', {
 		min = 0,
@@ -9515,10 +9869,11 @@ function build.modOverlay()
 	})
 	colorSlider = textGUI:color('Text GUI color', {
 		label = 'Text color',
-		hue = slinky.accent.hue,
-		sat = slinky.accent.sat,
-		value = slinky.accent.value,
+		hue = season.guiTheme.hue,
+		sat = season.guiTheme.sat,
+		value = season.guiTheme.value,
 		changed = function()
+			season.picked(colorSlider)
 			if slinky.loaded and colorMode and colorMode.value ~= 'Custom color' then
 				colorMode:set('Custom color')
 			end
@@ -9529,7 +9884,10 @@ function build.modOverlay()
 		hue = 0.0556,
 		sat = 0,
 		value = 0.7355,
-		changed = refresh
+		changed = function()
+			season.picked(detailsColor)
+			refresh()
+		end
 	})
 	lowercase = textGUI:toggle('Lowercase', {
 		default = true,
@@ -9664,6 +10022,7 @@ function build.modOverlay()
 		sub = true,
 		visible = watermark.enabled and not syncText.enabled,
 		changed = function()
+			season.picked(watermarkTextColor)
 			recolorTextGUI()
 		end
 	})
@@ -9678,12 +10037,13 @@ function build.modOverlay()
 		end
 	})
 	watermarkBackgroundColor = textGUI:color('Watermark background color', {
-		hue = slinky.accent.hue,
-		sat = slinky.accent.sat,
-		value = slinky.accent.value,
+		hue = season.guiTheme.hue,
+		sat = season.guiTheme.sat,
+		value = season.guiTheme.value,
 		sub = true,
 		visible = watermark.enabled and not syncBackground.enabled,
 		changed = function()
+			season.picked(watermarkBackgroundColor)
 			recolorTextGUI()
 		end
 	})
@@ -9700,11 +10060,6 @@ function build.modOverlay()
 		changed = refresh,
 		visible = false,
 		sub = true
-	})
-	hideRender = textGUI:toggle('Hide render', {
-		default = true,
-		changed = refresh,
-		about = 'Hides the modules that only change what you see'
 	})
 	customText = textGUI:toggle('Add custom text', {
 		changed = function(enabled)
@@ -9736,6 +10091,7 @@ function build.modOverlay()
 	})
 	customTextColorSlider = textGUI:color('Color of custom text', {
 		changed = function()
+			season.picked(customTextColorSlider)
 			recolorTextGUI()
 		end,
 		sub = true,
@@ -10077,7 +10433,7 @@ function build.modOverlay()
 			local baselinePx = math.floor(boxPixels / 2 + 0.273 * theme.OverlayEm * px + 0.5)
 			local textX = isRight and padX or padX + 1
 			local textY = math.floor((baselinePx - 0.8006 * drawnSize - 2.2) / px + 0.5)
-			local detailsHex = hexOf(Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
+			local detailsHex = hexOf(season.on and season.green or Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
 			local fontFace = fontOption.value
 			local animate = animations.enabled
 			local listed = {}
@@ -10096,10 +10452,6 @@ function build.modOverlay()
 					if hidden then
 						continue
 					end
-				end
-
-				if hideRender.enabled and module.category == 'Render' then
-					continue
 				end
 
 				local filter = tabFilters[module.tab or 'Utility']
@@ -10294,26 +10646,29 @@ function build.modOverlay()
 		end
 	end
 
+	--[[ Paints the watermark, the custom text and the listed names. In the Christmas colours the overlay's
+	own colour options and Gradient are left out, so all of it takes the accent, which is the red then. ]]
 	function textGUI:updateColor(hue, sat, val, default)
+		local own = not season.on
 		local base = Color3.fromHSV(hue, sat, val)
-		local fade = gradient.enabled and Color3.fromHSV(slinky:colorAt((hue - 0.075) % 1)) or base
+		local fade = own and gradient.enabled and Color3.fromHSV(slinky:colorAt((hue - 0.075) % 1)) or base
 		if mark.Visible then
-			local fill = syncBackground.enabled and theme.Tint(base, 1 / 7)
+			local fill = (syncBackground.enabled or not own) and theme.Tint(base, 1 / 7)
 				or Color3.fromHSV(watermarkBackgroundColor.hue, watermarkBackgroundColor.sat, watermarkBackgroundColor.value)
 			if markTag.BackgroundColor3 ~= fill then
 				markTag.BackgroundColor3 = fill
 			end
-			local ink = syncText.enabled and base
+			local ink = (syncText.enabled or not own) and base
 				or Color3.fromHSV(watermarkTextColor.hue, watermarkTextColor.sat, watermarkTextColor.value)
 			if markTag.TextColor3 ~= ink then
 				markTag.TextColor3 = ink
 			end
 		end
 		if labelCustom.Visible then
-			labelCustom.TextColor3 = customTextColor.enabled and Color3.fromHSV(customTextColorSlider.hue, customTextColorSlider.sat, customTextColorSlider.value) or base
+			labelCustom.TextColor3 = own and customTextColor.enabled and Color3.fromHSV(customTextColorSlider.hue, customTextColorSlider.sat, customTextColorSlider.value) or base
 		end
 
-		local isCustom = colorMode.value == 'Custom color' and Color3.fromHSV(colorSlider.hue, colorSlider.sat, colorSlider.value) or nil
+		local isCustom = own and colorMode.value == 'Custom color' and Color3.fromHSV(colorSlider.hue, colorSlider.sat, colorSlider.value) or nil
 		for index, label in labels do
 			local textColor = isCustom
 			if not textColor then
@@ -11066,9 +11421,18 @@ function build.loops()
 		end)
 	end))
 
+	-- slinky.menuLocked: main.lua keeps the menu shut in a match until the BedWars modules are in.
+	local lockedNoteAt = 0
 	slinky:clean(slinky.menuBind.triggered:Connect(function()
 		if slinky.threadFix then
 			setthreadidentity(8)
+		end
+		if slinky.menuLocked and not clickgui.Visible then
+			if os.clock() >= lockedNoteAt then
+				lockedNoteAt = os.clock() + 3
+				slinky:notify('Pistonware', 'Still loading the BedWars modules...', 3)
+			end
+			return
 		end
 		if layout.MovingHud and layout.StopMovingHud then
 			layout.StopMovingHud()
@@ -11196,6 +11560,9 @@ function slinky:build()
 	end
 
 	build.root()
+	if isMobile() then
+		build.drawing()
+	end
 	build.categories()
 	build.lists()
 	build.settings()
@@ -11659,8 +12026,8 @@ if shared.PistonwareDeveloper ~= true then
 else
 	local ABSENT = {
 		any = 'Disconnect disconnect Destroy Remove DoCleaning recolor save load transient',
-		root = 'applying binding blur currentTooltip cursor downloader editing gui guiscale hideMenuButton holder init legit'
-			..' menuBind menuButton menuButtonFace menuButtonStroke menuButtonTransparency menuOpen multiKeybind notifications'
+		root = 'applying binding blur currentTooltip cursor downloader drawing editing gui guiscale hideMenuButton holder init legit'
+			..' menuBind menuButton menuButtonFace menuButtonStroke menuButtonTransparency menuLocked menuOpen multiKeybind notifications'
 			..' overlays pendingProfileCreate placeMenuButton profileLabel rainbowMode rainbowSpeed rainbowUpdateSpeed recolorProfileCards'
 			..' robloxUi saveDeadline saveFailed saveNeeded saveQueued saveTime scale searchBar sortQueued teleportHooked topbarLeft',
 		categoryWindow = 'enabled flip frame options',
@@ -16887,6 +17254,7 @@ components.legitModule = function(props, children, api)
 	})
 	component.options = view:WatchOptions(component.options)
 	component.row = view.Card
+	addRowTooltip(view.Header, props.about, view.Header, view.Title, nil, true)
 	local settingschildren = view.Body
 	local expanded = false
 
@@ -17709,15 +18077,24 @@ components.settingsPane = function(props, children, api)
 end
 
 --[[ A slider's value as its hint and its phone label print it: with as many decimals as its step
-has, so 2.70 blocks, 100 ms or 2.0 s, as Slinky prints them. A value off its step (one typed in)
-keeps all its digits. Only what is shown; the saved value is untouched. ]]
+has, so 2.70 blocks, 100 ms or 2.0 s, as Slinky prints them: %, x and the degree sign right on the
+number (100%, 1.42x, 360°), any other unit after a space, and a 1 without the plural (1 stud,
+1 stud/s). A value off its step (one typed in) keeps all its digits. Only what is shown; the saved
+value is untouched. ]]
 local function sliderText(value, suffix, decimal)
 	local places = math.max(0, math.floor(math.log10(decimal or 1) + 0.5))
 	local text = string.format('%.'..places..'f', value)
 	if tonumber(text) ~= value then
 		text = tostring(value)
 	end
-	return text..(suffix and ' '..(type(suffix) == 'function' and suffix(value) or suffix) or '')
+	local unit = type(suffix) == 'function' and suffix(value) or suffix
+	if not unit or unit == '' then
+		return text
+	end
+	if value == 1 or value == -1 then
+		unit = string.gsub(unit, '^(%a%a+)s%f[%A]', '%1')
+	end
+	return text..((unit == '%' or unit == 'x' or unit == '°') and '' or ' ')..unit
 end
 
 --[[ A value typed into a slider's box, by a tap on its number or a Ctrl-click: the first number in the

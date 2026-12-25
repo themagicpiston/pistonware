@@ -358,6 +358,29 @@ local gameScriptFinished = true
 -- shared.bedwars as this boot found it, so a payload left over from the boot before cannot count.
 local payloadTableBefore
 
+--[[ The places a match runs in. A boot there is done only once the BedWars modules are in:
+shared.PistonwareBootState is 'loading' until the profile is applied, then 'ready', or 'failed' when
+they could not be loaded. The menu stays shut while it loads (slinky.menuLocked), the loader's window
+waits for the state before it says the boot is done, and a boot that could not load them takes itself
+down again (withdraw). Anywhere else the state is nil and nothing waits. ]]
+local MATCH_PLACES = {[6872274481] = true, [8444591321] = true, [8560631822] = true}
+local needsPayload = MATCH_PLACES[game.PlaceId] == true and not shared.SlinkyIndependent
+shared.PistonwareBootState = needsPayload and 'loading' or nil
+shared.PistonwareBootMessage = nil
+-- Set once main.lua is through with the menu; withdraw waits for it.
+local bootSettled = false
+local withdrawing = false
+
+-- Whether this boot's payload has run to its end.
+local function payloadDone()
+	return shared.PistonwareBedwarsLoaded and shared.bedwars ~= payloadTableBefore
+end
+
+-- Whether every module is there: in a match with the payload, in any other game when its script returns.
+local function modulesDone()
+	return (payloadDone() or gameScriptFinished and not needsPayload) and true or false
+end
+
 --[[ Set after the profile is applied; teleport saves are allowed only then. ]]
 local profileApplied = false
 
@@ -391,14 +414,46 @@ end
 -- Whether this boot moved a settings file aside (applyProfile), for what failBoot says.
 local profileSetAside = false
 
+--[[ Takes a match boot down again that could not load the BedWars modules, once main.lua is through
+with the menu: the match file can give up before finishLoading has run. The loader says why, a Roblox
+notification where none is waiting. The teleport goes back to the loader's own handler, so the next
+server gets its try. ]]
+local function withdraw(message)
+	if withdrawing then return end
+	withdrawing = true
+	task.spawn(function()
+		local deadline = os.clock() + 10
+		repeat
+			task.wait()
+		until bootSettled or os.clock() > deadline
+		if not isCurrentBoot() then return end
+		pcall(function() slinky:unload() end)
+		pcall(rawset, shared, 'PistonwareTeleportOwned', nil)
+		shared.PistonwareBootMessage = message
+		shared.PistonwareBootState = 'failed'
+		if not shared.PistonwareLoaderWaits then
+			pcall(function()
+				game:GetService('StarterGui'):SetCore('SendNotification', {Title = 'Pistonware', Text = message, Duration = 20})
+			end)
+		end
+	end)
+end
+
 --[[ Marks the boot as failed, blocks saving and puts the reason on screen once, through slinky.notify
 or, when the menu is not up within 30 s, a Roblox notification. A stopped boot leaves the menu on
 defaults with nothing saying why, and Xeno has no getgenv to reach the error buffer from. The
 loader's next run repairs the install; when the key server refused the key, fetching the files again
 cannot help, so the boot-pending mark is cleared. A boot that a reinject has replaced does nothing.
-]]
+In a match every stage but these two leaves the BedWars modules out, and the boot is withdrawn, also
+when an earlier stage had failed it already. ]]
+local KEEPS_MENU = {['profile.apply'] = true, ['universal.load'] = true}
 local function failBoot(stageName, err)
 	if not isCurrentBoot() then return false end
+	local withdrawn = needsPayload and not KEEPS_MENU[tostring(stageName)]
+	if withdrawn then
+		withdraw(stageName == 'bedwars.session' and "Your key wasn't accepted, so Pistonware didn't load."
+			or ("The BedWars modules couldn't be loaded (%s), so Pistonware didn't start. Run it again."):format(tostring(stageName)))
+	end
 	if not shared.PistonwareBootFailed then
 		shared.PistonwareBootFailed = true
 		shared.PistonwareBootFailure = {
@@ -415,19 +470,22 @@ local function failBoot(stageName, err)
 		if stageText == 'bedwars.session' then
 			clearBootPending()
 		end
-		task.spawn(function()
-			local deadline = os.clock() + 30
-			repeat
-				if type(slinky) == 'table' and type(slinky.notify) == 'function' then
-					pcall(slinky.notify, slinky, 'Pistonware', message, 20, 'alert')
-					return
-				end
-				task.wait(0.5)
-			until os.clock() > deadline
-			pcall(function()
-				game:GetService('StarterGui'):SetCore('SendNotification', {Title = 'Pistonware', Text = message, Duration = 20})
+		shared.PistonwareBootMessage = message
+		if not withdrawn then
+			task.spawn(function()
+				local deadline = os.clock() + 30
+				repeat
+					if type(slinky) == 'table' and type(slinky.notify) == 'function' then
+						pcall(slinky.notify, slinky, 'Pistonware', message, 20, 'alert')
+						return
+					end
+					task.wait(0.5)
+				until os.clock() > deadline
+				pcall(function()
+					game:GetService('StarterGui'):SetCore('SendNotification', {Title = 'Pistonware', Text = message, Duration = 20})
+				end)
 			end)
-		end)
+		end
 	end
 	profileApplied = false
 	if slinky and slinky.blockSaving then
@@ -459,10 +517,10 @@ which never returns, sets shared.PistonwareBedwarsLoaded as its last statement. 
 quiet cannot stand in for it, since the payload's first seconds are pure network. The wait checks
 every frame; past its 120 s backstop the payload is slow, not gone (a low-end phone can take
 longer), so the profile keeps waiting while saves only queue, and a reinject in that time takes
-over.
+over. A match stops waiting after five minutes in all and is withdrawn.
 
-From here this boot queues its own teleports, and the developer loader's fallback handler is
-disconnected. One queued boot per arrival: Delta keeps every queued script until the game closes and
+From here this boot queues its own teleports, and the loader's fallback handler is disconnected, in a
+match only once the BedWars modules are in. One queued boot per arrival: Delta keeps every queued script until the game closes and
 runs them all on each join, so each queue writes a fresh token to teleport_token_<UserId>.txt and
 puts it on the script's first line; a copy whose token is not the file's stops, and Uninject empties
 the file. A Failed teleport state is ignored rather than spending the one-shot guard. The queued
@@ -505,6 +563,13 @@ local function finishLoading()
 			failBoot('modules.timeout', 'the game payload did not signal completion within 120 seconds')
 			bufferWarn('profile.timeout', 'payload completion timed out -- profile loading and saving are blocked for this session')
 			return
+		end
+		if needsPayload then
+			local before = type(shared.bedwars) == 'table' and tonumber(shared.bedwars.modulesBefore)
+			if before and (slinky.moduleCount or 0) - before < 20 then
+				failBoot('bedwars.modules', 'the payload registered no modules')
+				return
+			end
 		end
 		debugWarn(('[pistonware] applying profile %s (teleported=%s)'):format(
 			tostring(customProfile or '<saved>'), tostring(shared.slinkyreload and true or false)))
@@ -555,18 +620,15 @@ local function finishLoading()
 	end
 
 	local function waitForModules()
-		if gameScriptFinished then return true end
-		local function payloadDone()
-			return shared.PistonwareBedwarsLoaded and shared.bedwars ~= payloadTableBefore
-		end
+		if modulesDone() then return true end
 		local started = os.clock()
 		repeat
 			task.wait()
-		until gameScriptFinished
-			or payloadDone()
+		until modulesDone()
+			or withdrawing
 			or not isCurrentBoot()
 			or os.clock() - started > 120
-		local complete = (gameScriptFinished or payloadDone()) and true or false
+		local complete = modulesDone()
 		local count = slinky.moduleCount or 0
 		local how = shared.PistonwareBedwarsLoaded and 'payload signalled'
 			or gameScriptFinished and 'game script returned'
@@ -575,23 +637,45 @@ local function finishLoading()
 		return complete
 	end
 
-	if gameScriptFinished then
+	--[[ The end of a match boot with its modules in: the menu opens, the loader's window learns how it went,
+	and the loader's teleport handler, kept for a withdrawn boot, goes. ]]
+	local openHint
+	local function settleMatch()
+		if not needsPayload or withdrawing or not isCurrentBoot() then return end
+		slinky.menuLocked = nil
+		if openHint then openHint() end
+		pcall(function()
+			local fallback = rawget(shared, 'PistonwareDevTeleportConnection')
+			if fallback then
+				rawset(shared, 'PistonwareDevTeleportConnection', nil)
+				fallback:Disconnect()
+			end
+		end)
+		shared.PistonwareBootState = profileApplied and 'ready' or 'failed'
+	end
+
+	if modulesDone() then
 		applyProfile(true)
+		settleMatch()
 	else
 		task.spawn(function()
 			local complete = waitForModules()
-			if not complete and shared.slinky == slinky then
+			if not complete and not withdrawing and shared.slinky == slinky then
 				bufferWarn('profile.wait', 'payload still registering after 120s -- the profile is applied when it finishes')
+				local deadline = needsPayload and os.clock() + 180 or math.huge
 				repeat
 					task.wait(0.5)
-				until gameScriptFinished
-					or (shared.PistonwareBedwarsLoaded and shared.bedwars ~= payloadTableBefore)
+				until modulesDone()
+					or withdrawing
+					or os.clock() > deadline
 					or shared.slinky ~= slinky
 					or not isCurrentBoot()
 				if shared.slinky ~= slinky or not isCurrentBoot() then return end
-				complete = true
+				complete = modulesDone()
 			end
+			if withdrawing then return end
 			applyProfile(complete)
+			settleMatch()
 		end)
 	end
 
@@ -600,7 +684,7 @@ local function finishLoading()
 	pcall(function()
 		rawset(shared, 'PistonwareTeleportOwned', true)
 		local fallback = rawget(shared, 'PistonwareDevTeleportConnection')
-		if fallback then
+		if fallback and not needsPayload then
 			rawset(shared, 'PistonwareDevTeleportConnection', nil)
 			fallback:Disconnect()
 		end
@@ -1718,7 +1802,7 @@ end
 		shared.PistonwareSyncResult = nil
 	end
 
-	if not shared.slinkyreload then
+	function openHint()
 		pcall(function()
 			if not slinky.categories then return end
 			local indicator = slinky.settings and slinky.settings.GUI and slinky.settings.GUI.options['GUI bind indicator']
@@ -1736,6 +1820,28 @@ end
 			slinky:notify('Pistonware', how, 5)
 		end)
 	end
+	if shared.slinkyreload then
+		openHint = nil
+	elseif not slinky.menuLocked then
+		openHint()
+	end
+end
+
+--[[ The BedWars payload the loader has asked for right after the key check and may already be running
+(loader.lua). The match file takes it over from shared.PistonwarePayload: it sets ready once
+shared.bedwars is there, and loads the payload itself when there is no start, when the early one
+broke or when it never reports in (arrived). One that breaks after that fails the boot here. ]]
+local payloadStart = shared.PistonwarePayload
+if type(payloadStart) == 'table' and payloadStart.fresh and needsPayload and not shared.PistonwareDeveloper then
+	payloadStart.fresh = nil
+	function payloadStart.onFail(err)
+		if payloadStart.arrived and not payloadDone() then
+			failBoot('bedwars.payload.execute', err)
+			reportRuntimeError('bedwars.payload.execute', err, err)
+		end
+	end
+else
+	payloadStart, shared.PistonwarePayload = nil, nil
 end
 
 	--[[
@@ -1803,8 +1909,17 @@ end
 	stage('downloading gui')
 	slinky = runChunk(downloadFile(GUI_PATH, nil, 'gui'), 'gui')
 	stage('gui chunk returned')
-	if not slinky then return end
+	if not slinky then
+		if payloadStart then payloadStart.cancelled = true end
+		return
+	end
 	shared.slinky = slinky
+	slinky.menuLocked = needsPayload or nil
+	if payloadStart then
+		slinky:clean(function()
+			payloadStart.cancelled = true
+		end)
+	end
 
 --[[ Runs universal.lua and the place's game script, then finishLoading; with shared.SlinkyIndependent,
 finishLoading is handed back as slinky.init instead. The wait for game:IsLoaded has a 120 s
@@ -1862,7 +1977,8 @@ if not shared.SlinkyIndependent then
 		payloadTableBefore = shared.bedwars
 		shared.PistonwareSessionRejected = nil
 
-		if type(shared.PistonwareKey) == 'string' and shared.PistonwareKey ~= '' then
+		-- An early payload has read the key already and taken it out again.
+		if type(shared.PistonwareKey) == 'string' and shared.PistonwareKey ~= '' and not (payloadStart and payloadStart.early) then
 			local key = shared.PistonwareKey
 			script_key = key
 			pcall(function() getgenv().script_key = key end)
@@ -1977,13 +2093,14 @@ if not shared.SlinkyIndependent then
 			local trace = errorTrace(compileError)
 			failBoot('game.compile', trace)
 			reportRuntimeError('game.compile', compileError, trace)
-		elseif not adapterMissing then
+		elseif not adapterMissing or needsPayload then
 			failBoot('game.download', 'no usable game adapter could be loaded for '..tostring(game.PlaceId)
 				..(rejected and ' ('..rejected..')' or ''))
 		end
 		gameScriptFinished = true
 	end
 	finishLoading()
+	bootSettled = true
 else
 	slinky.init = finishLoading
 	return slinky

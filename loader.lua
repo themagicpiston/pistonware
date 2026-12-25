@@ -1053,6 +1053,32 @@ if not isDeveloper then
 	end
 end
 
+--[[ Runs ask() like pcall and, when there is no answer after some seconds, a second time next to it; the
+first answer counts. Now and then a request hangs for ten seconds and more right after a server
+change, while the same one asked again is answered at once. A quick failure comes back as it is. ]]
+local function askTwice(seconds, ask)
+	local answer
+	local open = 0
+	local function run()
+		open += 1
+		task.spawn(function()
+			local result = table.pack(pcall(ask))
+			open -= 1
+			if not (answer and answer[1]) then answer = result end
+		end)
+	end
+	run()
+	local again = os.clock() + seconds
+	while open > 0 and not (answer and answer[1]) do
+		if again and os.clock() > again then
+			again = nil
+			run()
+		end
+		task.wait()
+	end
+	return table.unpack(answer, 1, answer.n)
+end
+
 --[[ Every concurrent batch in this file joins through here.
 
 The old code used `done.Event:Wait()` with no timeout, which parks the boot FOREVER if
@@ -1874,22 +1900,32 @@ end
 looks like the menu it opens: Accent and AccentHex become that colour. The face's coloured cells,
 the wooden head and the tongue, take its hue, and their saturation and brightness are scaled by its
 own over those of the console's orange, so the shading stays. The greys, black and the eye whites
-stay. Every ink is worked out before anything is replaced, so a failure leaves the orange whole. ]]
+stay. Every ink is worked out before anything is replaced, so a failure leaves the orange whole.
+On December 24th and 25th 2026 the console is in Christmas colours instead, as the menu is (season in
+guilibrary.lua): red for all of that and green for the face's stone and the status word (StatusHex). ]]
 pcall(function()
-	local accent = savedGuiColor()
+	local christmas = table.find({'2026-12-24', '2026-12-25'}, os.date('%Y-%m-%d')) ~= nil
+	local green = Color3.fromRGB(82, 196, 106)
+	local accent = christmas and Color3.fromRGB(250, 50, 56) or savedGuiColor()
 	if not accent then return end
 	local function hex(color)
 		return ('#%02X%02X%02X'):format(math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255))
 	end
 	local hue, sat, value = accent:ToHSV()
 	local _, baseSat, baseValue = palette.Accent:ToHSV()
+	local greenHue, greenSat = green:ToHSV()
 	local inks = {}
 	for row, colors in pistonColors do
 		inks[row] = {}
 		for column, color in colors do
 			local _, cellSat, cellValue = Color3.fromHex(color):ToHSV()
 			local ink = color
-			if cellSat > 0 then
+			if christmas then
+				if cellValue > 0 and cellValue < 1 then
+					local shade = math.min(cellValue * 1.5, 1)
+					ink = hex(cellSat > 0 and Color3.fromHSV(hue, sat, shade) or Color3.fromHSV(greenHue, greenSat, shade))
+				end
+			elseif cellSat > 0 then
 				local inkSat = math.min(cellSat * sat / baseSat, 1)
 				local inkValue = math.min(cellValue * value / baseValue, 1)
 				ink = hex(Color3.fromHSV(hue, inkSat, inkValue))
@@ -1898,6 +1934,7 @@ pcall(function()
 		end
 	end
 	palette.Accent, palette.AccentHex = accent, hex(accent)
+	palette.StatusHex = christmas and hex(green) or nil
 	for row, colors in inks do
 		pistonColors[row] = colors
 	end
@@ -1931,6 +1968,10 @@ would charge them everything they configured for something a renewed key fixes i
 The key outlives the install anyway -- pistonwarekey.json sits outside the folder for exactly
 that reason -- so the deletion would be pure loss. ]]
 local function releaseBoot()
+	local start = shared.PistonwarePayload
+	if type(start) == 'table' and start.boot == bootStamp then
+		start.cancelled = true
+	end
 	if shared.PistonwareLoaderBoot ~= bootStamp then return end
 	shared.PistonwareLoaderBoot = nil
 	shared.PistonwareKeyPrompt = nil
@@ -2525,7 +2566,7 @@ local function createConsole()
 	step of the boot itself, and backward ('<') for the key gate, which is the one phase that
 	is holding the boot up rather than advancing it. Escaped, since the label is RichText. ]]
 	function console:SetStatus(text, color, chevron)
-		status.Text = '<font color="#9E9E9E">'..(chevron == '<' and '&lt;' or '&gt;')..'</font> <font color="'..(color or palette.AccentHex)..'">'..text..'</font>'
+		status.Text = '<font color="#9E9E9E">'..(chevron == '<' and '&lt;' or '&gt;')..'</font> <font color="'..(color or palette.StatusHex or palette.AccentHex)..'">'..text..'</font>'
 	end
 
 	function console:SetLine(text, color)
@@ -2786,6 +2827,15 @@ local function createConsole()
 		halted = true
 	end
 
+	-- From here on closing the window only closes it (see cancel).
+	function console:Settle()
+		finished = true
+	end
+
+	function console:Dismiss()
+		destroy()
+	end
+
 	--[[ Shows a failure on the status and output line and halts the console. The line wraps down into
 	the answer row's space, because executor errors carry absolute paths that run off a single line
 	and nothing is asked after a failure. The face is finished at once with X eyes, however far the
@@ -2838,6 +2888,8 @@ local function createHeadlessConsole()
 		end)
 	end
 	function console:Halt() end
+	function console:Settle() end
+	function console:Dismiss() end
 	function console:IsAborted() return false end
 	function console:Ask(question, buttons, timeoutSeconds, fallback)
 		return fallback
@@ -2869,6 +2921,8 @@ logger:bindConsole(console)
 logger:info('console.ready', isReload and 'headless console ready' or 'console ready', {reload = isReload})
 --[[ The key gate is the first thing that runs -- every run, reinjects included -- so the console
 opens directly onto it rather than flashing '> INJECTING' for a frame first. ]]
+-- The version is looked up while the key is checked; resolveRelease picks the answer up afterwards.
+task.spawn(fetchBranchCommit)
 console:SetStatus('AUTHENTICATING', nil, '<')
 console:SetLine('Checking your key...')
 console:SetProgress(0.08)
@@ -2967,7 +3021,7 @@ do
 		if apiCooldown and os.clock() < apiCooldown then return nil end
 
 		for attempt = 1, 3 do
-			local ok, body = pcall(function()
+			local ok, body = askTwice(1.5, function()
 				return httpGet('https://sdkapi-public.luarmor.net/library.lua', true)
 			end)
 			if not ok then
@@ -3004,7 +3058,7 @@ do
 		if not lib then
 			return {code = 'UNKNOWN_ERROR', library = true, message = t('no_library', apiFailure or 'unknown')}
 		end
-		local ok, status = pcall(function()
+		local ok, status = askTwice(3, function()
 			return lib.check_key(key)
 		end)
 		if ok and type(status) == 'table' and status.code then return status end
@@ -3201,6 +3255,44 @@ do
 	end
 	console:SetLine('Injecting into ROBLOX...')
 	console:SetProgress(0.12)
+end
+
+--[[ In a match the BedWars payload is asked for here, right after the key check. When the file at its
+address says it can wait ('-- early' in its first lines), it also starts here, so it gets ready
+while ROBLOX is still loading the place, and then holds until the match file sets ready. main.lua and
+the match file take the start over from shared.PistonwarePayload; without the line, or when an early
+payload breaks before that, the match file loads it as before. The payload blanks script_key once it
+has read it, so the key is written there again right before. ]]
+shared.PistonwarePayload = nil
+if not isDeveloper and not shared.SlinkyIndependent
+	and (game.PlaceId == 6872274481 or game.PlaceId == 8444591321 or game.PlaceId == 8560631822) then
+	local start = {done = false, fresh = true, boot = bootStamp}
+	shared.PistonwarePayload = start
+	task.spawn(function()
+		start.ok, start.body = askTwice(1.5, function()
+			return httpGet(protectedRawUrl(), true)
+		end)
+		local body = start.ok and type(start.body) == 'string' and start.body or ''
+		local chunk
+		if body:sub(1, 200):find('-- early', 1, true) then
+			local compileOk, compiled = pcall(loadstring, body, 'bedwars')
+			chunk = compileOk and type(compiled) == 'function' and compiled or nil
+		end
+		local key = shared.PistonwareKey
+		start.early = chunk ~= nil and shared.PistonwarePayload == start and not start.cancelled
+			and type(key) == 'string' and key ~= ''
+		if start.early then
+			script_key = key
+			pcall(function() getgenv().script_key = key end)
+			pcall(function() _G.script_key = key end)
+		end
+		start.done = true
+		if not start.early then return end
+		local ran, err = xpcall(chunk, errorTrace)
+		if ran then return end
+		start.failed = err
+		if type(start.onFail) == 'function' then start.onFail(err) end
+	end)
 end
 
 --[[ Queues the loader for the next server even when this boot never reached main.lua's finishLoading,
@@ -3962,6 +4054,8 @@ if not bootPendingPath then
 	end)
 end
 shared.PistonwareBootPending = bootPendingPath
+shared.PistonwareLoaderWaits = true
+shared.PistonwareBootState = nil
 if bootPendingPath then
 	pcall(writefile, bootPendingPath, tostring(os.time())..' '..tostring(release.version))
 end
@@ -4001,6 +4095,31 @@ if console:IsAborted() then
 	return
 end
 
+--[[ A match boot is through only once the BedWars modules are in (PistonwareBootState in main.lua), so the
+window waits for that and says how it went. A reinject meanwhile runs a boot of its own, and this
+window goes. ]]
+local function finishBoot()
+	if rawget(shared, 'PistonwareBootState') == nil then
+		console:Finish('Injected successfully.', 5)
+		return
+	end
+	console:SetLine('Loading the BedWars modules...')
+	console:Settle()
+	local boot = rawget(shared, 'PistonwareBootToken')
+	task.spawn(function()
+		repeat
+			task.wait(0.1)
+		until rawget(shared, 'PistonwareBootState') ~= 'loading' or rawget(shared, 'PistonwareBootToken') ~= boot
+		if rawget(shared, 'PistonwareBootToken') ~= boot then
+			console:Dismiss()
+		elseif rawget(shared, 'PistonwareBootState') == 'ready' then
+			console:Finish('Injected successfully.', 5)
+		else
+			console:Fail(tostring(rawget(shared, 'PistonwareBootMessage') or "The BedWars modules couldn't be loaded. Run it again."))
+		end
+	end)
+end
+
 --[[ On success the release marker is written only when the cache already matched or this boot reconciled
 it (or in developer mode), no cache write failed and main.lua finished the boot. Otherwise it would
 vouch for files at the previous commit or files that are not there; held back, the next boot fetches
@@ -4016,7 +4135,7 @@ if ok then
 		channel = release.channel,
 		version = release.version
 	})
-	console:Finish('Injected successfully.', 5)
+	finishBoot()
 	return result
 end
 --[[ Copied as well as printed: the message is long, full of executor paths, and the person

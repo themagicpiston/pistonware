@@ -726,6 +726,8 @@ local lplr = playersService.LocalPlayer
 local assetfunction = getcustomasset
 
 local slinky = shared.slinky
+-- On phones the menu library's own, made of GUI objects.
+local Drawing = slinky.drawing or Drawing
 local combat = slinky.categories.Combat
 local blatant = slinky.categories.Blatant
 local render = slinky.categories.Render
@@ -1517,7 +1519,8 @@ run(function()
 			if circleObject then
 				circleObject.Radius = val
 			end
-		end
+		end,
+		suffix = 'px'
 	})
 	aimAssist:divider('Conditions')
 	targets = aimAssist:targets({players = true})
@@ -1593,7 +1596,8 @@ run(function()
 			end
 		end,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'px'
 	})
 	rightClick = aimAssist:toggle('Require right click', {
 		changed = function()
@@ -1620,7 +1624,7 @@ run(function()
 		info = function()
 			if not cps then return nil end
 			local low, high = cps.min, cps.max
-			return (low == high and tostring(low) or low..'-'..high)..' cps'
+			return low == high and tostring(low) or low..'-'..high
 		end,
 		toggled = function(on)
 			if on then
@@ -1747,9 +1751,7 @@ run(function()
 		min = 0,
 		max = 2,
 		decimal = 10,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	reach:divider('Extras')
 	targets = reach:targets({players = true})
@@ -1765,6 +1767,7 @@ run(function()
 		max = 100,
 		defaultMin = 100,
 		defaultMax = 100,
+		suffix = '%',
 		about = 'Percent of touches that get the extra reach. Each one rolls its chance from this range.'
 	})
 end)
@@ -2036,15 +2039,14 @@ run(function()
 				circleObject.Radius = val
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	hitChance = silentAim:range('Hit Chance', {
 		min = 0,
 		max = 100,
 		defaultMin = 85,
 		defaultMax = 85,
+		suffix = '%',
 		about = 'Percent of shots that get redirected. Each shot rolls its chance from this range.'
 	})
 	headshotChance = silentAim:range('Headshot Chance', {
@@ -2052,6 +2054,7 @@ run(function()
 		max = 100,
 		defaultMin = 65,
 		defaultMax = 65,
+		suffix = '%',
 		about = 'Percent of redirected shots aimed at the head. Each shot rolls its chance from this range.'
 	})
 	autoFire = silentAim:toggle('AutoFire', {
@@ -2067,9 +2070,7 @@ run(function()
 		decimal = 100,
 		visible = false,
 		sub = true,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	autoFireMode = silentAim:dropdown('Origin', {
 		choices = {'RootPart', 'Camera'},
@@ -2157,7 +2158,8 @@ run(function()
 			end
 		end,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'px'
 	})
 	projectile = silentAim:toggle('Projectile', {
 		changed = function(callback)
@@ -2171,9 +2173,7 @@ run(function()
 		default = 1000,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	projectileGravity = silentAim:slider('Gravity', {
 		min = 0,
@@ -2256,18 +2256,14 @@ run(function()
 		min = 0,
 		max = 1,
 		decimal = 100,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end,
+		suffix = 's',
 		about = 'The delay set after shooting a target'
 	})
 	distance = triggerBot:slider('Distance', {
 		min = 0,
 		max = 1000,
 		default = 1000,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 end)
 	
@@ -2705,17 +2701,13 @@ run(function()
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	verticalValue = fly:slider('Vertical Speed', {
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	options.TPFrequency = fly:slider('TP Frequency', {
 		min = 0,
@@ -2723,9 +2715,7 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	options.PulseLength = fly:slider('Pulse Length', {
 		min = 0,
@@ -2733,9 +2723,7 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	options.PulseDelay = fly:slider('Pulse Delay', {
 		min = 0,
@@ -2743,18 +2731,14 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	bounceLength = fly:slider('Bounce Length', {
 		min = 0,
 		max = 30,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	bounceDelay = fly:slider('Bounce Delay', {
 		min = 0,
@@ -2762,9 +2746,7 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	floatTPGround = fly:slider('Ground', {
 		min = 0,
@@ -2773,9 +2755,7 @@ run(function()
 		default = 0.1,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	floatTPAir = fly:slider('Air', {
 		min = 0,
@@ -2784,9 +2764,7 @@ run(function()
 		default = 2,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	wallCheck = fly:toggle('Wall Check', {
 		default = true,
@@ -2887,9 +2865,7 @@ run(function()
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	autoDisable = highJump:toggle('Auto Disable', {
 		default = true
@@ -2942,9 +2918,7 @@ run(function()
 		min = 0,
 		max = 2,
 		decimal = 10,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	hitBoxes:divider('Extras')
 	targets = hitBoxes:targets({players = true})
@@ -3288,22 +3262,19 @@ run(function()
 		min = 1,
 		max = 30,
 		default = 13,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	attackRange = killaura:slider('Attack range', {
 		min = 1,
 		max = 30,
 		default = 13,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	angleSlider = killaura:slider('Max angle', {
 		min = 1,
 		max = 360,
-		default = 90
+		default = 90,
+		suffix = '°'
 	})
 	max = killaura:slider('Max targets', {
 		min = 1,
@@ -3432,7 +3403,8 @@ run(function()
 			end
 		end,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs'
 	})
 	face = killaura:toggle('Face target')
 end)
@@ -3490,9 +3462,7 @@ run(function()
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	autoDisable = longJump:toggle('Auto Disable', {
 		default = true
@@ -3604,9 +3574,7 @@ run(function()
 		max = 150,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	delaySlider = mouseTP:slider('Delay', {
 		min = 0,
@@ -3614,9 +3582,7 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 end)
 	
@@ -3818,9 +3784,7 @@ run(function()
 		min = 1,
 		max = 20,
 		default = 5,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		sub = true,
 		visible = false
 	})
@@ -3912,9 +3876,7 @@ run(function()
 			min = 1,
 			max = 150,
 			default = 50,
-			suffix = function(val)
-				return val == 1 and 'stud' or 'studs'
-			end
+			suffix = 'studs/s'
 		}),
 		TPFrequency = speed:slider('TP Frequency', {
 			min = 0,
@@ -3922,9 +3884,7 @@ run(function()
 			decimal = 100,
 			sub = true,
 			visible = false,
-			suffix = function(val)
-				return val == 1 and 'second' or 'seconds'
-			end
+			suffix = 's'
 		}),
 		PulseLength = speed:slider('Pulse Length', {
 			min = 0,
@@ -3932,9 +3892,7 @@ run(function()
 			decimal = 100,
 			sub = true,
 			visible = false,
-			suffix = function(val)
-				return val == 1 and 'second' or 'seconds'
-			end
+			suffix = 's'
 		}),
 		PulseDelay = speed:slider('Pulse Delay', {
 			min = 0,
@@ -3942,9 +3900,7 @@ run(function()
 			decimal = 100,
 			sub = true,
 			visible = false,
-			suffix = function(val)
-				return val == 1 and 'second' or 'seconds'
-			end
+			suffix = 's'
 		}),
 		WallCheck = speed:toggle('Wall Check', {
 			default = true,
@@ -3982,7 +3938,8 @@ run(function()
 		max = 50,
 		default = 30,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs/s'
 	})
 end)
 	
@@ -4116,9 +4073,7 @@ run(function()
 		max = 100,
 		default = 30,
 		sub = true,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 	state = spider:toggle('Climb State', {
 		sub = true
@@ -4346,17 +4301,13 @@ run(function()
 		min = 1,
 		max = 30,
 		default = 24,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	strafeRange = targetStrafe:slider('Strafe Range', {
 		min = 1,
 		max = 30,
 		default = 18,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 	yFactor = targetStrafe:slider('Y Factor', {
 		min = 0,
@@ -4436,7 +4387,8 @@ run(function()
 		label = 'Speed',
 		min = 1,
 		max = 3,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 end)
 	
@@ -4459,8 +4411,8 @@ ring, and the ring is capped so the whole dart stays on screen. 3D tips the ring
 its height looking level, up or less than 42 degrees down, opening out towards round as you look
 further down.
 
-Everything runs at the raised identity: where Drawing is built from GUI objects (phone executors
-like Delta) a write without it can fail, and a RenderStepped callback does not always carry it.
+Everything runs at the raised identity: where Drawing is built from GUI objects (on phones, see
+slinky.drawing) a write without it can fail, and a RenderStepped callback does not always carry it.
 Values are written only when they change and noted only after the write went through. Making the
 drawings can yield, so the player is checked again afterwards. A pointer that fails is hidden for
 the frame without stopping the others. Range, Ignore within FOV, Radius, Style and Distance-based
@@ -4814,9 +4766,7 @@ run(function()
 		min = 8,
 		max = RANGE_MAX,
 		default = RANGE_MAX,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'No pointer is drawn for players further away than this.\nAll the way up is no limit, like Name Tags.'
 	})
 	ignoreFOV = arrows:slider('Ignore FOV', {
@@ -4838,6 +4788,7 @@ run(function()
 		max = 2,
 		default = 1,
 		decimal = 10,
+		suffix = 'x',
 		about = 'The size of the pointers.'
 	})
 	radius = arrows:slider('Ring Radius', {
@@ -4845,6 +4796,7 @@ run(function()
 		min = 20,
 		max = 300,
 		default = 100,
+		suffix = 'px',
 		about = 'How far from your crosshair the pointers are drawn.'
 	})
 	style = arrows:dropdown('Pointer Style', {
@@ -4890,6 +4842,7 @@ run(function()
 		defaultMin = 30,
 		defaultMax = 150,
 		sub = true,
+		suffix = 'studs',
 		about = 'Which distances count as near and far, for the colours and the distance-based radius.'
 	})
 	distanceRadius = arrows:toggle('Distance Radius', {
@@ -5235,7 +5188,7 @@ made once per change, boxes keep the pixel values they last drew, and box corner
 vector maths except when looking straight up or down.
 
 Everything runs at the raised identity: where Drawing is built from GUI objects in a protected
-container (phone executors like Delta) a write without it can fail, and a RenderStepped callback
+container (on phones, see slinky.drawing) a write without it can fail, and a RenderStepped callback
 does not always carry it. A drawing the executor cannot make, or one that refuses a property, is
 removed and treated as switched off; some phone executors have no Quad, and the box is then drawn
 unfilled. Boxes are placed by their top-left corner with a positive size, since a library built from
@@ -5858,9 +5811,7 @@ run(function()
 		min = 8,
 		max = 1024,
 		default = 1024,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		about = 'Players further away than this are not highlighted.'
 	})
 	esp:divider('Customization')
@@ -6487,7 +6438,8 @@ run(function()
 		default = 1,
 		min = 0.1,
 		max = 1.5,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 	nameTags:divider('Extra info')
 	health = nameTags:toggle('Health', {
@@ -6574,7 +6526,8 @@ run(function()
 		defaultMin = 0,
 		defaultMax = 64,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs'
 	})
 end)
 	
@@ -6678,7 +6631,8 @@ run(function()
 			for _, part in models do 
 				part.Mesh.Scale = Vector3.one * val
 			end
-		end
+		end,
+		suffix = 'x'
 	})
 	for _, name in {'Rotation X', 'Rotation Y', 'Rotation Z'} do 
 		table.insert(rots, playerModel:slider(name, {
@@ -6690,7 +6644,8 @@ run(function()
 					part.CFrame = root.CFrame * CFrame.Angles(math.rad(rots[1].value), math.rad(rots[2].value), math.rad(rots[3].value))
 					part.WeldConstraint.Enabled = true
 				end
-			end
+			end,
+			suffix = '°'
 		}))
 	end
 	localToggle = playerModel:toggle('Local', {
@@ -7158,7 +7113,8 @@ run(function()
 	textSize = sessionInfo:slider('Text Size', {
 		min = 1,
 		max = 30,
-		default = 16
+		default = 16,
+		suffix = 'px'
 	})
 	title = sessionInfo:toggle('Title', {
 		changed = function(callback)
@@ -7444,7 +7400,8 @@ if shared.PistonwareDeveloper == true then
 		textSize = killauraInfo:slider('Text Size', {
 			min = 1,
 			max = 30,
-			default = 16
+			default = 16,
+			suffix = 'px'
 		})
 		title = killauraInfo:toggle('Title', {
 			changed = function(callback)
@@ -7505,8 +7462,8 @@ team colour, a set colour or by distance, optionally only inside a distance rang
 line for someone behind you towards the screen edge. Without the Drawing library it warns and turns
 off, checked by use since some executors hand Drawing over as userdata.
 
-Everything runs at the raised identity: where Drawing is built from GUI objects (phone executors
-like Delta) a write without it can fail, and a RenderStepped callback does not always carry it.
+Everything runs at the raised identity: where Drawing is built from GUI objects (on phones, see
+slinky.drawing) a write without it can fail, and a RenderStepped callback does not always carry it.
 Writes go through set, which skips a value equal to the last one written; colour and transparency
 are written by the frame loop too, so nothing else touches a line. A line the executor cannot make,
 or one that refuses a property, is removed and left out. Drawing works in viewport pixels, so the
@@ -7736,7 +7693,8 @@ run(function()
 		defaultMin = 0,
 		defaultMax = 64,
 		sub = true,
-		visible = false
+		visible = false,
+		suffix = 'studs'
 	})
 	behind = tracers:toggle('Behind', {
 		default = true
@@ -7869,7 +7827,8 @@ run(function()
 		default = 1,
 		min = 0.1,
 		max = 1.5,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 	background = waypoints:slider('Transparency', {
 		changed = function()
@@ -7974,7 +7933,8 @@ run(function()
 		end,
 		min = 0.1,
 		max = 2,
-		decimal = 10
+		decimal = 10,
+		suffix = 'x'
 	})
 end)
 	
@@ -8155,9 +8115,7 @@ run(function()
 		min = 1,
 		max = 100,
 		default = 32,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end,
+		suffix = 'studs',
 		changed = function()
 			if promptChanger.enabled then
 				for prompt in originalRanges do
@@ -8253,9 +8211,7 @@ run(function()
 		decimal = 100,
 		sub = true,
 		visible = false,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 end)
 	
@@ -8373,9 +8329,7 @@ delaySlider = chatSpammer:slider('Delay', {
 	max = 10,
 	default = 1,
 	decimal = 10,
-	suffix = function(val)
-		return val == 1 and 'second' or 'seconds'
-	end
+	suffix = 's'
 })
 hide = chatSpammer:toggle('Hide Flood Message', {
 	default = true,
@@ -8795,9 +8749,7 @@ run(function()
 		min = 1,
 		max = 150,
 		default = 50,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs/s'
 	})
 end)
 	
@@ -9333,9 +9285,7 @@ run(function()
 				trail.Lifetime = val
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end
+		suffix = 's'
 	})
 	thickness = breadcrumbs:slider('Thickness', {
 		min = 0,
@@ -9350,9 +9300,7 @@ run(function()
 				point2.Position = Vector3.new(0, -val - 2.7, 0)
 			end
 		end,
-		suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
+		suffix = 'studs'
 	})
 end)
 
@@ -9982,7 +9930,8 @@ run(function()
 	})
 	amount = fov:slider('FOV', {
 		min = 30,
-		max = 120
+		max = 120,
+		suffix = '°'
 	})
 end)
 
@@ -10665,7 +10614,7 @@ run(function()
 		min = 14,
 		max = 1000,
 		default = 100,
-		suffix = function(v) return v == 1 and 'stud' or 'studs' end,
+		suffix = 'studs',
 		changed = function()
 			if zoomUnlocker and zoomUnlocker.enabled then
 				queueZoom()

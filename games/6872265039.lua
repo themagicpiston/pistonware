@@ -261,6 +261,7 @@ local inputService = cloneref(game:GetService('UserInputService'))
 local runService = cloneref(game:GetService('RunService'))
 local tweenService = cloneref(game:GetService('TweenService'))
 local guiService = cloneref(game:GetService('GuiService'))
+local lightingService = cloneref(game:GetService('Lighting'))
 -- Guarded: at a low identity CoreGui may not come back, and this is file scope.
 local coreGui = (function()
 	local ok, service = pcall(function()
@@ -938,9 +939,7 @@ run(function()
 		max = 30,
 		default = 3,
 		decimal = 10,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end,
+		suffix = 's',
 		about = 'How long to wait in the lobby before queueing.'
 	})
 end)
@@ -1029,9 +1028,7 @@ run(function()
 		changed = function()
 			writeSettings()
 		end,
-		suffix = function(val)
-			return val == 1 and 'second' or 'seconds'
-		end,
+		suffix = 's',
 		about = 'Loads anyway after this long without a region. 0 waits forever.'
 	})
 	requeue = regionLock:toggle('Requeue', {
@@ -1494,12 +1491,241 @@ run(function()
 	})
 end)
 
+--[[ WeatherChanger
+The match file's module (6872274481.lua) with the same code, as the lobby has the same effects. The
+comment there says where the particles come from and how they are placed. ]]
+run(function()
+	local weatherChanger
+	local weather
+	local intensity
+	local sound
+	local soundService = cloneref(game:GetService('SoundService'))
+
+	-- rate: a second from one emitter. offset: from the camera. scale: of the particle's size.
+	local RAIN = {asset = 'RainParticlePart', rate = {40, 400}, slowest = {160, 170}, fastest = {200, 210}, distance = 95,
+		box = Vector3.new(90, 1, 90), offset = Vector3.new(0, 55, 0), scale = 2, sound = 'rbxassetid://10726009196'}
+	local WIND = {slowest = {80, 90}, fastest = {130, 140}, distance = 150, box = Vector3.new(80, 1, 140),
+		offset = Vector3.new(75, 10, 0), turn = CFrame.Angles(0, 0, math.rad(-90)), sound = 'rbxassetid://10649780258'}
+	local function like(base, own)
+		local kind = table.clone(base)
+		for key, value in own do
+			kind[key] = value
+		end
+		return kind
+	end
+	local KINDS = {
+		Snow = {asset = 'SnowParticlePart', rate = {15, 400}, slowest = {8, 48}, fastest = {18, 55}, distance = 100,
+			box = Vector3.new(170, 1, 170), offset = Vector3.new(0, 55, 0), sound = 'rbxassetid://11832263108'},
+		Rain = RAIN,
+		Thunderstorm = like(RAIN, {thunder = 'rbxassetid://10722682361'}),
+		['Toxic Rain'] = like(RAIN, {color = Color3.fromRGB(0, 255, 0), sound = 'rbxassetid://9112794264'}),
+		Sandstorm = like(WIND, {asset = 'SandstormParticlePart', rate = {15, 200}, scale = 1.5}),
+		Wind = like(WIND, {asset = 'WindParticlePart', rate = {5, 60}}),
+		Fireflies = {asset = 'FireFly', rate = {15, 200}, life = 1, box = Vector3.new(110, 30, 110), offset = Vector3.new(0, 5, 0), scale = 1.5}
+	}
+	-- Roblox stops one emitter at 400 particles a second, 100 on a phone.
+	local COPIES = 4
+	-- Seconds and brightness of one lightning, the game's: up, down, up, and a slow fade.
+	local LIGHTNING = {{0.12, 1}, {0.2, 0.15}, {0.12, 1}, {1.3, 0}}
+	local LIGHTNING_PEAK = 0.3
+	local random = Random.new()
+
+	-- turn counts every change, so a wait that is over late finds out it is no longer wanted.
+	local turn = 0
+	local part, place, flash, loop, thunder
+	local emitters = {}
+
+	local function remove(object)
+		if object then
+			object:Destroy()
+		end
+	end
+
+	local function play(id, volume, looped)
+		local playing = Instance.new('Sound')
+		playing.SoundId = id
+		playing.Volume = volume
+		playing.Looped = looped
+		playing.Parent = soundService
+		playing:Play()
+		return playing
+	end
+
+	local function clear()
+		turn += 1
+		remove(part)
+		remove(flash)
+		remove(loop)
+		remove(thunder)
+		part, flash, loop, thunder = nil, nil, nil, nil
+		table.clear(emitters)
+	end
+
+	local function setIntensity()
+		if not part then return end
+		local kind, share = KINDS[weather.value], intensity.value / 100
+		local function between(range)
+			return range[1] + (range[2] - range[1]) * share
+		end
+		for _, emitter in emitters do
+			if kind.slowest then
+				local slowest = between(kind.slowest)
+				emitter.Speed = NumberRange.new(slowest, between(kind.fastest))
+				emitter.Lifetime = NumberRange.new(kind.distance / slowest)
+			else
+				emitter.Lifetime = NumberRange.new(kind.life)
+			end
+			emitter.Rate = between(kind.rate)
+		end
+	end
+
+	local function setSound()
+		remove(loop)
+		remove(thunder)
+		loop, thunder = nil, nil
+		local id = part and sound.enabled and KINDS[weather.value].sound
+		if id then
+			loop = play(id, 0.5, true)
+		end
+	end
+
+	local function strike(kind)
+		local strength = random:NextNumber(0.4, 1)
+		if sound.enabled then
+			remove(thunder)
+			thunder = play(kind.thunder, 0.5 * strength, false)
+		end
+		local effect = Instance.new('ColorCorrectionEffect')
+		flash = effect
+		effect.Parent = workspace.CurrentCamera
+		for _, step in LIGHTNING do
+			tweenService:Create(effect, TweenInfo.new(step[1], Enum.EasingStyle.Linear), {Brightness = step[2] * strength * LIGHTNING_PEAK}):Play()
+			task.wait(step[1])
+			if flash ~= effect then return end
+		end
+		flash = nil
+		effect:Destroy()
+	end
+
+	local function scaled(sequence, by)
+		local points = {}
+		for _, point in sequence.Keypoints do
+			table.insert(points, NumberSequenceKeypoint.new(point.Time, point.Value * by, point.Envelope * by))
+		end
+		return NumberSequence.new(points)
+	end
+
+	local function follow()
+		local camera = workspace.CurrentCamera
+		if part and camera then
+			part.CFrame = CFrame.new(camera.CFrame.Position) * place
+		end
+	end
+
+	local function show()
+		clear()
+		local mine, kind = turn, KINDS[weather.value]
+		local original
+		repeat
+			local assets = replicatedStorage:FindFirstChild('Assets')
+			local effects = assets and assets:FindFirstChild('Effects')
+			original = effects and effects:FindFirstChild(kind.asset)
+			if not original then
+				task.wait(1)
+			end
+			if mine ~= turn then return end
+		until original
+
+		part = Instance.new('Part')
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Transparency = 1
+		part.Size = kind.box
+		for _, object in original:GetDescendants() do
+			if object:IsA('ParticleEmitter') then
+				for _ = 1, COPIES do
+					local emitter = object:Clone()
+					emitter.Enabled = true
+					if kind.color then
+						emitter.Color = ColorSequence.new(kind.color)
+					end
+					if kind.scale then
+						emitter.Size = scaled(emitter.Size, kind.scale)
+					end
+					emitter.Parent = part
+					table.insert(emitters, emitter)
+				end
+			end
+		end
+		setIntensity()
+		place = CFrame.new(kind.offset) * (kind.turn or CFrame.identity)
+		follow()
+		part.Parent = workspace.Terrain
+		setSound()
+		if not kind.thunder then return end
+		task.wait(random:NextNumber(2, 5))
+		while mine == turn do
+			strike(kind)
+			task.wait(random:NextNumber(6, 18))
+		end
+	end
+
+	weatherChanger = slinky.categories.Render:module('WeatherChanger', {
+		toggled = function(on)
+			if not on then return end
+			weatherChanger:clean(clear)
+			weatherChanger:clean(runService.Heartbeat:Connect(follow))
+			task.spawn(show)
+		end,
+		info = function()
+			return weather and weather.value or nil
+		end,
+		about = 'Shows weather from the game around you, like snow or rain.\nOnly you can see it.'
+	})
+	weather = weatherChanger:dropdown('Weather', {
+		choices = {'Snow', 'Rain', 'Thunderstorm', 'Toxic Rain', 'Sandstorm', 'Wind', 'Fireflies'},
+		default = 'Snow',
+		changed = function()
+			if weatherChanger.enabled then
+				task.spawn(show)
+			end
+		end,
+		about = 'Which weather you see.'
+	})
+	intensity = weatherChanger:slider('Intensity', {
+		min = 1,
+		max = 100,
+		default = 50,
+		changed = setIntensity,
+		suffix = '%',
+		about = 'How heavy it is.'
+	})
+	sound = weatherChanger:toggle('Sound', {
+		default = true,
+		changed = function()
+			if weatherChanger.enabled then
+				setSound()
+			end
+		end,
+		about = 'Plays the sound of the weather too.'
+	})
+end)
+
 --[[ UI Cleanup
 Tidies up the BedWars HUD; in the lobby it covers the top bar and, with No Limited Offer, the Limited
 Offer button on the left: BundleWrapper in LobbyHudSideGui, which the game makes anew whenever that
 menu is rebuilt, so it is hidden each time it comes. An empty spacer of the game's then leaves the
 event button above the coins with twice the gap of the other rows, less its border, so the row is
 let down by the difference with a negative padding (not on a small screen, where it runs sideways).
+The Starter Pack window of the same offer (NewPlayerStarterPackModal), which the game opens by itself
+5 s after it learns of the offer, is closed before it is drawn, through AppController as its own Maybe
+Later button does it; where the game's modules are out of reach (Solara, Xeno) it is only hidden. Its
+opening and closing sounds go with it, by their asset ids and only where they began within the last
+quarter second, as the mission and milestone rewards share the first one.
+
 The BedWars top bar (its row of
 buttons, the Settings menu that drops from them and, in a match, the scores and timer beside them)
 sits at the right of the strip Roblox leaves free along the top of the screen, which is
@@ -1811,6 +2037,26 @@ run(function()
 		offerPadding.Parent = row
 	end
 
+	local function muteOffer(asset)
+		local folder = lightingService:FindFirstChild('GameAudioPlayers')
+		for _, player in folder and folder:GetChildren() or {} do
+			if player:IsA('AudioPlayer') and player.Asset == asset and player.TimePosition < 0.25 then
+				player.Volume = 0
+			end
+		end
+	end
+
+	local function closeOffer(popup)
+		popup.Enabled = false
+		pcall(muteOffer, 'rbxassetid://10715051012')
+		pcall(function()
+			if type(bedwars.RobuxStoreController) ~= 'table' then return end
+			local appController = require(replicatedStorage.rbxts_include.node_modules['@easy-games']['game-core'].out.client.controllers['app-controller']).AppController
+			appController:closeApp('NewPlayerStarterPackModal')
+			muteOffer('rbxassetid://11116611060')
+		end)
+	end
+
 	local function refreshOffer()
 		if not (uiCleanup.enabled and noLimitedOffer and noLimitedOffer.enabled) then
 			showOffer()
@@ -1826,6 +2072,10 @@ run(function()
 		local row = side and side:FindFirstChild('ExtraButtons', true)
 		if row then
 			spaceOffer(row)
+		end
+		local popup = playerGui and playerGui:FindFirstChild('NewPlayerStarterPackModal')
+		if popup and popup.Enabled then
+			closeOffer(popup)
 		end
 	end
 
@@ -1861,6 +2111,8 @@ run(function()
 					if child.Name == 'LobbyHudSideGui' then
 						watchOffer(child)
 						task.defer(refreshOffer)
+					elseif child.Name == 'NewPlayerStarterPackModal' then
+						task.defer(refreshOffer)
 					end
 				end))
 				local side = playerGui:FindFirstChild('LobbyHudSideGui')
@@ -1871,7 +2123,7 @@ run(function()
 			end
 			topbar.refresh()
 		end,
-		about = 'Tidies up the BedWars HUD and removes clutter.\nIn the lobby it covers the top bar and the Limited Offer button.'
+		about = 'Tidies up the BedWars HUD and removes clutter.\nIn the lobby it covers the top bar and the Limited Offer.'
 	})
 	topbarPosition = uiCleanup:dropdown('Topbar Position', {
 		choices = {'Default', 'Middle'},
@@ -1889,7 +2141,7 @@ run(function()
 	noLimitedOffer = uiCleanup:toggle('No Limited Offer', {
 		changed = refreshOffer,
 		default = true,
-		about = 'Hides the Limited Offer button on the left side of the lobby.'
+		about = 'Hides the Limited Offer button and the Starter Pack popup in the lobby.'
 	})
 	if slinky.robloxUi then
 		hideRobloxUi = uiCleanup:toggle('Hide Roblox UI', {
