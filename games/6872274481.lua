@@ -262,7 +262,6 @@ do
 		Reach = "changes the game's own combat constants, which Solara and Xeno cannot reach (being rebuilt)",
 		FastBreak = "changes the game's own block breaker, which Solara and Xeno cannot reach (being rebuilt)",
 		AutoZephyr = "needs the game's own Zephyr controller, which Solara and Xeno cannot reach (being rebuilt)",
-		HitBoxes = "needs the game's own sword code, which Solara and Xeno cannot reach (being rebuilt)",
 		KeepSprint = "changes the game's own sprint code, which Solara and Xeno cannot reach (being rebuilt)",
 		SafeWalk = "needs the game's movement controls, which Solara and Xeno cannot reach (being rebuilt)",
 		NoSlowdown = "changes the game's own movement modifiers, which Solara and Xeno cannot reach (being rebuilt)",
@@ -5819,11 +5818,9 @@ function knitless.hotbarRaise()
 	end
 end
 
---[[ The key a slot's action is bound to: the first keyboard KeyCode of its binding
-(GetBoundActionInfo), so a key changed in the game's settings is followed; One to Nine by slot when
-the binding cannot be read or names no keyboard key. ]]
-function knitless.hotbarKey(slot)
-	local name = knitless.hotbarAction(slot) or 'priority-keyboard-HotbarSlot'..(slot + 1)
+--[[ The first keyboard KeyCode a ContextActionService action is bound to (GetBoundActionInfo), or nil:
+not bound just now, the binding cannot be read, or it names no keyboard key. ]]
+function knitless.actionKey(name)
 	local ok, info = pcall(function()
 		return contextActionService:GetBoundActionInfo(name)
 	end)
@@ -5837,6 +5834,14 @@ function knitless.hotbarKey(slot)
 			end
 		end
 	end
+	return nil
+end
+
+--[[ The key a slot's action is bound to, so a key changed in the game's settings is followed; One to
+Nine by slot when knitless.actionKey finds none. ]]
+function knitless.hotbarKey(slot)
+	local bound = knitless.actionKey(knitless.hotbarAction(slot) or 'priority-keyboard-HotbarSlot'..(slot + 1))
+	if bound then return bound end
 	local digit = ({'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'})[slot + 1]
 	return digit and Enum.KeyCode[digit] or nil
 end
@@ -5901,6 +5906,18 @@ function knitless.hotbarKeyPress(route, key)
 		marks[key] = os.clock() + 0.5
 	end)
 	return done, ok, err
+end
+
+--[[ Runs one of the game's own bound actions by tapping its key, so the game does all of it itself.
+true: the key went out. false: not now (knitless.hotbarKeySafe). nil: the action is not bound, or
+this executor cannot press keys. ]]
+function knitless.pressAction(ctx, name)
+	local key = virtualInputManager and knitless.actionKey(name)
+	if not key then return nil end
+	if not knitless.hotbarKeySafe(ctx, key) then return false end
+	local done, ok = knitless.hotbarKeyPress(knitless.hotbarRoute(ctx), key)
+	if done and not ok then return nil end
+	return true
 end
 
 -- The InputObject to hand over: the last one kept, else the first gamepad one (there with no pad too).
@@ -13420,9 +13437,13 @@ if not bootstrapOk then
 end
 --[[ Read by the modules below and by bedwars.lua (bw.exec): true while BedWars runs on the layer's
 stand-ins, so what has none is left out. knitlessRequire is knitless.require, for their own
-requires of game modules, which must not reach the executor's require there. ]]
+requires of game modules, which must not reach the executor's require there. pressAction taps the
+key of one of the game's own bound actions (knitless.pressAction). ]]
 exec.Knitless = knitless.active == true
 exec.knitlessRequire = knitless.active and knitless.require or nil
+exec.pressAction = knitless.active and function(name)
+	return knitless.pressAction(knitless.ctx, name)
+end or nil
 end
 --[[ Knitless (exec.Knitless): the modules below require game modules too. Theirs go to the layer's
 stand-ins, never to the executor's require, which re-runs the module (on Solara one that errors strips
@@ -16315,13 +16336,13 @@ the module's start is still queued, and the disable would then have nothing to r
 boxes follow EntityUpdated, as BedWars sets a player's Team after the entity is built: a player who
 turns Targetable gets one and one who becomes a teammate loses it. They go on EntityRemoved, the
 event the library fires. EntityUpdated also fires inside the health signals, so that work is
-deferred. ]]
+deferred.
+
+Knitless (Solara, Xeno; exec.Knitless) the game's sword code is out of reach, so Player is the only
+mode offered; a saved Sword becomes Player. The game's own swing and mouse ray find a player by any
+part of the character, so the larger part counts there without touching that code. ]]
 run(function()
 	if exec.skip('HitBoxes') then return end
-	if exec.Knitless then
-		exec.hide('HitBoxes', "needs BedWars' Knit, which this executor cannot load")
-		return
-	end
 	local mode
 	local expand
 	local objects, set = {}
@@ -16466,7 +16487,8 @@ run(function()
 				restoreHitBoxes()
 			end
 		end,
-		about = 'Makes other players easier to hit.\nEither widens your sword swing or grows their hitboxes.'
+		about = exec.Knitless and 'Makes other players easier to hit by growing their hitboxes.'
+			or 'Makes other players easier to hit.\nEither widens your sword swing or grows their hitboxes.'
 	})
 	expand = hitBoxes:slider('Expand amount', {
 		label = 'Expand',
@@ -16494,14 +16516,15 @@ run(function()
 	})
 	hitBoxes:divider('Extras')
 	mode = hitBoxes:dropdown('Mode', {
-		choices = {'Sword', 'Player'},
+		choices = exec.Knitless and {'Player'} or {'Sword', 'Player'},
 		changed = function()
 			if hitBoxes.enabled then
 				hitBoxes:flip(nil, true)
 				hitBoxes:flip(nil, true)
 			end
 		end,
-		about = 'Sword - widens the range you can hit people from\nPlayer - grows the players own hitboxes'
+		about = exec.Knitless and 'Player - grows the players own hitboxes'
+			or 'Sword - widens the range you can hit people from\nPlayer - grows the players own hitboxes'
 	})
 end)
 	
