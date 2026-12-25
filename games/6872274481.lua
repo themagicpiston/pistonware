@@ -1493,7 +1493,10 @@ local function isTarget(plr)
 	return table.find(slinky.categories.Targets.active, plr.Name) and true
 end
 
+--[[ A notification. Once a second injection has taken this copy down, its library is emptied, so a
+thread of this copy coming back from a wait shows nothing instead of erroring. ]]
 local function notif(...)
+	if type(slinky.notify) ~= 'function' then return end
 	return slinky:notify(...)
 end
 

@@ -723,12 +723,23 @@ unchanged. The executor's request function stands in only where HttpGet is missi
 the calling thread, and there only a 2xx answer with a body counts, so an error page never comes
 back as the file (Real's request hands back an error string rather than a table). The same rule as
 httpGet in games/6872274481.lua and pistonwareHttpGet in universal.lua: in the public build every
-file's download comes through here (the adapters below), which used to skip those fallbacks. ]]
+file's download comes through here (the adapters below), which used to skip those fallbacks.
+
+On Potassium a request still waiting when a namecall hook goes in (another copy of Pistonware
+starting up) comes back as game itself, so an answer that is not text is asked for again, up to
+three times; one still not text raises. ]]
 local function httpGet(url, nocache)
-	local ok, body = pcall(function()
-		return game:HttpGet(url, nocache)
-	end)
-	if ok then return body end
+	local ok, body
+	for _ = 1, 3 do
+		ok, body = pcall(function()
+			return game:HttpGet(url, nocache)
+		end)
+		if not ok or type(body) == 'string' then break end
+	end
+	if ok then
+		if type(body) ~= 'string' then error('GET '..tostring(url)..' did not return text', 0) end
+		return body
+	end
 	local reason = tostring(body):lower()
 	local refused = false
 	for _, hint in {'not a valid member', 'lacking capability', 'lacking permission', 'cannot call'} do
