@@ -3959,6 +3959,19 @@ run(function()
 	local active, truss
 	local trussAt, trussPos
 
+	--[[ The climb speed, less the closer a ceiling is, down to nothing CEILING_ROOM below it. Pressed against
+	one at full speed the server has you inside it, and you suffocate. A flat box is cast up from the
+	middle of the root, so a body that already touches the ceiling still finds it. ]]
+	local CEILING_ROOM, SLOW_FROM, FLAT = 0.2, 0.05, 0.2
+	local function climbSpeed(root)
+		local speed, size = amount.value, root.Size
+		local reach = size.Y / 2 + CEILING_ROOM + speed * SLOW_FROM
+		local ceiling = workspace:Blockcast(root.CFrame, Vector3.new(size.X * 0.9, FLAT, size.Z * 0.9), Vector3.new(0, reach, 0), rayCheck)
+		if not ceiling then return speed end
+		local room = ceiling.Distance + FLAT / 2 - size.Y / 2 - CEILING_ROOM
+		return math.clamp(room / SLOW_FROM, 0, speed)
+	end
+
 	local function placeTruss(pos)
 		if trussAt ~= truss or trussPos ~= pos then
 			truss.Position = pos
@@ -4019,12 +4032,13 @@ run(function()
 									end
 	
 									root.Velocity *= Vector3.new(1, 0, 1)
+									local rise = climbSpeed(root)
 									if mode.value == 'CFrame' then
-										root.CFrame += Vector3.new(0, amount.value * dt, 0)
+										root.CFrame += Vector3.new(0, rise * dt, 0)
 									elseif mode.value == 'Impulse' then
-										root:ApplyImpulse(Vector3.new(0, amount.value, 0) * root.AssemblyMass)
+										root:ApplyImpulse(Vector3.new(0, rise, 0) * root.AssemblyMass)
 									else
-										root.Velocity += Vector3.new(0, amount.value, 0)
+										root.Velocity += Vector3.new(0, rise, 0)
 									end
 								end
 							end
