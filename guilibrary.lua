@@ -9705,8 +9705,12 @@ out turns round without a jump.
 One line per module is kept and updated in place: a redraw measures only text that changed and
 reshapes only lines whose own or neighbouring width changed. Redraws are requests; any number in a
 frame run once, after the callers' code and never on their thread. A measure can yield, and a newer
-rebuild owns the list from then on (textGUIGeneration). ExtraText belongs to the game scripts and is
-guarded, since a module whose state is not ready would abort the whole rebuild. Nothing is written
+rebuild owns the list from then on (textGUIGeneration). So everything is measured first and the list
+is only touched once that is done, in one go: emptied before a measure, it lost the lines that were
+still moving, and when the answer did not come they stayed half faded over their neighbours (seen in
+a match, 2026-12-25). A line whose text has no size yet keeps its old text, or comes with the redraw
+the answer asks for. ExtraText belongs to the game scripts and is guarded, since a module whose state
+is not ready would abort the whole rebuild. Nothing is written
 from a label's property signals: the custom text's shadow is set in the redraw. A profile load
 recolours the whole menu; any other redraw recolours only the list.
 
@@ -10371,6 +10375,45 @@ function build.modOverlay()
 		end
 	}
 
+	--[[ The sizes of the given texts, all asked for at once. It waits PATIENCE at most, so a text Roblox does
+	not answer for holds up its own line only. An answer too late for this rebuild asks for a redraw, as a
+	failed one does up to RETRIES times in a row. A text still being asked for is not asked again for ASK_AGAIN. ]]
+	local PATIENCE, RETRIES, ASK_AGAIN = 0.3, 3, 1
+	local asking, failed = {}, {}
+	local function measureLines(texts, size, font, generation)
+		local sizes, waiting, over = {}, 0, false
+		for text in texts do
+			if not asking[text] or os.clock() - asking[text] > ASK_AGAIN then
+				asking[text] = os.clock()
+				waiting += 1
+				task.spawn(function()
+					local ok, bounds = pcall(getfontbounds, text, size, font)
+					asking[text] = nil
+					waiting -= 1
+					if ok then
+						sizes[text], failed[text] = bounds, nil
+						if over or textGUIGeneration ~= generation then
+							slinky:updateOverlay()
+						end
+					else
+						failed[text] = (failed[text] or 0) + 1
+						if failed[text] <= RETRIES then
+							task.delay(0.25, function()
+								slinky:updateOverlay()
+							end)
+						end
+					end
+				end)
+			end
+		end
+		local waited = 0
+		while waiting > 0 and waited < PATIENCE do
+			waited += task.wait()
+		end
+		over = true
+		return sizes
+	end
+
 	function rebuildTextGUI(afterload)
 		if not afterload and not slinky.loaded then return end
 		local markShown = textGUI.switch.enabled and watermark.enabled
@@ -10436,8 +10479,7 @@ function build.modOverlay()
 			local detailsHex = hexOf(season.on and season.green or Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
 			local fontFace = fontOption.value
 			local animate = animations.enabled
-			local listed = {}
-			table.clear(labels)
+			local wanted, unmeasured = {}, {}
 			for name, module in orderedModules(slinky.moduleOrder) do
 				if hideModules.enabled then
 					local hidden = false
@@ -10464,9 +10506,7 @@ function build.modOverlay()
 				end
 
 				local line = lines[name]
-				local wasShown = line ~= nil and line.Enabled
-				local leaving = line ~= nil and not module.enabled and animate and (wasShown or line.U < 1)
-				if module.enabled or leaving then
+				if module.enabled or line then
 					local extra = ''
 					if showDetails.enabled and module.info then
 						local ok, text = pcall(module.info)
@@ -10480,7 +10520,30 @@ function build.modOverlay()
 						extra = extra:lower()
 					end
 					local text = escape(shown)..(extra ~= '' and "\u{2005}<font color='"..detailsHex.."'>"..escape(extra)..'</font>' or '')
+					local plain = shown..(extra ~= '' and '\u{2005}'..extra or '')
+					local changed = not line or line.Markup ~= text or line.Font ~= fontFace or line.DrawnSize ~= drawnSize or line.Px ~= px
+					if changed then
+						unmeasured[plain] = true
+					end
+					table.insert(wanted, {Name = name, Module = module, Shown = shown, Text = text, Plain = plain, Changed = changed})
+				end
+			end
 
+			local sizes = next(unmeasured) ~= nil and measureLines(unmeasured, drawnSize, fontFace, generation) or {}
+			if textGUIGeneration ~= generation then return end
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+
+			local listed = {}
+			table.clear(labels)
+			for _, entry in wanted do
+				local name, module, shown, text = entry.Name, entry.Module, entry.Shown, entry.Text
+				local line = lines[name]
+				local wasShown = line ~= nil and line.Enabled
+				local leaving = line ~= nil and not module.enabled and animate and (wasShown or line.U < 1)
+				local bounds = sizes[entry.Plain]
+				if (module.enabled or leaving) and (bounds or line) then
 					if not line then
 						local holder = Instance.new('Frame')
 						holder.BackgroundTransparency = 1
@@ -10517,11 +10580,9 @@ function build.modOverlay()
 					listed[name] = true
 					local label, shadowlabel = line.Text, line.Shadow
 
-					if line.Markup ~= text or line.Font ~= fontFace or line.DrawnSize ~= drawnSize or line.Px ~= px then
+					if entry.Changed and bounds then
 						label.FontFace = fontFace
 						label.Text = text
-						local bounds = getfontbounds(contentText(label), drawnSize, label.FontFace)
-						if textGUIGeneration ~= generation then return end
 						local measured = Vector2.new(bounds.X / px, bounds.Y / px)
 						label.Size = UDim2.fromOffset(math.ceil(measured.X), math.ceil(measured.Y))
 						shadowlabel.FontFace = fontFace
