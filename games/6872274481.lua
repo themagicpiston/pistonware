@@ -15068,11 +15068,12 @@ end
 landing times and positions, the Takeoff and Landed events and the air timer. Standing on something
 keeps character.AirTime at now, which TPDown's Air Time reads as zero. Everyone else's Jumps and
 Jumping are cleared once they have been still vertically for 0.2 s; only an entity mid-jump is
-walked. ]]
+walked. Without a list Pistonware is unloading and there is nothing left to track. ]]
 run(function()
 	local wasGrounded
 
 	slinky:clean(runService.Heartbeat:Connect(function()
+		if not entitylib.List then return end
 		for _, v in entitylib.List do
 			if v.Jumps ~= 0 and v.RootPart then
 				v.LandTick = math.abs(v.RootPart.Velocity.Y) < 0.1 and v.LandTick or os.clock()

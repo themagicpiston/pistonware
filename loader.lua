@@ -1088,11 +1088,20 @@ not a slow download, a batch that lost a worker and a join that waits for it reg
 
 Fixed at both ends, because either alone still leaves a hole: the callbacks are pcall'd at
 their call sites now, AND this gives up on the clock no matter what killed the worker. A
-batch that loses one costs the files that worker had left, not the session. ]]
-local function joinBatch(isDone, seconds)
-	local deadline = os.clock() + (seconds or 90)
+batch that loses one costs the files that worker had left, not the session.
+
+With progress, a function whose answer changes as the batch gets on, the time counts from its last
+change, so a slow PC gets all the time it needs and only a batch that stands still is given up. ]]
+local function joinBatch(isDone, seconds, progress)
+	local limit = seconds or 90
+	local deadline = os.clock() + limit
+	local seen = progress and progress()
 	while not isDone() and os.clock() < deadline do
 		task.wait(0.05)
+		local now = progress and progress()
+		if now ~= seen then
+			seen, deadline = now, os.clock() + limit
+		end
 	end
 	return isDone()
 end
@@ -1633,8 +1642,10 @@ end
 budget, and the profiles listing and fingerprint use the same response. A file whose blob sha
 differs from filecheck.json is fetched at the tree's sha, and only files already on disk are
 refreshed; the rest download on demand and are picked up the session after. A manifest file missing
-from the tree is deleted, unless the tree came back truncated. A download must compile before it
-replaces the cached copy, so an error page never overwrites a working file.
+from the tree is deleted, unless the tree came back truncated. A download must have the size the tree
+gives for it, or else compile, before it replaces the cached copy, so an error page never overwrites
+a working file. The size comes first because compiling is slow on some executors: there it goes
+through one queue with every file call, and each file is compiled again anyway when it runs.
 
 Under a release the marker vouches for, a file with no manifest entry gets one try without waits. A
 repair that cannot get a file from GitHub at all sets repairOffline, so later files with a copy on
@@ -1659,10 +1670,10 @@ local function updateCachedFiles(onProgress)
 		end
 	end)
 
-	local remote = {}
+	local remote, sizes = {}, {}
 	for _, v in tree.tree do
 		if v.type == 'blob' and v.path:sub(-4) == '.lua' then
-			remote[v.path] = v.sha
+			remote[v.path], sizes[v.path] = v.sha, tonumber(v.size)
 		end
 	end
 
@@ -1707,7 +1718,7 @@ local function updateCachedFiles(onProgress)
 					local suc, res = pcall(function()
 							return httpGet(projectRawUrl(select(1, path:gsub(' ', '%%20')), headSha), true)
 					end)
-					if suc and res and res ~= '' and res ~= '404: Not Found' and loadstring(res) ~= nil then
+					if suc and res and res ~= '' and res ~= '404: Not Found' and (#res == sizes[path] or loadstring(res) ~= nil) then
 						reached = true
 						local localPath = 'pistonware/'..path
 						local wrote, writeError = writeChecked(localPath, res)
@@ -1737,7 +1748,7 @@ local function updateCachedFiles(onProgress)
 				end
 			end)
 		end
-		joined = joinBatch(function() return completed >= total end)
+		joined = joinBatch(function() return completed >= total end, 90, function() return completed end)
 	end
 
 	if changed then
@@ -3261,8 +3272,9 @@ end
 address says it can wait ('-- early' in its first lines), it also starts here, so it gets ready
 while ROBLOX is still loading the place, and then holds until the match file sets ready. main.lua and
 the match file take the start over from shared.PistonwarePayload; without the line, or when an early
-payload breaks before that, the match file loads it as before. The payload blanks script_key once it
-has read it, so the key is written there again right before. ]]
+payload breaks before that, the match file loads it as before. It starts once the cached files are up to
+date (start.free): beside an update the two hold each other up, by minutes on a slow PC. The payload
+blanks script_key once it has read it, so the key is written there again right before. ]]
 shared.PistonwarePayload = nil
 if not isDeveloper and not shared.SlinkyIndependent
 	and (game.PlaceId == 6872274481 or game.PlaceId == 8444591321 or game.PlaceId == 8560631822) then
@@ -3277,6 +3289,9 @@ if not isDeveloper and not shared.SlinkyIndependent
 		if body:sub(1, 200):find('-- early', 1, true) then
 			local compileOk, compiled = pcall(loadstring, body, 'bedwars')
 			chunk = compileOk and type(compiled) == 'function' and compiled or nil
+		end
+		while chunk and not (start.free or start.cancelled) and shared.PistonwarePayload == start do
+			task.wait()
 		end
 		local key = shared.PistonwareKey
 		start.early = chunk ~= nil and shared.PistonwarePayload == start and not start.cancelled
@@ -3767,6 +3782,16 @@ first teleport or reinject after a push runs it once, so the cache it leaves beh
 marker written at the end -- describe the same commit. ]]
 local updateDone = isDeveloper or (isReload and release.cacheReady)
 local cacheReconciled = false
+-- How many files the update is through with, and whether the boot went on without it.
+local updated, updateLeft = 0, false
+-- Lets this boot's early payload start: no update is needed, or it is over.
+local function freePayload()
+	local start = shared.PistonwarePayload
+	if type(start) == 'table' and start.boot == bootStamp then
+		start.free = true
+	end
+end
+if updateDone then freePayload() end
 --[[ Runs the cache update in the background. When the update is skipped, the repository tree is fetched
 in the background instead (not on a reload, where Step 2b is skipped), so Step 2b reads a finished
 memo rather than making a blocking api.github.com request on the boot thread. Every consumer treats
@@ -3775,6 +3800,8 @@ if not updateDone then
 	task.spawn(function()
 		local updateOk, updateError = xpcall(function()
 			return updateCachedFiles(function(completed, total)
+				updated = completed
+				if updateLeft then return end
 				console:SetLine('Updating files ('..completed..'/'..total..')...')
 				console:SetProgress(0.4 + 0.06 * (completed / math.max(total, 1)))
 			end)
@@ -3785,6 +3812,7 @@ if not updateDone then
 			cacheReconciled = true
 		end
 		updateDone = true
+		freePayload()
 	end)
 else
 	if not isReload then
@@ -3809,12 +3837,16 @@ phase('waiting for ROBLOX')
 if console:IsAborted() or loaderStopped then deleteInstall() return end
 
 --[[ Join the update check before anything reads a cached .lua file. Bounded for the same reason
-every other join in this file is: a stalled update must cost the update, not the boot. ]]
+every other join in this file is: a stalled update must cost the update, not the boot. One that still
+gets on is waited for; one that is left behind no longer writes on the console, nor does it hold up
+the early payload. ]]
 if not updateDone then
 	console:SetLine('Checking for updates...')
-	joinBatch(function() return updateDone end, 60)
+	joinBatch(function() return updateDone or console:IsAborted() end, 60, function() return updated end)
+	updateLeft = not updateDone
 	console:SetLine('')
 	if console:IsAborted() or loaderStopped then deleteInstall() return end
+	freePayload()
 end
 phase('update check')
 console:SetProgress(0.46)
@@ -4030,15 +4062,23 @@ console:SetLine('Loading pistonware...')
 --[[ Reveals the last couple of rows while main.lua downloads and builds the GUI, so the face
 is still one row short of finished when injection actually completes. ]]
 local injecting = true
---[[ Creeps the progress bar from 0.8 toward 0.93 while main.lua injects. injecting is checked again
-after each wait, because a late report would land after Finish() has asked for the full face. ]]
+--[[ Creeps the progress bar from 0.8 toward 0.93 while main.lua injects, and counts the seconds from the
+fifth on, so a slow PC is not taken for a stuck one. injecting is checked again after each wait,
+because a late report would land after Finish() has asked for the full face. ]]
 task.spawn(function()
-	local alpha = 0.8
-	while injecting and alpha < 0.93 do
+	local alpha, began, shown = 0.8, os.clock(), 0
+	while injecting do
 		task.wait(0.6)
 		if not injecting then break end
-		alpha += 0.02
-		console:SetProgress(alpha)
+		if alpha < 0.93 then
+			alpha += 0.02
+			console:SetProgress(alpha)
+		end
+		local seconds = math.floor(os.clock() - began)
+		if seconds >= 5 and seconds ~= shown then
+			shown = seconds
+			console:SetLine('Loading pistonware ('..seconds..' s)...')
+		end
 	end
 end)
 
@@ -4096,8 +4136,8 @@ if console:IsAborted() then
 end
 
 --[[ A match boot is through only once the BedWars modules are in (PistonwareBootState in main.lua), so the
-window waits for that and says how it went. A reinject meanwhile runs a boot of its own, and this
-window goes. ]]
+window waits for that, counting the seconds too, and says how it went. A reinject meanwhile runs a boot
+of its own, and this window goes. ]]
 local function finishBoot()
 	if rawget(shared, 'PistonwareBootState') == nil then
 		console:Finish('Injected successfully.', 5)
@@ -4107,8 +4147,14 @@ local function finishBoot()
 	console:Settle()
 	local boot = rawget(shared, 'PistonwareBootToken')
 	task.spawn(function()
+		local began, shown = os.clock(), 0
 		repeat
 			task.wait(0.1)
+			local seconds = math.floor(os.clock() - began)
+			if seconds >= 5 and seconds ~= shown and rawget(shared, 'PistonwareBootState') == 'loading' then
+				shown = seconds
+				console:SetLine('Loading the BedWars modules ('..seconds..' s)...')
+			end
 		until rawget(shared, 'PistonwareBootState') ~= 'loading' or rawget(shared, 'PistonwareBootToken') ~= boot
 		if rawget(shared, 'PistonwareBootToken') ~= boot then
 			console:Dismiss()
