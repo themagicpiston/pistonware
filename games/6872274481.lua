@@ -15489,7 +15489,7 @@ run(function()
 
 	amount = fly:slider('Speed', {
 		min = 1,
-		max = 23,
+		max = 100,
 		default = 23,
 		suffix = 'studs/s'
 	})
@@ -16122,7 +16122,7 @@ run(function()
 
 	amount = testFly:slider('Speed', {
 		min = 1,
-		max = 23,
+		max = 100,
 		default = 23,
 		suffix = 'studs/s'
 	})
