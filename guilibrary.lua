@@ -10626,23 +10626,25 @@ function build.modOverlay()
 				corner = math.min(corner, math.floor((label.Height or 0) / 2))
 				local key = table.concat({corner, isRight and 1 or 0, tinted and 1 or 0}, ':')
 				if label.ShapeKey == key then return end
-				clearShape(label)
-				label.ShapeKey = key
-				local fill = Instance.new('Frame')
-				fill.BackgroundColor3 = Color3.new()
-				fill.BackgroundTransparency = transparency
-				fill.BorderSizePixel = 0
+				-- The fill is kept and reshaped: a new one is not drawn for a frame, and the row flashed.
+				local fill = label.Fills[1]
+				if not fill then
+					fill = Instance.new('Frame')
+					fill.BackgroundColor3 = Color3.new()
+					fill.BackgroundTransparency = transparency
+					fill.BorderSizePixel = 0
+					fill.ZIndex = 1
+					Instance.new('UICorner').Parent = fill
+					table.insert(label.Parts, fill)
+					table.insert(label.Fills, fill)
+				elseif not tinted then
+					fill.BackgroundColor3 = Color3.new()
+				end
+				label.ShapeKey, label.LastTint, label.DrawnP = key, nil, nil
 				fill.Position = UDim2.new(0, isRight and 0 or -corner, 0, -corner)
 				fill.Size = UDim2.new(1, corner, 1, corner)
-				fill.ZIndex = 1
+				fill:FindFirstChildOfClass('UICorner').CornerRadius = UDim.new(0, corner)
 				fill.Parent = label.Slide
-				if corner > 0 then
-					local round = Instance.new('UICorner')
-					round.CornerRadius = UDim.new(0, corner)
-					round.Parent = fill
-				end
-				table.insert(label.Parts, fill)
-				table.insert(label.Fills, fill)
 			end
 			if background.enabled then
 				for index, label in labels do
