@@ -10129,6 +10129,14 @@ run(function()
 				createKeystroke(Enum.KeyCode.D, UDim2.new(0, 76, 0, 42), style.value == 'Arrow' and '→' or nil)
 				setPressed(Enum.KeyCode.Space, false)
 				loaderStyle.follow(keystrokes, paintHeld)
+				keystrokes:clean(function()
+					for _, code in {Enum.KeyCode.W, Enum.KeyCode.S, Enum.KeyCode.A, Enum.KeyCode.D} do
+						if keys[code] then
+							keys[code].Key:Destroy()
+							keys[code] = nil
+						end
+					end
+				end)
 
 				if inputService.TouchEnabled and not inputService.KeyboardEnabled then
 					keystrokes:clean(runService.RenderStepped:Connect(touchKeys))

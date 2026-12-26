@@ -1623,6 +1623,7 @@ local function updateVelocity(force)
 	if frictionState ~= newState or force then
 		if frictionConnection then
 			frictionConnection:Disconnect()
+			frictionConnection = nil
 		end
 		if newState then
 			for part, props in oldfrict do
@@ -2167,6 +2168,11 @@ run(function()
 		entitylib.removePlayer = dispatchSafe(entitylib.removePlayer)
 	end
 	slinky:clean(entitylib.Events.LocalAdded:Connect(updateVelocity))
+	-- Whatever a module left in the list, an unload puts the parts' own friction back.
+	slinky:clean(function()
+		table.clear(frictionTable)
+		updateVelocity(true)
+	end)
 end)
 entitylib.start()
 
@@ -25425,6 +25431,25 @@ run(function()
 	local oldvalues, oldfont = {}
 
 	local viaDebug = fieldPatch.constants
+	-- Where the game's function holds its font and the outline's Thickness. Looked up, since an update moves them.
+	local fontAt, strokeAt
+	if viaDebug then
+		pcall(function()
+			for index, value in debug.getconstants(bedwars.DamageIndicator) do
+				if typeof(value) == 'EnumItem' and value.EnumType == Enum.Font then
+					fontAt = index
+				elseif value == 'Thickness' then
+					strokeAt = index
+				end
+			end
+		end)
+	end
+	local function setGameConstant(index, value)
+		if index then
+			pcall(debug.setconstant, bedwars.DamageIndicator, index, value)
+		end
+	end
+
 	local attributeHost
 	local savedAttributes = {}
 	local attributeKeys = {'strokeThickness', 'textSize', 'blowUpSize', 'blowUpDuration', 'baseColor',
@@ -25488,9 +25513,13 @@ run(function()
 				applyAttributes(on)
 			elseif on then
 				oldvalues = table.clone(tab)
-				oldfont = debug.getconstant(bedwars.DamageIndicator, 86)
-				debug.setconstant(bedwars.DamageIndicator, 86, Enum.Font[fontOption.value])
-				debug.setconstant(bedwars.DamageIndicator, 119, strokeToggle.enabled and 'Thickness' or 'Enabled')
+				if fontAt then
+					oldfont = debug.getconstant(bedwars.DamageIndicator, fontAt)
+					setGameConstant(fontAt, Enum.Font[fontOption.value])
+				else
+					damageIndicator:clean(workspace.ChildAdded:Connect(restyle))
+				end
+				setGameConstant(strokeAt, strokeToggle.enabled and 'Thickness' or 'Enabled')
 				tab.strokeThickness = strokeToggle.enabled and 1 or false
 				tab.textSize = size.value
 				tab.blowUpSize = size.value
@@ -25502,8 +25531,10 @@ run(function()
 				for i, v in oldvalues do
 					tab[i] = v
 				end
-				debug.setconstant(bedwars.DamageIndicator, 86, oldfont)
-				debug.setconstant(bedwars.DamageIndicator, 119, 'Thickness')
+				if oldfont then
+					setGameConstant(fontAt, oldfont)
+				end
+				setGameConstant(strokeAt, 'Thickness')
 			end
 		end,
 		about = 'Restyles the damage numbers that pop up on hits.\nSet the font, color, size, outline and how long they stay.'
@@ -25518,7 +25549,7 @@ run(function()
 		choices = fontitems,
 		changed = function(val)
 			if damageIndicator.enabled and viaDebug then
-				debug.setconstant(bedwars.DamageIndicator, 86, Enum.Font[val])
+				setGameConstant(fontAt, Enum.Font[val])
 			end
 		end
 	})
@@ -25561,7 +25592,7 @@ run(function()
 		changed = function(callback)
 			if damageIndicator.enabled then
 				if viaDebug then
-					debug.setconstant(bedwars.DamageIndicator, 119, callback and 'Thickness' or 'Enabled')
+					setGameConstant(strokeAt, callback and 'Thickness' or 'Enabled')
 					tab.strokeThickness = callback and 1 or false
 				else
 					setConstant('strokeThickness', callback and 1 or 0)
