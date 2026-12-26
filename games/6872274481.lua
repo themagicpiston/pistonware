@@ -13071,8 +13071,15 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	
 	--[[ Re-fires EntityDamageEventZap as slinkyEvents.EntityDamageEvent with named fields, from the
 	dispatch pump. disableDamageHighlight is the 13th argument. The arguments are named rather than
-	picked with select, which walks them again for every field. ]]
+	picked with select, which walks them again for every field.
+
+	It also writes LastDamageTakenTime on whoever took the damage, on this client only: the game stopped
+	sending that attribute on 12-25, and the Damage target sort and the projectile prediction, which tells
+	knockback from running by it, still read it. ]]
 	slinky:clean(bedwars.ZapNetworking.EntityDamageEventZap.On(store.dispatchSafe(function(entityInstance, damage, damageType, fromPosition, fromEntity, knockbackMultiplier, knockbackId, attackData, ...)
+		if typeof(entityInstance) == 'Instance' then
+			entityInstance:SetAttribute('LastDamageTakenTime', workspace:GetServerTimeNow())
+		end
 		slinkyEvents.EntityDamageEvent:Fire({
 			entityInstance = entityInstance,
 			damage = damage,
