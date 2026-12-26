@@ -2321,6 +2321,115 @@ function namecallGuard.unobserve(token)
     return false
 end
 
+--[[ Keeps the game's requests whole while the hook goes in. Where hookmetamethod rewrites the original
+in place (Potassium), a call still waiting at that moment comes back as its own self, which broke the
+ranks and pictures of ranked drafts. The screen does not tell what still waits: a draft card that
+changes player shows the old picture meanwhile, and NameTags asks for ranks of its own. So from the
+moment Knit is up, every call through the game's ClientFunction, ours too, and every PlayerRender
+picture is counted while it waits, and namecallGuard.hold lets the hook in once none does. One that
+comes back broken all the same is asked again: pictures always, a remote only when it is in READS,
+since any other may have done something on the server and must not be sent twice. The wraps come out
+once the hook is in and nothing waits, 30 s after it at the latest. ]]
+namecallGuard.waiting = 0
+function namecallGuard.guardReplies()
+    local READS = {
+        FetchMapData = true, FetchRanks = true, FetchServerRegion = true, FetchStats = true,
+        GetBattlePass = true, GetBountyHunterTarget = true, GetFavoriteKits = true, GetMatchDraftData = true,
+        GetMatchStats = true, GetSettings = true, GetSlotState = true, RequestMatchHistory = true
+    }
+    local modules = replicatedStorage.rbxts_include.node_modules
+    local handles = {}
+
+    local function patch(tbl, key, build)
+        local handle = fieldPatch.wrap(tbl, key, build)
+        if handle then
+            table.insert(handles, handle)
+        end
+    end
+
+    local function waitFor(call, ...)
+        namecallGuard.waiting += 1
+        local results = table.pack(pcall(call, ...))
+        namecallGuard.waiting -= 1
+        if not results[1] then error(results[2], 0) end
+        return table.unpack(results, 2, results.n)
+    end
+
+    local function note(what)
+        bufferCall('print', 'bedwars.namecall', what)
+    end
+
+    pcall(function()
+        local class = require(modules['@rbxts'].net.out.client.ClientFunction).default
+        local promise = require(replicatedStorage.rbxts_include.RuntimeLib).Promise
+        local callServer = class.CallServer
+        if type(callServer) ~= 'function' or type(promise) ~= 'table' or type(promise.defer) ~= 'function' then return end
+
+        local function ask(self, ...)
+            local reply = table.pack(waitFor(callServer, self, ...))
+            if reply[1] ~= nil and reply[1] == self.instance then
+                local name = self.instance.Name:match('[^/]+$')
+                note('broken reply: '..name..(READS[name] and ', asked again' or ''))
+                if READS[name] then
+                    return waitFor(callServer, self, ...)
+                end
+            end
+            return table.unpack(reply, 1, reply.n)
+        end
+
+        patch(class, 'CallServer', function() return ask end)
+        patch(class, 'CallServerAsync', function()
+            return function(self, ...)
+                local args = table.pack(...)
+                return promise.defer(function(resolve)
+                    resolve((ask(self, table.unpack(args, 1, args.n))))
+                end)
+            end
+        end)
+    end)
+
+    pcall(function()
+        patch(require(modules['@easy-games']['game-core'].out).PlayerRender, 'fetchImage', function(fetch)
+            return function(self)
+                local broken = false
+                waitFor(fetch, setmetatable({
+                    setState = function(_, state)
+                        if type(state) == 'table' and typeof(state.image) == 'Instance' then
+                            broken = true
+                            return
+                        end
+                        return self:setState(state)
+                    end
+                }, {__index = self}))
+                if broken then
+                    note('broken reply: a player picture, asked again')
+                    waitFor(fetch, self)
+                end
+            end
+        end)
+    end)
+
+    local function remove()
+        for _, handle in handles do
+            handle.remove()
+        end
+        table.clear(handles)
+    end
+    slinky:clean(remove)
+    task.spawn(function()
+        local hookedAt
+        while slinky.loaded ~= nil and #handles > 0 do
+            if shared.PistonwareNamecallTop ~= nil then
+                hookedAt = hookedAt or os.clock()
+                local since = os.clock() - hookedAt
+                if since > 30 or since > 1 and namecallGuard.waiting <= 0 then break end
+            end
+            task.wait(0.25)
+        end
+        remove()
+    end)
+end
+
 --[[ The raw hook only goes in where the executor probe proved getnamecallmethod and found the raw
 metatable writable. Solara has getrawmetatable and setreadonly but not a getnamecallmethod that can
 be trusted: installed there, this hook would put every namecall in the game through a broken
@@ -2487,8 +2596,8 @@ local function installDelta()
     relay.handler = namecallHook
     shared.PistonwareNamecallTop = mt.__namecall
     local now = os.clock()
-    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s) %.2fs after Knit started, held %.2fs',
-        deltaMode, now - (namecallGuard.knitReadyAt or now), now - (namecallGuard.heldSince or now)))
+    bufferCall('print', 'bedwars.namecall', string.format('hook in (%s) %.2fs after Knit started, held %.2fs, %d requests waiting',
+        deltaMode, now - (namecallGuard.knitReadyAt or now), now - (namecallGuard.heldSince or now), namecallGuard.waiting))
     return true
 end
 
@@ -11756,6 +11865,9 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	local inventoryUtil = require(replicatedStorage.TS.inventory['inventory-util']).InventoryUtil
 	local client = require(replicatedStorage.TS.remotes).default.Client
 	namecallGuard.knitReadyAt = namecallGuard.knitReadyAt or os.clock()
+	if not knitless.active and store.deferDispatch then
+		namecallGuard.guardReplies()
+	end
 	local effectUtil = require(replicatedStorage.TS.util.effect['effect-util']).EffectUtil
 	local oldGet = client.Get
 
@@ -13111,8 +13223,9 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	--[[ Holds the namecall hook back while the game's first calls are still waiting. Where hookmetamethod
 	rewrites the original in place (Potassium), a call waiting at the install returns its own self: no
 	ranks or pictures in a ranked draft, no sound, an empty shop. Most answers arrive in the first
-	frames after the freeze of our own loading, so the hook waits for the settings and the stats, then
-	for half a second in which no rank or draft picture came in, 1.5 s while a picture is missing. A
+	frames after the freeze of our own loading, so the hook waits for the settings and the stats, and
+	for every request namecallGuard.guardReplies counts, then for half a second in which nothing waited
+	and no rank or draft picture came in, 1.5 s while a picture is missing. A
 	frame counts for 0.05 s at most, so a freeze is not taken for quiet. It waits 5 s at most before the
 	match starts, when nobody can fight, and 1 s in a match already running. ]]
 	if not knitless.active then
@@ -13124,7 +13237,7 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			local now = os.clock()
 			namecallGuard.heldSince = namecallGuard.heldSince or now
 			if now - namecallGuard.heldSince >= (store.matchState == 0 and 5 or 1) then return false end
-			quiet += math.min(step, 0.05)
+			quiet = namecallGuard.waiting > 0 and 0 or quiet + math.min(step, 0.05)
 			if now - scannedAt >= 0.1 then
 				scannedAt = now
 				local settings, ranks = knit.Controllers.SettingsController, knit.Controllers.RankController
@@ -13154,6 +13267,31 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 			end
 			return waiting or quiet < (blank > 0 and 1.5 or 0.5)
 		end
+	end
+
+	--[[ Opens the draft screen again when it crashed. One error while Roact updates it, such as a picture
+	that came back broken, stops that screen for good: the ban phase stayed on 00 and no kit could be
+	picked. The game's own controller takes the screen down and puts it up again from the draft data in
+	the store, which keeps arriving. Once per match, and only before it starts. ]]
+	if not knitless.active then
+		local watch
+		watch = cloneref(game:GetService('LogService')).MessageOut:Connect(function(message)
+			if store.matchState ~= 0 then
+				watch:Disconnect()
+			elseif message:find('Error updating props', 1, true) and lplr.PlayerGui:FindFirstChild('MatchDraftApp') then
+				watch:Disconnect()
+				task.delay(0.5, function()
+					local controller = knit.Controllers.MatchDraftController
+					if slinky.loaded == nil or store.matchState ~= 0 or not (controller and controller.draftInitialized) then return end
+					local ok, err = pcall(function()
+						controller:unmountUI()
+						controller:initDraft()
+					end)
+					bufferCall('print', 'bedwars.namecall', ok and 'draft screen crashed, opened again' or 'draft screen crashed, not opened again: '..tostring(err))
+				end)
+			end
+		end)
+		slinky:clean(watch)
 	end
 
 	--[[ Fetches the game's settings again when its own request came back broken. SettingsController asks
@@ -17518,7 +17656,10 @@ for every kit you play, Kit Fusion's second kit included, and Santa's chimneys o
 option on. A chimney's icon is the present it takes; the sweep below changes or drops it when the
 chimney does, or when Chimney Present or Unclaimed Chimneys Only do. The game puts a marker of its own
 over every chimney, within 80 studs for a Santa player and 20 for anyone else, so those are switched
-off while ours are up, the filtered out ones too, and on again with the module. The game adds these tags on its own thread
+off while ours are up, the filtered out ones too, and on again with the module. That marker also counts
+down to the chimney's next payout, so Show Timer puts the seconds on our icon (chimneyTime): only a
+claimed silver chimney has a NextActivation, every 30 s, and it pays the players of the team that
+claimed it, so only your own team's are counted. The game adds these tags on its own thread
 at identity 2, and a billboard parented to slinky.gui (CoreGui or gethui where the identity can be
 set) from that thread fails, so the tag signals only note what came and went and the module's own
 loop builds and removes. Some executors drop a raised identity when the thread yields, so it is
@@ -17544,8 +17685,10 @@ run(function()
 	local playerGuiFailed = false
 
 	local santaChimneys
+	local showTimer
 	local present
 	local unclaimedOnly
+	local timerText = {}
 
 	local PRESENTS = {Silver = 'silver_present', Green = 'green_present', Red = 'red_present'}
 	--[[ The icon of a Santa chimney: the present it takes, or nil when the options leave it out. The game
@@ -17558,6 +17701,17 @@ run(function()
 		if PRESENTS[present.value] and PRESENTS[present.value] ~= icon then return nil end
 		if unclaimedOnly.enabled and chimney:GetAttribute('IsClaimed') == true then return nil end
 		return icon
+	end
+
+	-- What Show Timer puts on ent's icon: the seconds to a chimney's next payout, nil for none.
+	local function chimneyTime(ent)
+		if not showTimer.enabled or ent:GetAttribute('IsClaimed') ~= true then return nil end
+		local team = lplr:GetAttribute('Team')
+		if ent:GetAttribute('ClaimPlayerId') ~= lplr.UserId
+			and (team == nil or tostring(ent:GetAttribute('ClaimPlayerTeamId')) ~= tostring(team)) then return nil end
+		local at = ent:GetAttribute('NextActivation')
+		local left = type(at) == 'number' and at - workspace:GetServerTimeNow() or 0
+		return left > 0 and tostring(math.ceil(left)) or nil
 	end
 
 	local espKits = {
@@ -17603,6 +17757,29 @@ run(function()
 		if not pcall(setthreadidentity, 8) then
 			pcall(setthreadidentity, 7)
 		end
+	end
+
+	--[[ Writes ent's timer when its text changed; the label is made the first time there is one. It is the
+	number Block ESP puts on a beehive or a crop: white, outlined, in the middle of the icon. ]]
+	local function drawTimer(ent, billboard)
+		local text = chimneyTime(ent)
+		if text == timerText[ent] then return end
+		timerText[ent] = text
+		local icon = billboard.Plate.Icon
+		local label = icon:FindFirstChild('Timer')
+		if not label then
+			if not text then return end
+			label = Instance.new('TextLabel')
+			label.Name = 'Timer'
+			label.Size = UDim2.fromScale(1, 1)
+			label.BackgroundTransparency = 1
+			label.TextColor3 = Color3.new(1, 1, 1)
+			label.TextSize = 16 * scale.value
+			label.TextStrokeTransparency = 0
+			slinky.libraries.fonts.track(label)
+			label.Parent = icon
+		end
+		label.Text = text or ''
 	end
 
 	local function eachBillboard(write)
@@ -17703,6 +17880,7 @@ run(function()
 	local function removed(ent)
 		local billboard = reference[ent]
 		reference[ent] = nil
+		timerText[ent] = nil
 		if billboard then
 			pcall(function() billboard:Destroy() end)
 		end
@@ -17714,6 +17892,7 @@ run(function()
 		end
 		table.clear(connections)
 		table.clear(reference)
+		table.clear(timerText)
 		table.clear(pending)
 		table.clear(removing)
 		showGameMarkers()
@@ -17791,6 +17970,9 @@ run(function()
 						pending[ent] = nil
 						added(ent, icon)
 					end
+					for ent, billboard in reference do
+						pcall(drawTimer, ent, billboard)
+					end
 					local hidden = clickGuiOpen()
 					if hidden ~= lastHidden then
 						lastHidden = hidden
@@ -17811,6 +17993,10 @@ run(function()
 		changed = function(val)
 			eachBillboard(function(billboard)
 				billboard.Size = UDim2.fromOffset(36 * val, 36 * val)
+				local timer = billboard.Plate.Icon:FindFirstChild('Timer')
+				if timer then
+					timer.TextSize = 16 * val
+				end
 			end)
 		end,
 		default = 1,
@@ -17848,6 +18034,11 @@ run(function()
 	santaChimneys = kitESP:toggle('Santa Chimneys', {
 		label = 'Show Chimneys',
 		about = 'Keeps chimney icons on while you play other kits.'
+	})
+	showTimer = kitESP:toggle('Chimney Timer', {
+		label = 'Show Timer',
+		default = true,
+		about = 'Counts down to when your team\'s silver chimneys give out resources.'
 	})
 	present = kitESP:dropdown('Chimney Present', {
 		choices = {'All', 'Silver', 'Green', 'Red'}
