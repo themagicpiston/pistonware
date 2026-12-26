@@ -6504,6 +6504,77 @@ function knitless.buildStore(ctx)
 		return acceptSnapshot(snapshot)
 	end
 
+	--[[ inventory-slot-delta's applyInventorySlotDelta: the player part `held` with a delta's changed
+	and removed slots taken out and the changed ones put in. nil when held is older than the delta's
+	base, held itself when it is not older than the delta. ]]
+	local function applySlotDelta(held, delta)
+		if not held or type(delta.changed) ~= 'table' or type(delta.removed) ~= 'table' then return nil end
+		local revision = tonumber(held.revision) or 0
+		if revision < (tonumber(delta.baseRevision) or 0) then return nil end
+		if revision >= (tonumber(delta.revision) or 0) then return held end
+		local touched = {}
+		for _, list in {delta.changed, delta.removed} do
+			for _, slot in list do
+				touched[slot.container..':'..tostring(slot.index)] = true
+			end
+		end
+		local slots = {}
+		for _, slot in held.slots do
+			if not touched[slot.container..':'..tostring(slot.index)] then
+				table.insert(slots, slot)
+			end
+		end
+		for _, slot in delta.changed do
+			table.insert(slots, slot)
+		end
+		return {
+			revision = delta.revision,
+			slots = slots,
+			cursor = delta.cursor,
+			cursorOrigin = delta.cursorOrigin,
+			ackSeq = delta.ackSeq
+		}
+	end
+
+	--[[ InventoryDraggingController.applyUpdate. Inventory/SlotStateChanged carries all slots at first
+	and only what changed after that; the chest part can come without slots too. When an update cannot
+	be put on top of what is held, the whole state is asked for, up to CATCH_UP_TRIES times. ]]
+	local CATCH_UP_TRIES = 5
+	local latestRevision, latestChest, catchingUp = 0, nil, false
+
+	local function isBehind()
+		local current = slotSnapshot
+		if not current or (tonumber(current.player.revision) or 0) < latestRevision then return true end
+		if not latestChest or latestChest.chestFolder ~= linkValue('ObservedChestFolder') then return false end
+		local chest = current.chest
+		return not chest or chest.chestFolder ~= latestChest.chestFolder
+			or (tonumber(chest.revision) or 0) < (tonumber(latestChest.revision) or 0)
+	end
+
+	local function acceptUpdate(update)
+		if type(update) ~= 'table' or type(update.player) ~= 'table' then return end
+		latestRevision = math.max(latestRevision, tonumber(update.player.revision) or 0)
+		latestChest = if type(update.chest) == 'table' then update.chest else nil
+		local held = slotSnapshot
+		local player = update.player
+		if type(player.slots) ~= 'table' then
+			player = applySlotDelta(held and held.player, player) or (held and held.player)
+		end
+		if player then
+			local chest = if latestChest and type(latestChest.slots) == 'table' then latestChest else held and held.chest
+			acceptSnapshot({player = player, chest = chest})
+		end
+		if catchingUp or not isBehind() then return end
+		catchingUp = true
+		task.spawn(function()
+			for _ = 1, CATCH_UP_TRIES do
+				if not alive or not isBehind() then break end
+				if not refreshSlots() then task.wait(0.1) end
+			end
+			catchingUp = false
+		end)
+	end
+
 	--[[ InventoryDraggingController.sendTransaction: the request goes up with the open chest and
 	the revisions of the latest snapshot, and the snapshot that comes back is applied. A busy server
 	is retried only for return_cursor, with the game's backoff. A move turned down because the
@@ -6532,7 +6603,13 @@ function knitless.buildStore(ctx)
 			payload.expectedChestRevision = latest.chest and latest.chest.revision
 			result = remote:CallServer(payload)
 			if type(result) ~= 'table' then return false end
-			if type(result.state) == 'table' then acceptSnapshot(result.state) end
+			if type(result.state) == 'table' then
+				acceptSnapshot(result.state)
+			else
+				-- No state in the reply: the change comes with SlotStateChanged, on this frame or the next.
+				task.wait()
+				if slotSnapshot.player.revision == latest.player.revision then refreshSlots() end
+			end
 			if request.operation ~= 'return_cursor' or result.ok then break end
 			if result.error ~= 'inventory_busy' and result.error ~= 'chest_busy' then break end
 			if attempt < 3 then task.wait(2 ^ attempt * 0.1) end
@@ -6563,11 +6640,13 @@ function knitless.buildStore(ctx)
 	end
 
 	--[[ InventorySelectHotbarSlot: hotbarSlot and the hand become that slot's item at once, HandInvItem
-	included, so a caller sees the tool in hand on return. Where the game's own hotbar can be asked
-	(knitless.hotbarPress), the game moves its highlight and sends SetInvItem and select_hotbar
-	itself; if the press does not take, the hand goes to the server from here. Otherwise a deferred
-	thread sends SetInvItem when the tool changed, and select_hotbar when the slot changed, a
-	snapshot is held and the route is off. ]]
+	included, so a caller sees the tool in hand on return. SetInvItem goes out before this returns when
+	the tool changed: what the caller sends next has to find the tool in the server's hand, and the
+	first hit after a switch counted as the old item without it. Where the game's own hotbar can be
+	asked (knitless.hotbarPress), the game moves its highlight and sends select_hotbar, and SetInvItem
+	once more, itself, a frame or two later; if the press does not take, the hand is sent again from
+	here. Otherwise a deferred thread sends select_hotbar when the slot changed, a snapshot is held and
+	the route is off. ]]
 	local function selectHotbarSlot(slot)
 		local observed = state.Inventory.observedInventory
 		local entry = type(slot) == 'number' and observed.hotbar[slot + 1]
@@ -6581,27 +6660,26 @@ function knitless.buildStore(ctx)
 		if not (link and link:IsA('ObjectValue')) then link = nil end
 		local previousTool = link and link.Value
 		selectedSlot = slot
+		local function sendHand()
+			task.spawn(pcall, function()
+				net:Get('SetInvItem'):CallServerAsync({hand = tool or false})
+			end)
+		end
 		local route = knitless.hotbarPress(ctx, slot, linkValue('ObservedChestFolder') ~= nil, function()
 			if not alive then return end
 			if link and previousTool ~= tool and link.Value == tool then
-				pcall(function()
-					net:Get('SetInvItem'):CallServerAsync({hand = tool or false})
-				end)
+				sendHand()
 			end
 			markInventory()
 		end)
 		if link and previousTool ~= tool then
 			link.Value = tool
+			sendHand()
 		end
 		rebuildInventory(true)
 		if route == 'pressed' then return end
 		task.defer(function()
 			if not alive then return end
-			if link and previousTool ~= tool then
-				pcall(function()
-					net:Get('SetInvItem'):CallServerAsync({hand = tool or false})
-				end)
-			end
 			if slot ~= previousSlot and slotSnapshot and route == nil then
 				transact({operation = 'select_hotbar', target = {container = 'hotbar', index = slot}})
 			end
@@ -6869,7 +6947,7 @@ function knitless.buildStore(ctx)
 	notified = state
 	pending = false
 
-	listen('Inventory/SlotStateChanged', acceptSnapshot)
+	listen('Inventory/SlotStateChanged', acceptUpdate)
 	listen('MatchStateEvent', function(matchState, customMatch, startTime)
 		matchStateHeard = true
 		patch('Game', 'matchState', matchState)
@@ -10859,9 +10937,10 @@ function knitless.ctrlAbility(h)
 		return nil
 	end
 
-	knitless.ctrlListenFolder(h, GAME_CORE, 'abilityCooldownUpdate', function(id, seconds)
+	-- readyAt is the server time the cooldown ends at, not the seconds left.
+	knitless.ctrlListenFolder(h, GAME_CORE, 'abilityCooldownUpdate', function(id, readyAt)
 		if type(id) ~= 'string' then return end
-		cooldownUntil[id] = workspace:GetServerTimeNow() + (tonumber(seconds) or 0)
+		cooldownUntil[id] = tonumber(readyAt) or 0
 		observe(id)
 	end)
 	knitless.ctrlListenFolder(h, GAME_CORE, 'abilityProgressUpdate', function(id, value)
@@ -21569,7 +21648,10 @@ Boxes in nearby players who already have at least two of their four sides walled
 player per pass: an open side first, then the head and the cell under them. Uses the block in your
 hand, or your wool with Limit to Items off. On knitless executors store.hand follows every swap, so
 the block the game has selected is read from store.selectedHand: with Killaura's sword swapped in
-over your wool, store.hand would place nothing. ]]
+over your wool, store.hand would place nothing.
+
+A player whose box AntiBlockIn is opening or has opened (store.boxOpened) is left alone
+until they move off that spot: the side it broke was filled again within 0.1 s, so the box never opened. ]]
 run(function()
 	local autoSuffocate
 	local range
@@ -21597,6 +21679,7 @@ run(function()
 						})
 	
 						for _, ent in plrs do
+							if store.boxOpened and store.boxOpened(ent) then continue end
 							local needPlaced = {}
 	
 							for _, side in Enum.NormalId:GetEnumItems() do
@@ -21714,12 +21797,48 @@ run(function()
 	})
 end)
 	
+--[[ The blocks BedProtector and Block-In do not build with: kit blocks, gadgets, traps, crops, lucky blocks
+and anything else that is wasted, or opens a hole, as a wall. default is what both Blacklist Blocks lists
+start with, and holds(names, itemType) tells whether a list covers an item: a name covers the item type
+itself and every one that ends in it (cannon also spread_cannon, trap every trap), and wool every wool.
+On store, since Block-In is in the other file. ]]
+store.blockBlacklist = {
+	default = {
+		'cannon', 'siege_tnt', 'tnt', 'ballista', 'banner', 'bed', 'beehive', 'brewing_cauldron', 'carrot',
+		'chest', 'chicken_egg_block', 'crate', 'cursed_coffin', 'drawbridge', 'enchant_table',
+		'enchant_table_glitched', 'flag', 'flower', 'fountain', 'gadget', 'gargoyle_statue',
+		'gargoyle_statue_breaker', 'gargoyle_statue_fighter', 'gargoyle_statue_swift', 'gum_block',
+		'invisible_landmine', 'ladder', 'lightning_coil', 'lucky_block', 'lucky_block_item_smelter',
+		'machine', 'melon', 'new_years_lucky_block_2024', 'pad', 'pinata', 'pirate_gunpowder_barrel',
+		'portal', 'pumpkin', 'radioactive_plant', 'rainbow_pot_of_gold', 'sacrophagus', 'santa_chimney',
+		'scaffold', 'scarab_spawner', 'smoke_block', 'snake_shrine', 'snow_pile', 'solar_panel',
+		'squad_launcher', 'stone_brick_builder', 'target_dummy_block_tier_1', 'target_dummy_block_tier_2',
+		'target_dummy_block_tier_3', 'target_dummy_block_tier_4', 'teleport_block', 'titan_heal_totem',
+		'trap', 'turret', 'web', 'winter_crown_ice', 'winter_crown_wall_ice', 'wood_plank_oak_builder',
+		'wool_builder', 'zipline_base'
+	},
+	holds = function(names, itemType)
+		for _, name in names do
+			name = name:lower():gsub(' ', '_')
+			if itemType == name or name ~= '' and itemType:sub(-#name - 1) == '_'..name
+				or name == 'wool' and itemType:sub(1, 5) == 'wool_' then
+				return true
+			end
+		end
+		return false
+	end
+}
+
 --[[ BedProtector
 Walls your own bed in with your blocks, Layers deep, then switches itself off and says how many cells
-were left open. TNT, siege TNT and cannons are never used. Mode orders the block types once at the
-start, Strongest by block health and Amount by how many you carry (the stronger first on a tie), and
-every cell takes the first type in that order you still have. Layers are built from the bed out, so
+were left open. Blocks on Blacklist Blocks (store.blockBlacklist) are never used. Mode orders the block
+types once at the start, Strongest by block health and Amount by how many you carry (the stronger first
+on a tie), and every cell takes the first type in that order you still have. Layers are built from the bed out, so
 in Strongest the strongest blocks end up against the bed.
+
+Placing does not need the block in hand. Use Hotbar takes only blocks on your hotbar and moves you onto
+the slot of each type as it is used, claiming the hand (genv.claimItem) so Killaura leaves it there;
+Switch Back then puts back the slot and item you had.
 
 Every placement goes through the game's BlockCpsController, which silently cancels a block placed
 less than half an interval after the last one. Blocks are paced one per 1 /
@@ -21736,9 +21855,10 @@ run(function()
 	local bedProtector
 	local mode
 	local layers
+	local blacklist
+	local useHotbar
+	local switchBack
 	local building = false
-
-	local SKIP_BLOCKS = {tnt = true, siege_tnt = true, cannon = true}
 
 	local PLACE_INTERVAL = 1 / 12
 	pcall(function()
@@ -21767,12 +21887,47 @@ run(function()
 		end
 	end
 
+	local function slotOf(itemType)
+		for index, entry in store.inventory.hotbar or {} do
+			local item = entry and entry.item
+			if item and item.tool and item.itemType == itemType then
+				return index - 1, item.tool
+			end
+		end
+	end
+
+	-- Bounded, unlike hotbarSwitch above: a missed InventoryChanged would leave the build waiting for good.
+	local function selectSlot(slot)
+		if not slot or store.handHeld() or store.inventory.hotbarSlot == slot then return end
+		bedwars.Store:dispatch({type = 'InventorySelectHotbarSlot', slot = slot})
+		local deadline = os.clock() + 0.15
+		repeat
+			task.wait()
+		until store.inventory.hotbarSlot == slot or os.clock() > deadline
+	end
+
+	local handToken
+	local function takeHand()
+		if type(genv.claimItem) ~= 'function' then return true end
+		local ok, claimed, token = pcall(genv.claimItem, 'standalone')
+		if not (ok and claimed) then return false end
+		handToken = token
+		return true
+	end
+	local function releaseHand()
+		if handToken ~= nil and type(genv.releaseItem) == 'function' then
+			pcall(genv.releaseItem, 'standalone', handToken)
+		end
+		handToken = nil
+	end
+
 	local function getBlocks(byAmount)
 		local blocks, byType = {}, {}
 		for _, item in store.inventory.inventory.items do
 			local meta = bedwars.ItemMeta[item.itemType]
 			local block = meta and meta.block
-			if block and not SKIP_BLOCKS[item.itemType] then
+			if block and not store.blockBlacklist.holds(blacklist.active, item.itemType)
+				and (not useHotbar.enabled or slotOf(item.itemType)) then
 				local entry = byType[item.itemType]
 				if not entry then
 					entry = {item.itemType, block.health or 0, 0}
@@ -21844,7 +21999,7 @@ run(function()
 
 	local function pickBlock(blocks)
 		for _, entry in blocks do
-			if getItem(entry[1]) then return entry[1] end
+			if getItem(entry[1]) and (not useHotbar.enabled or slotOf(entry[1])) then return entry[1] end
 		end
 	end
 
@@ -21860,7 +22015,7 @@ run(function()
 
 			local blocks = getBlocks(mode.value == 'Amount')
 			if #blocks == 0 then
-				notif('BedProtector', 'No blocks to build with', 5)
+				notif('BedProtector', useHotbar.enabled and 'No blocks on your hotbar' or 'No blocks to build with', 5)
 				bedProtector:flip()
 				return
 			end
@@ -21873,6 +22028,15 @@ run(function()
 
 			building = true
 			local inFlight = 0
+			local lastTool, lastSlot = store.hand and store.hand.tool, store.inventory.hotbarSlot
+			local equipped, switched = nil, false
+			local function equip(itemType)
+				local slot, tool = slotOf(itemType)
+				if not slot or not takeHand() or tool == equipped then return end
+				selectSlot(slot)
+				switchItem(tool, 0)
+				equipped, switched = tool, true
+			end
 			local function place(cell, item)
 				awaitPlaceSlot()
 				inFlight += 1
@@ -21896,6 +22060,9 @@ run(function()
 									ranOut = true
 									break
 								end
+								if useHotbar.enabled then
+									equip(item)
+								end
 								place(cell, item)
 								sentHere += 1
 							end
@@ -21910,6 +22077,15 @@ run(function()
 					task.wait()
 				end
 			end)
+			pcall(function()
+				if switched and switchBack.enabled and entitylib.isAlive and takeHand() then
+					selectSlot(lastSlot)
+					if lastTool and lastTool.Parent then
+						switchItem(lastTool, 0)
+					end
+				end
+			end)
+			releaseHand()
 			building = false
 
 			local missing = 0
@@ -21944,6 +22120,23 @@ run(function()
 		default = 2,
 		about = 'How many layers deep to build, starting next to the bed.'
 	})
+	blacklist = bedProtector:list('Blacklist Blocks', {
+		default = store.blockBlacklist.default,
+		about = 'Blocks it never builds with.\nA name covers its variants too: trap is every trap, wool is every colour.'
+	})
+	useHotbar = bedProtector:toggle('Use Hotbar', {
+		changed = function(on)
+			if switchBack then
+				switchBack.row.Visible = on
+			end
+		end,
+		about = 'Only uses blocks on your hotbar and switches to them while it builds.'
+	})
+	switchBack = bedProtector:toggle('Switch Back', {
+		sub = true,
+		about = 'Puts back what you were holding once it is done.'
+	})
+	switchBack.row.Visible = useHotbar.enabled
 end)
 	
 --[[ ChestSteal
