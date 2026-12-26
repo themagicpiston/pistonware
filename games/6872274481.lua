@@ -1291,11 +1291,20 @@ local function getShieldAttribute(char)
 	return type(all) == 'number' and math.max(all, 0) or 0
 end
 
+--[[ The speed your movement modifiers allow. A constant one (hang glider, grappling hook, and Zephyr's
+boost while Speed is on) counts as a whole base speed on top, which is too much for Zephyr: 41 to 45
+studs/s, and the server put you back within seconds. What it takes grows with the stacks and ends
+sharply: 37, 38, 40, 41 and 42 ran a clean minute at 1 to 5 of them (boost 1.1 to 1.3), 0.5 more put
+you back within a second (live, 12-26). So Zephyr, the only constant between 1 and ZEPHYR_TOP, gets
+ZEPHYR_EXTRA over the game's own speed, and 1 more from ZEPHYR_THREE, the boost of 3 stacks, on. ]]
+local ZEPHYR_TOP, ZEPHYR_EXTRA, ZEPHYR_THREE = 2, 15, 1.2
 local function _baseGetSpeed()
     local multi, increase, modifiers = 0, true, bedwars.SprintController:getMovementStatusModifier():getModifiers()
+    local top = 0
 
     for v in modifiers do
         local val = v.constantSpeedMultiplier or 0
+        top = math.max(top, val)
         if val > math.max(multi, 1) then
             increase = false
             multi = val - (0.06 * math.round(val))
@@ -1310,7 +1319,11 @@ local function _baseGetSpeed()
         multi += 0.16 + (0.02 * math.round(multi))
     end
 
-    return 20 * (multi + 1)
+    local speed = 20 * (multi + 1)
+    if top > 1 and top < ZEPHYR_TOP then
+        return math.min(speed, 20 * top + ZEPHYR_EXTRA + (top > ZEPHYR_THREE - 0.01 and 1 or 0))
+    end
+    return speed
 end
 
 --[[ Your walk speed from the sprint controller's movement modifiers, or shared.bedwars.getSpeed where
