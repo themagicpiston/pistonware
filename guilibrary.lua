@@ -408,24 +408,6 @@ local ACCENT_PRESETS = {
 	Color3.fromRGB(232, 96, 152)
 }
 
---[[ The Christmas colours: on December 24th and 25th 2026 the menu and the watermark are red, and the Mod
-Overlay is red with its details in green, whatever colours are picked. Only what is shown changes. The
-colour options keep their picks and save them as always, so everyone's own colours are back on the 26th.
-guiTheme is the GUI Theme option, which holds the user's own accent all along. picked(option) says it,
-once a session, when a colour is picked meanwhile; a load or a running rainbow sets its colour as well
-and is no pick. ]]
-local season = {
-	on = table.find({'2026-12-24', '2026-12-25'}, os.date('%Y-%m-%d')) ~= nil,
-	red = Color3.fromRGB(250, 50, 56),
-	green = Color3.fromRGB(82, 196, 106)
-}
-
-function season.picked(option)
-	if not season.on or season.told or not slinky.loaded or option.rainbow then return end
-	season.told = true
-	slinky:notify('Pistonware', 'Christmas colors until December 25th, then yours come back.', 8)
-end
-
 local function savedAccentEntry()
 	local ok, entry = pcall(function()
 		local path = 'pistonware/profiles/settings.json'
@@ -447,7 +429,6 @@ do
 	elseif entry and isFiniteNumber(entry.preset) then
 		color = ACCENT_PRESETS[entry.preset] or ACCENT_PRESETS[2]
 	end
-	color = season.on and season.red or color
 	if color then
 		slinky.accent.hue, slinky.accent.sat, slinky.accent.value = color:ToHSV()
 	end
@@ -9276,24 +9257,16 @@ function build.settings()
 	--[[ The accent. Every change of it comes through changed, the rainbow's steps and a profile's
 	load among them, so slinky:followAccent's paints are handed it here (paintAccent paces them
 	while the rainbow runs) before the menu repaints. The saved GUI Theme is loaded into it straight
-	away (savedAccentEntry), as the accent before it already was, instead of with the profile. In the
-	Christmas colours the accent stays the red it already is, and the option only keeps the pick. ]]
-	season.guiTheme = slinky.categories.Main.settings:guiSlider('GUI Theme', {
+	away (savedAccentEntry), as the accent before it already was, instead of with the profile. ]]
+	slinky.accent = slinky.categories.Main.settings:guiSlider('GUI Theme', {
 		changed = function(h, s, v)
-			if season.on then
-				season.picked(season.guiTheme)
-				return
-			end
 			paintAccent(h, s, v)
 			slinky:recolor(h, s, v, true)
 		end
 	})
-	if not season.on then
-		slinky.accent = season.guiTheme
-	end
 	local savedTheme = savedAccentEntry()
 	if savedTheme then
-		pcall(season.guiTheme.load, season.guiTheme, savedTheme)
+		pcall(slinky.accent.load, slinky.accent, savedTheme)
 	end
 	
 	slinky.menuBind = slinky.categories.Main.settings:keybind('Rebind GUI', {
@@ -9873,11 +9846,10 @@ function build.modOverlay()
 	})
 	colorSlider = textGUI:color('Text GUI color', {
 		label = 'Text color',
-		hue = season.guiTheme.hue,
-		sat = season.guiTheme.sat,
-		value = season.guiTheme.value,
+		hue = slinky.accent.hue,
+		sat = slinky.accent.sat,
+		value = slinky.accent.value,
 		changed = function()
-			season.picked(colorSlider)
 			if slinky.loaded and colorMode and colorMode.value ~= 'Custom color' then
 				colorMode:set('Custom color')
 			end
@@ -9888,10 +9860,7 @@ function build.modOverlay()
 		hue = 0.0556,
 		sat = 0,
 		value = 0.7355,
-		changed = function()
-			season.picked(detailsColor)
-			refresh()
-		end
+		changed = refresh
 	})
 	lowercase = textGUI:toggle('Lowercase', {
 		default = true,
@@ -10026,7 +9995,6 @@ function build.modOverlay()
 		sub = true,
 		visible = watermark.enabled and not syncText.enabled,
 		changed = function()
-			season.picked(watermarkTextColor)
 			recolorTextGUI()
 		end
 	})
@@ -10041,13 +10009,12 @@ function build.modOverlay()
 		end
 	})
 	watermarkBackgroundColor = textGUI:color('Watermark background color', {
-		hue = season.guiTheme.hue,
-		sat = season.guiTheme.sat,
-		value = season.guiTheme.value,
+		hue = slinky.accent.hue,
+		sat = slinky.accent.sat,
+		value = slinky.accent.value,
 		sub = true,
 		visible = watermark.enabled and not syncBackground.enabled,
 		changed = function()
-			season.picked(watermarkBackgroundColor)
 			recolorTextGUI()
 		end
 	})
@@ -10095,7 +10062,6 @@ function build.modOverlay()
 	})
 	customTextColorSlider = textGUI:color('Color of custom text', {
 		changed = function()
-			season.picked(customTextColorSlider)
 			recolorTextGUI()
 		end,
 		sub = true,
@@ -10476,7 +10442,7 @@ function build.modOverlay()
 			local baselinePx = math.floor(boxPixels / 2 + 0.273 * theme.OverlayEm * px + 0.5)
 			local textX = isRight and padX or padX + 1
 			local textY = math.floor((baselinePx - 0.8006 * drawnSize - 2.2) / px + 0.5)
-			local detailsHex = hexOf(season.on and season.green or Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
+			local detailsHex = hexOf(Color3.fromHSV(detailsColor.hue, detailsColor.sat, detailsColor.value))
 			local fontFace = fontOption.value
 			local animate = animations.enabled
 			local wanted, unmeasured = {}, {}
@@ -10707,29 +10673,26 @@ function build.modOverlay()
 		end
 	end
 
-	--[[ Paints the watermark, the custom text and the listed names. In the Christmas colours the overlay's
-	own colour options and Gradient are left out, so all of it takes the accent, which is the red then. ]]
 	function textGUI:updateColor(hue, sat, val, default)
-		local own = not season.on
 		local base = Color3.fromHSV(hue, sat, val)
-		local fade = own and gradient.enabled and Color3.fromHSV(slinky:colorAt((hue - 0.075) % 1)) or base
+		local fade = gradient.enabled and Color3.fromHSV(slinky:colorAt((hue - 0.075) % 1)) or base
 		if mark.Visible then
-			local fill = (syncBackground.enabled or not own) and theme.Tint(base, 1 / 7)
+			local fill = syncBackground.enabled and theme.Tint(base, 1 / 7)
 				or Color3.fromHSV(watermarkBackgroundColor.hue, watermarkBackgroundColor.sat, watermarkBackgroundColor.value)
 			if markTag.BackgroundColor3 ~= fill then
 				markTag.BackgroundColor3 = fill
 			end
-			local ink = (syncText.enabled or not own) and base
+			local ink = syncText.enabled and base
 				or Color3.fromHSV(watermarkTextColor.hue, watermarkTextColor.sat, watermarkTextColor.value)
 			if markTag.TextColor3 ~= ink then
 				markTag.TextColor3 = ink
 			end
 		end
 		if labelCustom.Visible then
-			labelCustom.TextColor3 = own and customTextColor.enabled and Color3.fromHSV(customTextColorSlider.hue, customTextColorSlider.sat, customTextColorSlider.value) or base
+			labelCustom.TextColor3 = customTextColor.enabled and Color3.fromHSV(customTextColorSlider.hue, customTextColorSlider.sat, customTextColorSlider.value) or base
 		end
 
-		local isCustom = own and colorMode.value == 'Custom color' and Color3.fromHSV(colorSlider.hue, colorSlider.sat, colorSlider.value) or nil
+		local isCustom = colorMode.value == 'Custom color' and Color3.fromHSV(colorSlider.hue, colorSlider.sat, colorSlider.value) or nil
 		for index, label in labels do
 			local textColor = isCustom
 			if not textColor then

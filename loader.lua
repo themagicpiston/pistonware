@@ -1922,32 +1922,22 @@ end
 looks like the menu it opens: Accent and AccentHex become that colour. The face's coloured cells,
 the wooden head and the tongue, take its hue, and their saturation and brightness are scaled by its
 own over those of the console's orange, so the shading stays. The greys, black and the eye whites
-stay. Every ink is worked out before anything is replaced, so a failure leaves the orange whole.
-On December 24th and 25th 2026 the console is in Christmas colours instead, as the menu is (season in
-guilibrary.lua): red for all of that and green for the face's stone and the status word (StatusHex). ]]
+stay. Every ink is worked out before anything is replaced, so a failure leaves the orange whole. ]]
 pcall(function()
-	local christmas = table.find({'2026-12-24', '2026-12-25'}, os.date('%Y-%m-%d')) ~= nil
-	local green = Color3.fromRGB(82, 196, 106)
-	local accent = christmas and Color3.fromRGB(250, 50, 56) or savedGuiColor()
+	local accent = savedGuiColor()
 	if not accent then return end
 	local function hex(color)
 		return ('#%02X%02X%02X'):format(math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255))
 	end
 	local hue, sat, value = accent:ToHSV()
 	local _, baseSat, baseValue = palette.Accent:ToHSV()
-	local greenHue, greenSat = green:ToHSV()
 	local inks = {}
 	for row, colors in pistonColors do
 		inks[row] = {}
 		for column, color in colors do
 			local _, cellSat, cellValue = Color3.fromHex(color):ToHSV()
 			local ink = color
-			if christmas then
-				if cellValue > 0 and cellValue < 1 then
-					local shade = math.min(cellValue * 1.5, 1)
-					ink = hex(cellSat > 0 and Color3.fromHSV(hue, sat, shade) or Color3.fromHSV(greenHue, greenSat, shade))
-				end
-			elseif cellSat > 0 then
+			if cellSat > 0 then
 				local inkSat = math.min(cellSat * sat / baseSat, 1)
 				local inkValue = math.min(cellValue * value / baseValue, 1)
 				ink = hex(Color3.fromHSV(hue, inkSat, inkValue))
@@ -1956,7 +1946,6 @@ pcall(function()
 		end
 	end
 	palette.Accent, palette.AccentHex = accent, hex(accent)
-	palette.StatusHex = christmas and hex(green) or nil
 	for row, colors in inks do
 		pistonColors[row] = colors
 	end
@@ -2588,7 +2577,7 @@ local function createConsole()
 	step of the boot itself, and backward ('<') for the key gate, which is the one phase that
 	is holding the boot up rather than advancing it. Escaped, since the label is RichText. ]]
 	function console:SetStatus(text, color, chevron)
-		status.Text = '<font color="#9E9E9E">'..(chevron == '<' and '&lt;' or '&gt;')..'</font> <font color="'..(color or palette.StatusHex or palette.AccentHex)..'">'..text..'</font>'
+		status.Text = '<font color="#9E9E9E">'..(chevron == '<' and '&lt;' or '&gt;')..'</font> <font color="'..(color or palette.AccentHex)..'">'..text..'</font>'
 	end
 
 	function console:SetLine(text, color)
