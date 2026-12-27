@@ -771,10 +771,9 @@ store.enchants = setmetatable({}, {
 	end
 })
 
---[[ Fly and TestFly's Heatseeker both stop your balloons popping while they fly. Each used to
-save and put back deflateBalloon on its own, so with both on, whichever turned off last put the
-other's no-op back and balloons stayed unpoppable until rejoin. They share one counted hold:
-the first takes the original, the last gives it back. ]]
+--[[ Keeps your balloons from popping while something flies you (Fly). The hold is counted: the first
+takes the original deflateBalloon, the last gives it back, so two holders cannot put each other's
+no-op back and leave balloons unpoppable until rejoin. ]]
 do
 	local holds, original = 0, nil
 	local function noPop() end
@@ -15001,7 +15000,7 @@ local antiFallDirection
 Puts a part 2 studs under the map's lowest open block once the match has started, to catch you over
 the void. Normal walks you back towards the nearest ground, Velocity throws you up at 100 studs/s,
 Collide makes it a floor. While it acts it holds AutoWin's ANTIFALL movement priority, and Normal
-stops as soon as Fly, TestFly or LongJump is on or the game teleports you. ]]
+stops as soon as Fly is on, a LongJump runs (store.LongJumpDone) or the game teleports you. ]]
 run(function()
 	local antiFall
 	local mode
@@ -15079,7 +15078,7 @@ run(function()
 									local lastTeleport = lplr:GetAttribute('LastTeleported')
 									local connection
 									connection = runService.PreSimulation:Connect(function()
-										if slinky.modules.Fly.enabled or (slinky.modules.TestFly and slinky.modules.TestFly.enabled) or (slinky.modules.LongJump and slinky.modules.LongJump.enabled) then
+										if slinky.modules.Fly.enabled or (slinky.modules.LongJump and slinky.modules.LongJump.enabled and not store.LongJumpDone) then
 											connection:Disconnect()
 											antiFallDirection = nil
 											clearAutoWinAntiFallPriority()
@@ -15289,12 +15288,11 @@ run(function()
 end)
 	
 local fly
-local testFly
 local longJump
 
 --[[ Persistent grounded/airborne state belongs to the adapter, not TPDown.
 TPDown is a policy module: it decides when to teleport down and whether to show
-its status bar. GroundWatcher stays alive regardless of that module so TestFly,
+its status bar. GroundWatcher stays alive regardless of that module so
 AutoZephyr and future traversal features all observe the same takeoff/landing
 state.
 
@@ -15542,7 +15540,7 @@ run(function()
 	})
 end)
 
---[[ The Yuzi dash, Yamini pounce and Void Regent axe dash are one impulse each. Speed, Fly and TestFly
+--[[ The Yuzi dash, Yamini pounce and Void Regent axe dash are one impulse each. Speed and Fly
 write the root's velocity every physics step, which wiped them: a dash went 0.3 studs instead of 18. So
 they write what kitLaunch.velocity returns: the walking they want, and what is left of a launch on top.
 
@@ -15754,820 +15752,6 @@ run(function()
 end)
 	
 
---[[ TestFly
-Experimental flight in modes registered with registerMode: Heatseeker (Fly's flight), VelocityBounce
-and CFrameBounce (repeated upward pushes), VerticalClip and Jump. A mode with a Once hook runs it in
-place of Start, and TestFly turns off when it returns; with Notifications on it stays on until you
-land and reports the distance and time flown. PreSimulation and Heartbeat hooks run for every mode,
-End and Cleanup when it stops. ModeContext carries the generation, state and options, and its Clean
-list is emptied when a mode stops.
-
-VerticalClip sets the vertical velocity Clip Loop Count times, Clip Wait apart (with the defaults
-120 studs/s 8 times at 0.17 s, about 1.36 s), then teleports to Max Y keeping X, Z and rotation.
-
-Jump rises for exactly Jump Duration to Jump Margin below the ceiling and then falls normally,
-without teleporting. The ceiling is the 80th percentile of the map's column tops, player-placed
-blocks ignored so towers and a single spire do not raise it, plus Jump Height Above Blocks, the
-highest point that takes no damage; it is worked out again when the match state changes. Each step
-solves the parabola from the current height to the apex: velocity 2 * dy / tau with tau at least two
-steps, plus g * dt for the coming step's gravity.
-
-AutoWin uses store.TestFlyJump: ApexY (may scan the map and yield), CachedApexY (nil until known),
-Duration and Target. A Target set before Jump starts flies an aimed arc to that root position: t = d
-/ v and vy = dy / t + g * t / 2, solved again each step. t is never shorter than a lift of Clearance
-over the higher end on the ground, an apex Clearance over the landing while below it, or the free
-fall from here; horizontal speed is then cut to d / t, and nothing rises past the ceiling. With
-AutoWinOwned set, AutoWin ends the flight after the landing. ]]
-run(function()
-	local modeDropdown
-	local amount
-	local verticalValue
-	local wallCheck
-	local popBalloons
-	local notifications
-	local velocityBounceValue
-	local cFrameBounceValue
-	local bounceRepeat
-	local bounceWait
-	local velocityIncrease
-	local cFrameIncrease
-	local verticalClipVelocity
-	local verticalClipIncrement
-	local verticalClipWait
-	local verticalClipLoops
-	local verticalClipMaxY
-	local jumpDuration
-	local jumpHeightAbove
-	local jumpMargin
-	local rayCheck = RaycastParams.new()
-	rayCheck.RespectCanCollide = true
-	local filterChar, filterCamera, filterAntiFall
-	local up, down = 0, 0
-	local activeMode
-	local modeGeneration = 0
-	local modeCleanups = {}
-	local modes, modeList = {}, {}
-	local testFlySessionTick = 0
-	local pendingOnGroundTick
-	local waitForLandingGeneration
-	local ModeContext = {}
-
-	local function registerMode(name, hooks)
-		modes[name] = hooks or {}
-		if not table.find(modeList, name) then
-			table.insert(modeList, name)
-		end
-	end
-
-	function ModeContext:Clean(item)
-		if item ~= nil then
-			table.insert(modeCleanups, item)
-		end
-		return item
-	end
-
-	local function cleanupModeResources()
-		for i = #modeCleanups, 1, -1 do
-			local item = modeCleanups[i]
-			pcall(function()
-				local itemType = typeof(item)
-				if itemType == 'RBXScriptConnection' then
-					item:Disconnect()
-				elseif itemType == 'Instance' then
-					item:Destroy()
-				elseif type(item) == 'function' then
-					item()
-				elseif type(item) == 'table' then
-					if type(item.Disconnect) == 'function' then
-						item:Disconnect()
-					elseif type(item.Destroy) == 'function' then
-						item:Destroy()
-					end
-				end
-			end)
-		end
-		table.clear(modeCleanups)
-	end
-
-	local function callModeHook(mode, hook, ...)
-		local callback = mode and mode[hook]
-		if type(callback) ~= 'function' then return end
-		local ok, err = pcall(callback, ModeContext, ...)
-		if not ok then
-			bufferCall('error', 'testfly.mode.'..hook:lower(), tostring(err), {
-				mode = modeDropdown and modeDropdown.value or 'unknown'
-			})
-		end
-	end
-
-	local function stopMode(reason)
-		local mode = activeMode
-		activeMode = nil
-		modeGeneration += 1
-		ModeContext.Generation = modeGeneration
-		callModeHook(mode, 'End', reason)
-		cleanupModeResources()
-		callModeHook(mode, 'Cleanup', reason)
-		ModeContext.State = nil
-	end
-
-	local function startMode(name)
-		local mode = modes[name]
-		activeMode = mode
-		modeGeneration += 1
-		local generation = modeGeneration
-		ModeContext.Generation = generation
-		ModeContext.State = {}
-		waitForLandingGeneration = nil
-
-		if mode and type(mode.Once) == 'function' then
-			task.spawn(function()
-				callModeHook(mode, 'Once')
-				if not (testFly.enabled and activeMode == mode and ModeContext.Generation == generation) then return end
-				if store.TestFlyJump and store.TestFlyJump.AutoWinOwned then return end
-
-				if notifications and notifications.enabled then
-					if entitylib.isAlive and entitylib.character.Humanoid.FloorMaterial == Enum.Material.Air then
-						task.wait()
-					end
-
-					if testFly.enabled
-						and activeMode == mode
-						and ModeContext.Generation == generation
-						and GroundWatcher.airborne
-						and GroundWatcher.lastGroundTick >= testFlySessionTick then
-						waitForLandingGeneration = generation
-						return
-					end
-				end
-
-				if testFly.enabled and activeMode == mode and ModeContext.Generation == generation then
-					testFly:flip()
-				end
-			end)
-			return
-		end
-
-		callModeHook(mode, 'Start')
-	end
-
-	local function switchMode(name)
-		if not (testFly and testFly.enabled) then return end
-		stopMode('switch')
-		startMode(name)
-	end
-
-	local function notifyFlightStats(onGroundTick, onGroundPosition, landedPosition, landedTick)
-		if not (notifications and notifications.enabled) then return end
-		if onGroundTick <= 0 or landedTick < onGroundTick or not onGroundPosition or not landedPosition then return end
-		local horizontal = (landedPosition - onGroundPosition) * Vector3.new(1, 0, 1)
-		notif('TestFly', string.format(
-			'Flew %.1f studs for %.2f seconds',
-			horizontal.Magnitude,
-			landedTick - onGroundTick
-		), 5)
-	end
-
-	slinky:clean(GroundWatcher.Landed.Event:Connect(function(onGroundTick, onGroundPosition, landedPosition, landedTick)
-		local belongsToActiveSession = testFly and testFly.enabled and onGroundTick >= testFlySessionTick
-		local belongsToPendingFlight = pendingOnGroundTick ~= nil and onGroundTick == pendingOnGroundTick
-		local finishesOnceMode = waitForLandingGeneration ~= nil
-			and testFly
-			and testFly.enabled
-			and ModeContext.Generation == waitForLandingGeneration
-			and onGroundTick >= testFlySessionTick
-
-		if belongsToActiveSession or belongsToPendingFlight then
-			notifyFlightStats(onGroundTick, onGroundPosition, landedPosition, landedTick)
-		end
-		if belongsToPendingFlight then
-			pendingOnGroundTick = nil
-		end
-		if finishesOnceMode and not (store.TestFlyJump and store.TestFlyJump.AutoWinOwned) then
-			waitForLandingGeneration = nil
-			testFly:flip()
-		end
-	end))
-
-	local function startFlightMode(context)
-		up, down = 0, 0
-		context.State.oldDeflate = true
-		store.holdBalloons(true)
-
-		if lplr.Character and (lplr.Character:GetAttribute('InflatedBalloons') or 0) == 0 and getItem('balloon') then
-			bedwars.BalloonController:inflateBalloon()
-		end
-
-		context:Clean(slinkyEvents.AttributeChanged.Event:Connect(function(changed)
-			if changed == 'InflatedBalloons' and lplr.Character and (lplr.Character:GetAttribute('InflatedBalloons') or 0) == 0 and getItem('balloon') then
-				bedwars.BalloonController:inflateBalloon()
-			end
-		end))
-	end
-
-	local function endFlightMode(context, reason)
-		if context.State and context.State.oldDeflate then
-			context.State.oldDeflate = nil
-			store.holdBalloons(false)
-		end
-
-		if reason == 'disable' and popBalloons.enabled and entitylib.isAlive and lplr.Character and (lplr.Character:GetAttribute('InflatedBalloons') or 0) > 0 then
-			for _ = 1, 3 do
-				bedwars.BalloonController:deflateBalloon()
-			end
-		end
-	end
-
-	local function cleanupFlightMode()
-		up, down = 0, 0
-	end
-
-	-- exact: nothing but its own speed, so no kit launch goes into it.
-	local function applyHorizontal(dt, maxSpeed, exact)
-		if not (entitylib.isAlive and isnetworkowner(entitylib.character.RootPart)) then return end
-
-		local char = entitylib.character
-		local root, moveDirection = char.RootPart, char.Humanoid.MoveDirection
-		local velo = getSpeed()
-		local speed = math.max(amount.value, velo)
-		if maxSpeed then
-			speed = math.clamp(maxSpeed, 0, speed)
-		end
-		local walk = math.min(velo, speed)
-		local destination = moveDirection * (speed - walk) * dt
-
-		if wallCheck.enabled then
-			if filterChar ~= lplr.Character or filterCamera ~= gameCamera or filterAntiFall ~= antiFallPart then
-				filterChar, filterCamera, filterAntiFall = lplr.Character, gameCamera, antiFallPart
-				rayCheck.FilterDescendantsInstances = {filterChar, filterCamera, filterAntiFall}
-			end
-			rayCheck.CollisionGroup = root.CollisionGroup
-			local ray = workspace:Raycast(root.Position, destination, rayCheck)
-			if ray then
-				destination = (ray.Position + ray.Normal) - root.Position
-			end
-		end
-
-		root.CFrame += destination
-		local walking = moveDirection * walk
-		root.AssemblyLinearVelocity = (exact and walking or kitLaunch.velocity(root, char.Humanoid, walking, dt))
-			+ Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
-		return root
-	end
-
-	local function runBounceOnce(context, baseOption, increaseOption, apply)
-		local generation = context.Generation
-		local amount = baseOption.value
-		local repeats = math.max(math.floor(bounceRepeat.value), 1)
-
-		for _ = 1, repeats do
-			if not testFly.enabled or context.Generation ~= generation then return end
-			if entitylib.isAlive and isnetworkowner(entitylib.character.RootPart) then
-				local ok, err = pcall(apply, entitylib.character.RootPart, amount)
-				if not ok then
-					bufferCall('error', 'testfly.bounce', tostring(err), {
-						mode = modeDropdown and modeDropdown.value or 'unknown'
-					})
-				end
-			end
-
-			amount += increaseOption.value
-			task.wait(bounceWait.value)
-		end
-	end
-	registerMode('Heatseeker', {
-		Start = startFlightMode,
-		PreSimulation = function(_, dt)
-			local root = applyHorizontal(dt)
-			if root then
-				local balloons = lplr.Character:GetAttribute('InflatedBalloons')
-				local flyAllowed = (balloons and balloons > 0) or store.matchState == 2
-				local mass = (1.5 + (flyAllowed and 6 or 0) * (os.clock() % 0.4 < 0.2 and -1 or 1)) + ((up + down) * verticalValue.value)
-				local velocity = root.AssemblyLinearVelocity
-				root.AssemblyLinearVelocity = Vector3.new(velocity.X, mass, velocity.Z)
-			end
-		end,
-		End = endFlightMode,
-		Cleanup = cleanupFlightMode
-	})
-
-	registerMode('VelocityBounce', {
-		Once = function(context)
-			runBounceOnce(context, velocityBounceValue, velocityIncrease, function(root, amount)
-				root.AssemblyLinearVelocity += Vector3.new(0, amount, 0)
-			end)
-		end
-	})
-
-	registerMode('CFrameBounce', {
-		Once = function(context)
-			runBounceOnce(context, cFrameBounceValue, cFrameIncrease, function(root, amount)
-				root.CFrame += Vector3.new(0, amount, 0)
-			end)
-		end
-	})
-
-	registerMode('VerticalClip', {
-		PreSimulation = function(_, dt)
-			applyHorizontal(dt)
-		end,
-		Once = function(context)
-			local generation = context.Generation
-			local amount = verticalClipVelocity.value
-			local loops = math.max(math.floor(verticalClipLoops.value), 1)
-
-			for _ = 1, loops do
-				if not testFly.enabled or context.Generation ~= generation then return end
-				if entitylib.isAlive and isnetworkowner(entitylib.character.RootPart) then
-					local root = entitylib.character.RootPart
-					local velocity = root.AssemblyLinearVelocity
-					root.AssemblyLinearVelocity = Vector3.new(velocity.X, amount, velocity.Z)
-				end
-
-				amount += verticalClipIncrement.value
-				task.wait(verticalClipWait.value)
-			end
-
-			if testFly.enabled and context.Generation == generation and entitylib.isAlive then
-				local root = entitylib.character.RootPart
-				local rotation = root.CFrame - root.CFrame.Position
-				root.CFrame = CFrame.new(
-					root.Position.X,
-					verticalClipMaxY.value,
-					root.Position.Z
-				) * rotation
-			end
-		end
-	})
-
-	local jumpCeiling = {}
-	local JUMP_CEILING_PERCENTILE = 0.8
-	-- Studs/s upwards. Dashes used above it were pulled back to the start by the server in 4 of 9 tries,
-	-- below it in none of 14, so above it a launch is written over.
-	local LAUNCH_RISE = 100
-	local function jumpCeilingCurrent(blockStore)
-		return jumpCeiling.Store == blockStore
-			and jumpCeiling.MatchState == store.matchState
-			and jumpCeiling.Top ~= nil
-	end
-
-	local function getHighestMapBlockTop()
-		local blockStore = bedwars.BlockController:getStore()
-		if jumpCeilingCurrent(blockStore) then
-			return jumpCeiling.Top
-		end
-		local matchState = store.matchState
-
-		local columns = {}
-		for index, pos in blockStore:getAllBlockPositions() do
-			local column = Vector3.new(pos.X, 0, pos.Z)
-			local best = columns[column]
-			if not best or pos.Y > best then
-				local block = blockStore:getBlockAt(pos)
-				if block and (block:GetAttribute('PlacedByUserId') or 0) == 0 then
-					columns[column] = pos.Y
-				end
-			end
-			if index % 4000 == 0 then
-				task.wait()
-			end
-		end
-
-		local tops = {}
-		for _, y in columns do
-			table.insert(tops, y)
-		end
-		if #tops > 0 then
-			table.sort(tops)
-			local index = math.clamp(math.ceil(#tops * JUMP_CEILING_PERCENTILE), 1, #tops)
-			jumpCeiling.Store = blockStore
-			jumpCeiling.MatchState = matchState
-			jumpCeiling.Top = tops[index] * 3 + 1.5
-		end
-		return jumpCeiling.Top
-	end
-
-	local function arcSeconds(apexRise, dy, gravity)
-		return math.sqrt(2 * math.max(apexRise, 0) / gravity)
-			+ math.sqrt(2 * math.max(apexRise - dy, 0) / gravity)
-	end
-
-	local function steerArc(arc, target, dt)
-		local char = entitylib.character
-		local root = char.RootPart
-		local position = root.Position
-		local gravity = math.max(workspace.Gravity, 1)
-		local clearance = math.max(tonumber(store.TestFlyJump.Clearance) or 0, 0)
-		local distance = Vector3.new(target.X - position.X, 0, target.Z - position.Z).Magnitude
-		local dy = target.Y - position.Y
-		local vy = root.AssemblyLinearVelocity.Y
-		local grounded = char.Humanoid.FloorMaterial ~= Enum.Material.Air
-
-		local moving = char.Humanoid.MoveDirection.Magnitude > 0.05
-		if not grounded then
-			arc.Launched = true
-		elseif not moving or (arc.Launched and distance <= 4.5) then
-			applyHorizontal(dt, nil, true)
-			return
-		end
-
-		local minimum
-		if grounded then
-			minimum = arcSeconds(math.max(dy, 0) + clearance, dy, gravity)
-		elseif (vy >= 0 and dy > -clearance) or dy > 1.5 then
-			minimum = arcSeconds(dy + clearance, dy, gravity)
-		elseif dy > 0 then
-			applyHorizontal(dt, nil, true)
-			return
-		else
-			minimum = (vy + math.sqrt(vy * vy - 2 * gravity * dy)) / gravity
-		end
-
-		local speed = math.max(amount.value, getSpeed(), 1)
-		local seconds = math.max(moving and distance / speed or 0, minimum, 2 * dt)
-		root = applyHorizontal(dt, distance / seconds, true)
-		if not root then return end
-
-		local velocityY = dy / seconds + gravity * seconds / 2
-		if arc.CeilingY then
-			velocityY = math.min(velocityY, math.sqrt(2 * gravity * math.max(arc.CeilingY - position.Y, 0)))
-		end
-		local velocity = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(velocity.X, velocityY, velocity.Z)
-	end
-
-	registerMode('Jump', {
-		PreSimulation = function(context, dt)
-			local arc = context.State and context.State.Arc
-			local target = arc and store.TestFlyJump and store.TestFlyJump.Target
-			if typeof(target) == 'Vector3' then
-				if entitylib.isAlive and isnetworkowner(entitylib.character.RootPart) then
-					steerArc(arc, target, dt)
-				end
-				return
-			end
-
-			local jump = context.State and context.State.Jump
-			local rising = jump and entitylib.isAlive and entitylib.character.RootPart.AssemblyLinearVelocity.Y or 0
-			local root = applyHorizontal(dt, nil, rising > LAUNCH_RISE)
-			if not root or not jump then return end
-
-			local remaining = jump.Duration - (os.clock() - jump.Started)
-			if remaining <= 0 then return end
-
-			local tau = math.max(remaining, 2 * dt)
-			local rise = jump.TargetY - root.Position.Y
-			local velocity = root.AssemblyLinearVelocity
-			root.AssemblyLinearVelocity = Vector3.new(
-				velocity.X,
-				math.max(2 * rise / tau, 0) + workspace.Gravity * dt,
-				velocity.Z
-			)
-		end,
-		Once = function(context)
-			local generation = context.Generation
-			local function current()
-				return testFly.enabled and context.Generation == generation and entitylib.isAlive
-			end
-
-			if store.TestFlyJump and typeof(store.TestFlyJump.Target) == 'Vector3' then
-				local arc = {}
-				context.State.Arc = arc
-				local top = getHighestMapBlockTop()
-				if top and current() then
-					arc.CeilingY = top + jumpHeightAbove.value - jumpMargin.value
-				end
-				return
-			end
-
-			local top = getHighestMapBlockTop()
-			if not top or not current() then return end
-
-			local root = entitylib.character.RootPart
-			local duration = math.max(jumpDuration.value, 0.05)
-			local targetY = top + jumpHeightAbove.value - jumpMargin.value
-			if targetY <= root.Position.Y then return end
-
-			local jump = {
-				TargetY = targetY,
-				Duration = duration,
-				Started = os.clock()
-			}
-			context.State.Jump = jump
-			repeat
-				task.wait()
-			until not current() or os.clock() - jump.Started >= duration
-			if context.State and context.State.Jump == jump then
-				context.State.Jump = nil
-			end
-
-			if current() and isnetworkowner(entitylib.character.RootPart) then
-				local apexRoot = entitylib.character.RootPart
-				local velocity = apexRoot.AssemblyLinearVelocity
-				apexRoot.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
-			end
-		end
-	})
-
-	local function updateModeVisibility(name)
-		local velocityBounce = name == 'VelocityBounce'
-		local cframeBounce = name == 'CFrameBounce'
-		local verticalClip = name == 'VerticalClip'
-		local anyBounce = velocityBounce or cframeBounce
-
-		if verticalValue then verticalValue.row.Visible = name == 'Heatseeker' end
-		if velocityBounceValue then velocityBounceValue.row.Visible = velocityBounce end
-		if cFrameBounceValue then cFrameBounceValue.row.Visible = cframeBounce end
-		if bounceRepeat then bounceRepeat.row.Visible = anyBounce end
-		if bounceWait then bounceWait.row.Visible = anyBounce end
-		if velocityIncrease then velocityIncrease.row.Visible = velocityBounce end
-		if cFrameIncrease then cFrameIncrease.row.Visible = cframeBounce end
-		if verticalClipVelocity then verticalClipVelocity.row.Visible = verticalClip end
-		if verticalClipIncrement then verticalClipIncrement.row.Visible = verticalClip end
-		if verticalClipWait then verticalClipWait.row.Visible = verticalClip end
-		if verticalClipLoops then verticalClipLoops.row.Visible = verticalClip end
-		if verticalClipMaxY then verticalClipMaxY.row.Visible = verticalClip end
-		local jump = name == 'Jump'
-		if jumpDuration then jumpDuration.row.Visible = jump end
-		if jumpHeightAbove then jumpHeightAbove.row.Visible = jump end
-		if jumpMargin then jumpMargin.row.Visible = jump end
-	end
-
-	testFly = blatant:module('TestFly', {
-		toggled = function(on)
-			frictionTable.TestFly = on or nil
-			updateVelocity()
-			if on then
-				testFlySessionTick = tick()
-				pendingOnGroundTick = nil
-				waitForLandingGeneration = nil
-				startMode(modeDropdown.value)
-
-				kitLaunch.watch(testFly)
-				testFly:clean(runService.PreSimulation:Connect(function(dt)
-					callModeHook(activeMode, 'PreSimulation', dt)
-				end))
-
-				testFly:clean(runService.Heartbeat:Connect(function(dt)
-					callModeHook(activeMode, 'Heartbeat', dt)
-				end))
-
-				testFly:clean(inputService.InputBegan:Connect(function(input)
-					if not inputService:GetFocusedTextBox() then
-						if input.KeyCode == Enum.KeyCode.Space or input.KeyCode == Enum.KeyCode.ButtonA then
-							up = 1
-						elseif input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.ButtonL2 then
-							down = -1
-						end
-					end
-				end))
-
-				testFly:clean(inputService.InputEnded:Connect(function(input)
-					if input.KeyCode == Enum.KeyCode.Space or input.KeyCode == Enum.KeyCode.ButtonA then
-						up = 0
-					elseif input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.ButtonL2 then
-						down = 0
-					end
-				end))
-
-				if inputService.TouchEnabled then
-					pcall(function()
-						local jumpButton = lplr.PlayerGui.TouchGui.TouchControlFrame.JumpButton
-						testFly:clean(jumpButton:GetPropertyChangedSignal('ImageRectOffset'):Connect(function()
-							up = jumpButton.ImageRectOffset.X == 146 and 1 or 0
-						end))
-					end)
-				end
-			else
-				waitForLandingGeneration = nil
-				stopMode('disable')
-				if notifications and notifications.enabled and GroundWatcher.airborne and GroundWatcher.lastGroundTick >= testFlySessionTick then
-					pendingOnGroundTick = GroundWatcher.lastGroundTick
-				end
-			end
-		end,
-		info = function()
-			return modeDropdown.value
-		end,
-		about = 'Lets you fly using experimental flight modes.\nChoose Heatseeker, bounce, vertical clip or jump flight.'
-	})
-
-	ModeContext.Module = testFly
-
-	modeDropdown = testFly:dropdown('Mode', {
-		choices = modeList,
-		default = 'Heatseeker',
-		changed = function(val)
-			updateModeVisibility(val)
-			switchMode(val)
-		end
-	})
-
-	amount = testFly:slider('Speed', {
-		min = 1,
-		max = 23,
-		default = 23,
-		suffix = 'studs/s'
-	})
-
-	verticalValue = testFly:slider('Vertical Speed', {
-		min = 1,
-		max = 150,
-		default = 50,
-		suffix = 'studs/s'
-	})
-
-	velocityBounceValue = testFly:slider('Velocity', {
-		min = 0,
-		max = 150,
-		default = 25,
-		sub = true,
-		visible = false,
-		suffix = 'studs/s'
-	})
-
-	cFrameBounceValue = testFly:slider('CFrame', {
-		min = 0,
-		max = 20,
-		decimal = 10,
-		default = 1,
-		sub = true,
-		visible = false,
-		suffix = 'studs'
-	})
-
-	bounceRepeat = testFly:slider('Repeat', {
-		min = 1,
-		max = 20,
-		default = 3,
-		sub = true,
-		visible = false
-	})
-
-	bounceWait = testFly:slider('Wait', {
-		min = 0.01,
-		max = 2,
-		decimal = 100,
-		default = 0.1,
-		sub = true,
-		visible = false,
-		suffix = 's'
-	})
-
-	velocityIncrease = testFly:slider('Increase Velocity', {
-		min = -50,
-		max = 50,
-		default = 0,
-		sub = true,
-		visible = false,
-		suffix = 'studs/s'
-	})
-
-	cFrameIncrease = testFly:slider('Increase CFrame', {
-		min = -10,
-		max = 10,
-		decimal = 10,
-		default = 0,
-		sub = true,
-		visible = false,
-		suffix = 'studs'
-	})
-
-	verticalClipVelocity = testFly:slider('Clip Velocity', {
-		min = -150,
-		max = 150,
-		default = 120,
-		sub = true,
-		visible = false,
-		suffix = 'studs/s'
-	})
-
-	verticalClipIncrement = testFly:slider('Clip Increment', {
-		min = -50,
-		max = 50,
-		default = 0,
-		sub = true,
-		visible = false,
-		suffix = 'studs/s'
-	})
-
-	verticalClipWait = testFly:slider('Clip Wait', {
-		min = 0.01,
-		max = 2,
-		decimal = 100,
-		default = 0.17,
-		sub = true,
-		visible = false,
-		suffix = 's'
-	})
-
-	verticalClipLoops = testFly:slider('Clip Loop Count', {
-		min = 1,
-		max = 20,
-		default = 8,
-		sub = true,
-		visible = false
-	})
-
-	verticalClipMaxY = testFly:slider('Max Y', {
-		min = -500,
-		max = 190,
-		decimal = 10,
-		default = 180,
-		sub = true,
-		visible = false,
-		suffix = 'studs',
-		about = 'Exact absolute world-space Y to clip to after the velocity sequence'
-	})
-
-	jumpDuration = testFly:slider('Jump Duration', {
-		min = 0.3,
-		max = 3,
-		decimal = 100,
-		default = 1.2,
-		sub = true,
-		visible = false,
-		suffix = 's',
-		about = 'Time the Jump rise takes to reach its apex (for an aimed arc, the latest it may peak)'
-	})
-
-	jumpHeightAbove = testFly:slider('Jump Height Above Blocks', {
-		min = 0,
-		max = 200,
-		default = 125,
-		sub = true,
-		visible = false,
-		suffix = 'studs',
-		about = 'Max Y before damage: the highest map block top plus this many studs'
-	})
-
-	jumpMargin = testFly:slider('Jump Margin', {
-		min = 0,
-		max = 30,
-		decimal = 10,
-		default = 5,
-		sub = true,
-		visible = false,
-		suffix = 'studs',
-		about = 'How far below Max Y the Jump apex stops'
-	})
-
-	wallCheck = testFly:toggle('Wall Check', {
-		default = true
-	})
-
-	popBalloons = testFly:toggle('Pop Balloons', {
-		default = true
-	})
-
-	notifications = testFly:toggle('Notifications', {
-		about = 'Reports takeoff/landing flight stats and keeps Once modes enabled until landing'
-	})
-
-	store.TestFlyJump = {
-		AutoWinOwned = false,
-		Target = nil,
-		Clearance = nil,
-		ApexY = function()
-			local top = getHighestMapBlockTop()
-			return top and top + jumpHeightAbove.value - jumpMargin.value or nil
-		end,
-		CachedApexY = function()
-			if not jumpCeilingCurrent(bedwars.BlockController:getStore()) then
-				return nil
-			end
-			return jumpCeiling.Top + jumpHeightAbove.value - jumpMargin.value
-		end,
-		Duration = function()
-			return math.max(jumpDuration.value, 0.05)
-		end
-	}
-
-	ModeContext.Options = {
-		Mode = modeDropdown,
-		Speed = amount,
-		VerticalSpeed = verticalValue,
-		Velocity = velocityBounceValue,
-		CFrame = cFrameBounceValue,
-		Repeat = bounceRepeat,
-		Wait = bounceWait,
-		IncreaseVelocity = velocityIncrease,
-		IncreaseCFrame = cFrameIncrease,
-		ClipVelocity = verticalClipVelocity,
-		ClipIncrement = verticalClipIncrement,
-		ClipWait = verticalClipWait,
-		ClipLoopCount = verticalClipLoops,
-		MaxY = verticalClipMaxY,
-		JumpDuration = jumpDuration,
-		JumpHeightAbove = jumpHeightAbove,
-		JumpMargin = jumpMargin,
-		WallCheck = wallCheck,
-		PopBalloons = popBalloons,
-		Notifications = notifications
-	}
-
-	updateModeVisibility(modeDropdown.value)
-end)	
 --[[ HitBoxes
 Makes other players easier to hit. Sword mode widens the swing's region check to Expand; Player mode
 welds a larger invisible part (3 x 6 x 3 plus Expand / 5) to each player's root. With
@@ -16823,18 +16007,28 @@ end)
 Stops you walking off ledges: with no ground below the next step, the move vector of PlayerModule's
 controls is bent back onto the block under you. TargetStrafe and AutoWin wrap the same moveFunction,
 so turning off puts the previous one back only while this hook is still on top; otherwise it stays
-in the chain as a pass-through. ]]
+in the chain as a pass-through. With Auto Disable, reaching the end of the ground while Fly or Scaffold is on turns
+it off; over the void from the start it stays on for the next block. High up it looks down as far as the last
+ground was, so flying over your base does not count as its end. It comes back on once both are off, unless you
+switched it on yourself in between (backOn). ]]
 run(function()
 	if exec.skip('SafeWalk') then return end
 	local safeWalk
+	local autoDisable
 	local rayCheck = RaycastParams.new()
 	rayCheck.RespectCanCollide = true
-	local module, current
+	local module, current, backOn
+
+	local function leaving()
+		local fly, scaffold = slinky.modules.Fly, slinky.modules.Scaffold
+		return fly and fly.enabled or scaffold and scaffold.enabled or false
+	end
 
 	safeWalk = world:module('SafeWalk', {
 		tab = 'Move',
 		toggled = function(on)
 			if on then
+				backOn = nil
 				if not module then
 					local suc = pcall(function()
 						module = require(lplr.PlayerScripts.PlayerModule).controls
@@ -16852,7 +16046,28 @@ run(function()
 						local root = entitylib.character.RootPart
 						local movedir = root.Position + vec
 						local ray = workspace:Raycast(movedir, Vector3.new(0, -15, 0), rayCheck)
-						if not ray then
+						if ray then
+							state.Ground = ray.Position.Y
+						elseif autoDisable.enabled and leaving() then
+							local down = state.Ground and math.max(root.Position.Y - state.Ground, 0) + 15
+							if down and vec.Magnitude > 0 and not workspace:Raycast(movedir, Vector3.new(0, -down, 0), rayCheck) then
+								state.Active = false
+								task.defer(function()
+									if current ~= state or not safeWalk.enabled then return end
+									safeWalk:flip()
+									backOn = state
+									repeat
+										task.wait()
+									until backOn ~= state or slinky.loaded == nil or not leaving()
+									if backOn == state and slinky.loaded ~= nil then
+										backOn = nil
+										if not safeWalk.enabled then
+											safeWalk:flip()
+										end
+									end
+								end)
+							end
+						else
 							local check = workspace:Blockcast(root.CFrame, Vector3.new(3, 1, 3), Vector3.new(0, -(entitylib.character.HipHeight + 1), 0), rayCheck)
 							if check then
 								vec = (check.Instance:GetClosestPointOnSurface(movedir) - root.Position) * Vector3.new(1, 0, 1)
@@ -16874,6 +16089,9 @@ run(function()
 			end
 		end,
 		about = 'Prevents you from walking off ledges.'
+	})
+	autoDisable = safeWalk:toggle('Auto Disable', {
+		about = 'Turns Safe Walk off when you reach an edge with Fly or Scaffold on, and back on after.'
 	})
 end)
 
@@ -16910,8 +16128,8 @@ run(function()
 end)
 	
 --[[ Speed
-Tops your walk speed up to Speed each physics step, except while climbing or while Fly, TestFly or
-LongJump is on. Blatant spends getSpeed(), which includes DamageBoost's boost, so a boosting hit
+Tops your walk speed up to Speed each physics step, except while climbing, while Fly is on
+or during a LongJump (on, and store.LongJumpDone not set: it can stay on after the jump). Blatant spends getSpeed(), which includes DamageBoost's boost, so a boosting hit
 also carries you further; Legit uses rawGetSpeed, the speed the server thinks you have.
 
 Pause on Lagback asks the executor's own isnetworkowner (the file's local one answers true on most
@@ -16995,7 +16213,7 @@ run(function()
 				kitLaunch.watch(speed)
 				speed:clean(runService.PreSimulation:Connect(function(dt)
 					bedwars.StatefulEntityKnockbackController.lastImpulseTime = on and math.huge or time()
-						if entitylib.isAlive and not fly.enabled and not testFly.enabled and not (slinky.modules.LongJump and slinky.modules.LongJump.enabled) and ownsCharacter(entitylib.character.RootPart) then
+						if entitylib.isAlive and not fly.enabled and not (slinky.modules.LongJump and slinky.modules.LongJump.enabled and not store.LongJumpDone) and ownsCharacter(entitylib.character.RootPart) then
 						local char = entitylib.character
 						local hum = char.Humanoid
 						local state = hum:GetState()
@@ -19834,8 +19052,10 @@ The game only rarely resets transparency, so the values are applied again every 
 each frame. On disable a part goes back to the game's value only while it still holds the last
 write; for a part held hidden that value goes into the record store.outfitHidden gives, to be put
 back when it is let go. Body parts used to be forced to 0 on disable, which showed parts the game
-hides. The values recorded for one character are dropped when you respawn as another, so the dead
-ones are not kept. The restore is registered on every enable because the module's cleanup list is
+hides. Frozen by the Winter Crown you stand in a shell of Glass, and Roblox draws nothing see-through behind
+Glass: the body was gone, the cape's picture too, and a black box was left. clearIce gives your own shell
+another material, the game only ever writes its transparency. The values recorded for one character are
+dropped when you respawn as another, so the dead ones are not kept. The restore is registered on every enable because the module's cleanup list is
 emptied on each disable. A profile saved with the old Hide Armor toggle on and no armor sliders yet
 loads with all three at 1. ]]
 run(function()
@@ -19857,6 +19077,7 @@ run(function()
 		'RightUpperLeg', 'RightLowerLeg', 'RightFoot'
 	}
 	local pieces = {'Helmet', 'Chestplate', 'Boots'}
+	local ICE_FOLDER, ICE_SHELL, ICE_NEAR = 'WinterCrownWorld', 'WinterCrownBrittleShell', 2
 
 	local function getCharacter()
 		return entitylib.isAlive and entitylib.character.Character or nil
@@ -19900,6 +19121,21 @@ run(function()
 		return nil
 	end
 
+	local function clearIce(root)
+		local folder = root and workspace:FindFirstChild(ICE_FOLDER)
+		if not folder then return end
+		for _, shell in folder:GetChildren() do
+			if shell.Name == ICE_SHELL and shell:IsA('Model')
+				and (shell:GetBoundingBox().Position - root.Position).Magnitude < ICE_NEAR then
+				for _, part in shell:GetDescendants() do
+					if part:IsA('BasePart') and part.Material == Enum.Material.Glass then
+						part.Material = Enum.Material.SmoothPlastic
+					end
+				end
+			end
+		end
+	end
+
 	local function setTransparency()
 		if not transparency.enabled then return end
 		local character = getCharacter()
@@ -19909,6 +19145,7 @@ run(function()
 			table.clear(written)
 			lastCharacter = character
 		end
+		clearIce(character.PrimaryPart)
 
 		for _, partName in parts do
 			local part = character:FindFirstChild(partName)

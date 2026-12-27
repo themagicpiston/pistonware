@@ -2796,7 +2796,10 @@ Boosts your jump to the height set: by velocity, by impulse, or by moving the ro
 (CFrame over frames, Instant in one go). With Auto Disable it boosts once and turns off; otherwise
 every jump while Space or the touch jump button is held. The touch jump button sets no key, so
 Humanoid.Jump stands in for it. The step modes do nothing without gravity, and stop at 600 steps in
-case gravity drops to 0 mid-jump (normal gravity needs under 50). ]]
+case gravity drops to 0 mid-jump (normal gravity needs under 50).
+
+The humanoid's own jump (45 studs/s) comes with the next physics step, so Impulse waits for it and gives
+only what is missing: given at once, the two added up to 145 for 100. ]]
 run(function()
 	local highJump
 	local mode
@@ -2814,7 +2817,11 @@ run(function()
 				root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, amount.value, root.AssemblyLinearVelocity.Z)
 			elseif mode.value == 'Impulse' then
 				entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-				task.delay(0, function()
+				task.spawn(function()
+					for _ = 1, 3 do
+						runService.PostSimulation:Wait()
+						if root.AssemblyLinearVelocity.Y > 1 then break end
+					end
 					root:ApplyImpulse(Vector3.new(0, amount.value - root.AssemblyLinearVelocity.Y, 0) * root.AssemblyMass)
 				end)
 			else
@@ -2864,7 +2871,7 @@ run(function()
 	amount = highJump:slider('Velocity', {
 		min = 1,
 		max = 150,
-		default = 50,
+		default = 100,
 		suffix = 'studs/s'
 	})
 	autoDisable = highJump:toggle('Auto Disable', {
@@ -8014,7 +8021,8 @@ Signal fires the prompt itself after the shortened hold, Property lowers HoldDur
 prompt is shown. Everything is put back when turned off. Range writes run at the raised identity.
 Every instance added to the workspace passes through updatePrompt, so anything that is not a prompt
 is turned away before the raise, which costs a closure and two protected calls; a full sweep raises
-the identity once, with each prompt still failing on its own. ]]
+the identity once, with each prompt still failing on its own. originalRanges and originalHolds, by
+prompt, tell other modules what the game had set. ]]
 run(function()
 	local promptChanger
 	local mode
@@ -8123,6 +8131,7 @@ run(function()
 		end,
 		about = 'Lets you use interact prompts from further away and faster.\nSet the reach, and the hold time as a percent of normal.'
 	})
+	promptChanger.originalRanges, promptChanger.originalHolds = originalRanges, modified
 	mode = promptChanger:dropdown('Mode', {
 		choices = {'Signal', 'Property'},
 		about = 'Signal - Fires the prompt after the adjusted delay\nProperty - Sets the HoldDuration property',
@@ -8868,16 +8877,22 @@ end)
 Keeps you from walking off ledges. It wraps the PlayerModule controls' moveFunction and, when
 nothing is under the next step, pulls the move toward the closest point of the block you stand on.
 On off the hook is put back only while it is still the top one, as in TargetStrafe, so a hook
-installed after it stays. ]]
+installed after it stays. With Auto Disable, reaching the end of the ground while Fly is on turns it
+off; over the void from the start it stays on for the next block. High up it looks down as far as the last
+ground was, so flying over your base does not count as its end. It comes back on once Fly is off, unless you
+switched it on yourself in between (backOn). ]]
 run(function()
 	local rayCheck = RaycastParams.new()
 	rayCheck.RespectCanCollide = true
-	local module, current
+	local safeWalk
+	local autoDisable
+	local module, current, backOn
 
-	world:module('SafeWalk', {
+	safeWalk = world:module('SafeWalk', {
 		tab = 'Move',
 		toggled = function(on)
 			if on then
+				backOn = nil
 				if not module then
 					local suc = pcall(function()
 						module = require(lplr.PlayerScripts.PlayerModule).controls
@@ -8898,7 +8913,29 @@ run(function()
 						local root = entitylib.character.RootPart
 						local movedir = root.Position + vec
 						local ray = workspace:Raycast(movedir, Vector3.new(0, -15, 0), rayCheck)
-						if not ray then
+						local fly = slinky.modules.Fly
+						if ray then
+							state.Ground = ray.Position.Y
+						elseif autoDisable.enabled and fly and fly.enabled then
+							local down = state.Ground and math.max(root.Position.Y - state.Ground, 0) + 15
+							if down and vec.Magnitude > 0 and not workspace:Raycast(movedir, Vector3.new(0, -down, 0), rayCheck) then
+								state.Active = false
+								task.defer(function()
+									if current ~= state or not safeWalk.enabled then return end
+									safeWalk:flip()
+									backOn = state
+									repeat
+										task.wait()
+									until backOn ~= state or not fly.enabled or slinky.loaded == nil
+									if backOn == state and slinky.loaded ~= nil then
+										backOn = nil
+										if not safeWalk.enabled then
+											safeWalk:flip()
+										end
+									end
+								end)
+							end
+						else
 							local check = workspace:Blockcast(root.CFrame, Vector3.new(3, 1, 3), Vector3.new(0, -(entitylib.character.HipHeight + 1), 0), rayCheck)
 							if check then
 								vec = (check.Instance:GetClosestPointOnSurface(movedir) - root.Position) * Vector3.new(1, 0, 1)
@@ -8920,6 +8957,9 @@ run(function()
 			end
 		end,
 		about = 'Prevents you from walking off ledges.'
+	})
+	autoDisable = safeWalk:toggle('Auto Disable', {
+		about = 'Turns Safe Walk off when you reach an edge with Fly on, and back on after you stop flying.'
 	})
 end)
 	
