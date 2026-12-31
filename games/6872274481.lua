@@ -7140,7 +7140,11 @@ function knitless.buildStore(ctx)
 		if type(action) ~= 'table' then return end
 		local kind = action.type
 		local ok, err = pcall(function()
-			if kind == 'InventorySelectHotbarSlot' then
+			if kind == 'SettingsUpdateSome' and type(action.settings) == 'table' then
+				for key, value in action.settings do
+					patch('Settings', key, value)
+				end
+			elseif kind == 'InventorySelectHotbarSlot' then
 				selectHotbarSlot(action.slot)
 			elseif kind == 'InventorySetArmorItem' then
 				setArmorItem(action)
@@ -9519,9 +9523,9 @@ end
 stand-ins. The game caches the perspective every render step; here it is worked out when asked. The
 viewmodel's isVisible and playAnimation are plain fields because Killaura swaps isVisible out for
 one call and puts back what rawget gave it; setHeldItem and the crosshair belong to the game's
-controller. The game redraws the held item from its own store, so handleStore does nothing. setFOV
-writes the camera's field of view the way the game's does, ten less in third person; the game's
-controller sets it again on its own events (perspective, settings) and that is not undone. ]]
+controller. The game redraws the held item from its own store, so handleStore does nothing.
+The FOV module overrides the camera only. Settings retains the current game preference, including
+changes made while the override is active. Sprint scales the chosen value once. ]]
 function knitless.ctrlCamera(h)
 	local workspace = h.workspace
 
@@ -9554,31 +9558,115 @@ function knitless.ctrlCamera(h)
 		handleStore = function() end
 	})
 
+	local RUN_FOV_MULT = 1.1
+	local fov = {Name = 'FovController', fovMultiplier = 1}
+	-- Every value the setting had in this server: the game itself keeps using the one it joined with.
+	local settingsSeen = {}
 	local function settingsFov()
 		local state = knitless.ctrlState(h)
 		local settings = state and state.Settings
-		local camera = workspace.CurrentCamera
-		return settings and tonumber(settings.fov) or (camera and camera.FieldOfView) or 80
+		local value = settings and tonumber(settings.fov) or 80
+		settingsSeen[value] = true
+		return value
 	end
-	local fov = {Name = 'FovController', fovMultiplier = 1}
+	local function perspectiveFov(value)
+		return knitless.ctrlPerspective(h) == 0 and value or value - 10
+	end
 	function fov:getBaseFOV()
-		local base = settingsFov()
-		return knitless.ctrlPerspective(h) == 0 and base or base - 10
+		return perspectiveFov(self.override or settingsFov())
 	end
 	fov.fov = fov:getBaseFOV()
 	function fov:getFOV()
-		return self.fov
+		return self.override or self.fov
+	end
+
+	local tween, lastTarget
+	local function cancelTween()
+		if tween then
+			tween:Cancel()
+			tween = nil
+		end
+	end
+	local function localSprint()
+		local sprint = h.ctx.controllers.SprintController
+		return sprint and sprint.sprinting
+	end
+	local function running()
+		return localSprint() or h.lplr:GetAttribute('Sprinting') == true
+	end
+	local function close(a, b)
+		return b ~= nil and math.abs(a - b) < 0.05
+	end
+	local function nativeValue(value)
+		settingsFov()
+		for setting in settingsSeen do
+			local base = perspectiveFov(setting)
+			if close(value, base) or close(value, math.min(120, base * RUN_FOV_MULT)) then return true end
+		end
+		return false
+	end
+	function fov:refresh(animate, force, value)
+		local camera = workspace.CurrentCamera
+		self.fov = perspectiveFov(self.override or value or settingsFov()) * self.fovMultiplier
+		if not camera then return end
+		local target = math.min(120, running() and self:getFOV() * RUN_FOV_MULT or self.fov)
+		local current = camera.FieldOfView
+		local playing = tween and tween.PlaybackState == Enum.PlaybackState.Playing
+		-- Leave scopes and other temporary camera effects alone.
+		if not (force or playing or close(current, lastTarget) or nativeValue(current)) then return end
+		cancelTween()
+		lastTarget = target
+		if close(current, target) then return end
+		if animate then
+			tween = h.tweenService:Create(camera, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {FieldOfView = target})
+			tween:Play()
+		else
+			camera.FieldOfView = target
+		end
 	end
 	function fov:setFOV(value)
-		value = tonumber(value) or settingsFov()
-		if knitless.ctrlPerspective(h) ~= 0 then
-			value -= 10
-		end
-		self.fov = value * self.fovMultiplier
+		self:refresh(false, true, tonumber(value))
+	end
+	function fov:setOverride(value)
+		self.override = value
+		self:refresh(false, true)
+	end
+
+	-- Recheck only after native camera writes settle. A sprint tween produces several
+	-- property changes and must be allowed to finish before reconciling its endpoint.
+	local cameraConn, pending
+	local function disconnectCamera()
+		if cameraConn then cameraConn:Disconnect() end
+		if pending then task.cancel(pending) end
+		cameraConn, pending = nil, nil
+		cancelTween()
+	end
+	local function watchCamera()
+		disconnectCamera()
 		local camera = workspace.CurrentCamera
-		if camera then
-			camera.FieldOfView = self.fov
-		end
+		if not camera then return end
+		cameraConn = camera:GetPropertyChangedSignal('FieldOfView'):Connect(function()
+			if pending or not (fov.override or localSprint()) or close(camera.FieldOfView, lastTarget) then return end
+			if tween and tween.PlaybackState == Enum.PlaybackState.Playing then return end
+			pending = task.delay(0.12, function()
+				pending = nil
+				if (fov.override or localSprint()) and camera == workspace.CurrentCamera and nativeValue(camera.FieldOfView) then
+					fov:refresh(false, false)
+				end
+			end)
+		end)
+		if fov.override or localSprint() then fov:refresh(false, true) end
+	end
+	h.ctx.clean(disconnectCamera)
+	h.ctx.clean(workspace:GetPropertyChangedSignal('CurrentCamera'):Connect(watchCamera))
+	watchCamera()
+	local store = h.ctx.store
+	if store and store.changed then
+		h.ctx.clean(store.changed:connect(function(new, old)
+			if new.Settings ~= old.Settings and new.Settings.fov ~= old.Settings.fov then
+				fov:refresh(false, not fov.override)
+			end
+		end))
 	end
 	knitless.ctrlPut(h, 'FovController', fov)
 end
@@ -9591,20 +9679,22 @@ sets it back each time the game writes walk speed; a sprint the game blocks thro
 modifiers is not seen.
 
 Modifiers reduce as the game's do: percents add up, a zero multiplier stops you, a constant one
-wins, and any blockSprint ends the sprint. getModifiers adds one entry for the game's multiplier;
+wins, and any blockSprint ends the sprint. The percents are the game's (MathExtras): 1.4 is +0.4, but 0.5
+is -1, and the game's own multiplier goes into the same sum. A script started while a boost is on finds it
+in the WalkSpeed that is already there. getModifiers adds one entry for the game's multiplier;
 with Speed on, Zephyr's boost (zephyrConstant, from the WindWalkerController stand-in) is reported
 as the constantSpeedMultiplier Knit executors turn it into, and taken out of that multiplier. They
 are cleared on respawn, as the game's are.
 
-The field of view tweens wider once on each change of this sprint state, as the game's
-startSprinting does, only from the base or a widening of it (a scope is left alone), and goes back
-only over this file's widening still on screen. Nothing answers a field of view change: tweening on
-each one fought the game's own tweens. The widening goes back on after the game's own sprint ends
-(deferred, after its tween) and after a perspective switch. ]]
+The camera controller handles the FOV tween on sprint changes and reapplies the selected value
+after the game changes perspective. ]]
 function knitless.ctrlSprint(h)
-	local WALK, RUN, FOV_MULT = 14, 20, 1.1
+	local WALK, RUN = 14, 20
+	-- Roblox's own WalkSpeed, there until the game writes one.
+	local UNSET = 16
 	local lplr, workspace = h.lplr, h.workspace
-	local state = {humanoid = nil, gameMultiplier = 1, own = 1, written = nil}
+	-- percent, stopped and constant are what the modifiers added here come to.
+	local state = {humanoid = nil, gameMultiplier = 1, percent = 0, stopped = false, constant = nil, written = nil}
 	local inferred, zephyrEntry = {}, {}
 	local sprint = {
 		Name = 'SprintController',
@@ -9620,41 +9710,31 @@ function knitless.ctrlSprint(h)
 		return lplr:GetAttribute('Sprinting') == true
 	end
 
+	local function percentOf(multiplier)
+		return multiplier >= 1 and multiplier - 1 or 1 - 1 / multiplier
+	end
+
+	local function total()
+		if state.constant then return state.constant end
+		if state.stopped or state.gameMultiplier <= 0 then return 0 end
+		local percent = percentOf(state.gameMultiplier) + state.percent
+		return percent >= 0 and percent + 1 or 1 / (1 - percent)
+	end
+
 	local function apply()
 		local humanoid = state.humanoid
 		if not (humanoid and humanoid.Parent) then return end
 		local base = (sprint.sprinting or gameRunning()) and RUN or WALK
-		local target = base * state.gameMultiplier * state.own
+		local target = base * total()
 		if math.abs(humanoid.WalkSpeed - target) > 0.01 then
 			state.written = target
 			humanoid.WalkSpeed = target
 		end
 	end
 
-	local fovTween, fovBase
-	local function widenFov()
-		local camera = workspace.CurrentCamera
+	local function updateFov(animate)
 		local controller = h.ctx.controllers.FovController
-		if not (camera and controller) then return end
-		pcall(function()
-			local base = controller:getBaseFOV()
-			local fov = camera.FieldOfView
-			if fov < base - 1 or fov > base * FOV_MULT + 1 then return end
-			fovBase = base
-			fovTween = h.tweenService:Create(camera, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {FieldOfView = base * FOV_MULT})
-			fovTween:Play()
-		end)
-	end
-	local function restoreFov()
-		local camera = workspace.CurrentCamera
-		local base, tween = fovBase, fovTween
-		fovBase, fovTween = nil, nil
-		if not (camera and base) or gameRunning() then return end
-		pcall(function()
-			local playing = tween ~= nil and tween.PlaybackState == Enum.PlaybackState.Playing
-			if not playing and math.abs(camera.FieldOfView - base * FOV_MULT) > 0.05 then return end
-			h.tweenService:Create(camera, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {FieldOfView = base}):Play()
-		end)
+		if controller and controller.refresh then controller:refresh(animate, false) end
 	end
 
 	function modifier:updateModifiers()
@@ -9665,7 +9745,7 @@ function knitless.ctrlSprint(h)
 				if multiplier == 0 then
 					stopped = true
 				else
-					percent += multiplier - 1
+					percent += percentOf(multiplier)
 				end
 			end
 			if entry.blockSprint then
@@ -9675,9 +9755,9 @@ function knitless.ctrlSprint(h)
 				constant = entry.constantSpeedMultiplier
 			end
 		end
-		state.own = constant or (if stopped then 0 else math.max(1 + percent, 0))
+		state.percent, state.stopped, state.constant = percent, stopped, constant
 		sprint.blockSprint = blocked
-		sprint.moveSpeedMultiplier = state.gameMultiplier * state.own
+		sprint.moveSpeedMultiplier = total()
 		if blocked then
 			sprint:stopSprinting(false)
 		elseif sprint.attemptingSprint and not sprint.sprinting then
@@ -9745,7 +9825,7 @@ function knitless.ctrlSprint(h)
 		self.attemptingSprint = true
 		apply()
 		if not was then
-			widenFov()
+			updateFov(true)
 		end
 		return nil
 	end
@@ -9757,13 +9837,16 @@ function knitless.ctrlSprint(h)
 			self.attemptingSprint = false
 		end
 		apply()
-		restoreFov()
+		updateFov(true)
 		return nil
 	end
 
 	knitless.ctrlOnCharacter(h, function(_, humanoid)
+		local already, base = humanoid.WalkSpeed, gameRunning() and RUN or WALK
 		state.humanoid = humanoid
-		state.gameMultiplier = 1
+		-- RUN without the game sprinting is left from a script before this one.
+		local nobodys = base == WALK and (math.abs(already - UNSET) < 0.01 or math.abs(already - RUN) < 0.01)
+		state.gameMultiplier = nobodys and 1 or already / base
 		state.written = nil
 		modifier:clear()
 		return {humanoid:GetPropertyChangedSignal('WalkSpeed'):Connect(function()
@@ -9771,32 +9854,27 @@ function knitless.ctrlSprint(h)
 			if state.written and math.abs(speed - state.written) < 0.01 then return end
 			state.written = nil
 			state.gameMultiplier = speed / (gameRunning() and RUN or WALK)
-			sprint.moveSpeedMultiplier = state.gameMultiplier * state.own
+			sprint.moveSpeedMultiplier = total()
 			task.defer(apply)
 		end)}
 	end)
 
-	local lastPerspective
+	local lastPerspective = knitless.ctrlPerspective(h)
 	h.ctx.clean(lplr:GetAttributeChangedSignal('Sprinting'):Connect(function()
-		if gameRunning() or not sprint.sprinting then return end
-		task.defer(function()
-			if sprint.sprinting and not gameRunning() then
-				widenFov()
-			end
-		end)
+		local controller = h.ctx.controllers.FovController
+		if sprint.sprinting or (controller and controller.override) then
+			task.defer(updateFov, true)
+		end
 	end))
 	h.ctx.clean(h.ctx.services.RunService.Heartbeat:Connect(function()
-		if not sprint.sprinting or gameRunning() then
-			lastPerspective = nil
-			return
-		end
+		local controller = h.ctx.controllers.FovController
+		if not sprint.sprinting and not (controller and controller.override) then return end
 		local now = knitless.ctrlPerspective(h)
-		if lastPerspective ~= nil and now ~= lastPerspective then
-			widenFov()
+		if now ~= lastPerspective then
+			lastPerspective = now
+			updateFov(false)
 		end
-		lastPerspective = now
 	end))
-
 	knitless.ctrlPut(h, 'SprintController', sprint)
 end
 
@@ -10842,6 +10920,11 @@ function knitless.ctrlAbility(h)
 		return type(meta) == 'table' and meta or nil
 	end
 
+	-- Yuzi starts with four two-point charges before the first progress update.
+	local dashMeta = metaOf('dash')
+	local dash = dashMeta and dashMeta.usableProgress
+	ability.abilityProgressValues.dash = type(dash) == 'table' and tonumber(dash.initialProgress) or 8
+
 	local function rebuild()
 		local kits = {}
 		local list = lplr:GetAttribute('PlayingAsKits')
@@ -10893,7 +10976,62 @@ function knitless.ctrlAbility(h)
 		return self.enabledAbilities
 	end
 
+	-- Integrate only the recharge sources the game has registered. A server
+	-- correction replaces the running value and restarts the clock.
+	local rates, rate, last = {}, 0, os.clock()
+	local bar, nextSearch, updated = nil, 0, -math.huge
+	local function advance()
+		local now = os.clock()
+		if rate ~= 0 then
+			ability.abilityProgressValues.dash = math.clamp(ability.abilityProgressValues.dash + (now - last) * rate, 0, 8)
+		end
+		last = now
+	end
+	local function setRate(key, value)
+		if key == nil then return end
+		advance()
+		rate = rate - (rates[key] or 0) + (value or 0)
+		rates[key] = value
+	end
+	knitless.ctrlListenFolder(h, GAME_CORE, 'registerAbilityProgressSource', function(id, value, key)
+		if id == 'dash' then setRate(key, tonumber(value)) end
+	end)
+	knitless.ctrlListenFolder(h, GAME_CORE, 'unregisterAbilityProgressSource', function(id, key)
+		if id == 'dash' then setRate(key, nil) end
+	end)
+
+	-- A late attach can miss registration. Read only the matching dash fill.
+	local function displayedDash()
+		local now = os.clock()
+		if now - updated < 0.35 then return end
+		if not (bar and bar.Parent and bar:IsDescendantOf(lplr)) then
+			if now < nextSearch then return end
+			nextSearch, bar = now + 1, nil
+			local gui = lplr:FindFirstChildOfClass('PlayerGui')
+			if not gui then return end
+			for _, gradient in gui:GetDescendants() do
+				if gradient:IsA('UIGradient') and gradient.Parent and gradient.Parent:IsA('Frame') then
+					local points = gradient.Color.Keypoints
+					if #points == 2 and points[1].Value:ToHex():lower() == 'cee2ff' and points[2].Value:ToHex():lower() == 'c4e8ff' then
+						bar = gradient.Parent
+						break
+					end
+				end
+			end
+		end
+		if bar and bar.Visible and bar.Size.Y.Scale == 1 then
+			return math.clamp(bar.Size.X.Scale * 8, 0, 8)
+		end
+	end
+	ability.dashUses, ability.dashUpdates = 0, 0
 	function ability:getProgress(id)
+		if id == 'dash' then
+			advance()
+			if rate == 0 then
+				local visible = displayedDash()
+				if visible then return visible end
+			end
+		end
 		return self.abilityProgressValues[id]
 	end
 
@@ -10925,7 +11063,9 @@ function knitless.ctrlAbility(h)
 		if (cooldownUntil[id] or 0) > workspace:GetServerTimeNow() then return false end
 		local meta = metaOf(id)
 		local progress = meta and meta.usableProgress
-		if type(progress) == 'table' and (self.abilityProgressValues[id] or 0) < (progress.progressNeededPerUse or 0) then
+		local amount = self:getProgress(id) or 0
+		if id == 'dash' and amount < 2 then return false end
+		if type(progress) == 'table' and amount < (progress.progressNeededPerUse or 0) then
 			return false
 		end
 		return knitless.ctrlAlive(lplr.Character)
@@ -10950,11 +11090,17 @@ function knitless.ctrlAbility(h)
 	end)
 	knitless.ctrlListenFolder(h, GAME_CORE, 'abilityProgressUpdate', function(id, value)
 		if type(id) ~= 'string' then return end
+		if id == 'dash' then
+			last = os.clock()
+			updated = last
+			ability.dashUpdates += 1
+		end
 		ability.abilityProgressValues[id] = tonumber(value) or 0
 		observe(id)
 	end)
 	knitless.ctrlListenFolder(h, GAME_CORE, 'abilityUsed', function(character, id)
 		if character == lplr.Character then
+			if id == 'dash' then ability.dashUses += 1 end
 			observe(id)
 		end
 	end)
@@ -11057,8 +11203,12 @@ along the camera; the game's 0.1 s after equipping is not seen (enableTime stays
 swipe is not drawn. DragonSlayerController keeps dragonEmblems from UpdateDragonSlayerStacks for
 your own punches. GrimReaperController.soulsByPosition is the models the game's controller tags
 GrimSoul. SpiritAssassinController:useSpirit refuses while grounded or frosted, sends UseSpirit with
-the orb's secret and removes the orb 0.7 s later, as the game does; the speed boost the game adds on
-its side is not added. MapController reads the map bounds from Workspace.MapCFrames in block cells,
+the orb's secret and removes the orb 0.7 s later, as the game does. The game adds the speed boost in that
+same method, so for a soul taken here it is added here: from 0.7 s after the server's answer, for the
+balance file's 3 s, once however many souls (a later one makes it last longer, by the player's
+SpiritAssassinSpeedStart). SpiritSpeedBuffApplied on the character is shared with the game's own controller:
+a soul taken by key does not add a second boost, and when that controller clears it, because the server says
+that the boost is over or after a soul taken by key, the one added here ends too. MapController reads the map bounds from Workspace.MapCFrames in block cells,
 for the blocks slice and AutoTrap. The no-build regions come through Zap map data this file has no
 reader for, so isInDenyRegion says no and the server decides. ]]
 function knitless.ctrlKits(h, ability)
@@ -11141,6 +11291,34 @@ function knitless.ctrlKits(h, ability)
 		end
 	}))
 
+	local soulBoost
+	local function endSoulBoost()
+		local active, character = soulBoost, lplr.Character
+		soulBoost = nil
+		if active then
+			active.Destroy()
+		end
+		if character and character:GetAttribute('SpiritSpeedBuffApplied') then
+			character:SetAttribute('SpiritSpeedBuffApplied', false)
+		end
+	end
+	local function startSoulBoost(multiplier)
+		local character = lplr.Character
+		local sprint = h.ctx.controllers.SprintController
+		if not (character and sprint) or character:GetAttribute('SpiritSpeedBuffApplied') then return end
+		endSoulBoost()
+		soulBoost = sprint:getMovementStatusModifier():addModifier({moveSpeedMultiplier = multiplier})
+		character:SetAttribute('SpiritSpeedBuffApplied', true)
+	end
+	knitless.ctrlOnCharacter(h, function(character)
+		return {character:GetAttributeChangedSignal('SpiritSpeedBuffApplied'):Connect(function()
+			if soulBoost and not character:GetAttribute('SpiritSpeedBuffApplied') then
+				endSoulBoost()
+			end
+		end)}
+	end)
+	h.ctx.clean(endSoulBoost)
+
 	local spirit = {Name = 'SpiritAssassinController'}
 	function spirit:useSpirit(player, orb)
 		local character = player and player.Character
@@ -11151,9 +11329,19 @@ function knitless.ctrlKits(h, ability)
 		if not remote then return false end
 		local ok, used = pcall(remote.CallServer, remote, {secret = orb:GetAttribute('SpiritSecret')})
 		if ok and used then
+			local found, balance = pcall(h.ctx.data, 'BalanceFile')
+			balance = found and type(balance) == 'table' and balance.SpiritAssassinKit or {}
+			local started
 			task.delay(0.7, function()
+				startSoulBoost(tonumber(balance.SPIRIT_ASSASSIN_SPEED_MODIFIER) or 1.4)
 				if orb.Parent then
 					orb:Destroy()
+				end
+				started = player:GetAttribute('SpiritAssassinSpeedStart')
+			end)
+			task.delay((tonumber(balance.SPIRIT_ASSASSIN_SPEED_DURATION) or 3) + 0.7, function()
+				if player:GetAttribute('SpiritAssassinSpeedStart') == started then
+					endSoulBoost()
 				end
 			end)
 		end
@@ -11547,18 +11735,45 @@ for ConsumeItem alone and get both. Knitless this is what Client.Get hands back 
 the Knit path AutoConsume gets it from bedwars.getConsumeRemote, which passes via: the remotes
 client, Promise, log and settle to use.
 
-The game eats only the item in hand (ConsumeController is a HandKnitController). A consume goes with
-the item where it is first and, if the server refuses it while the hand stayed put, once more in
-hand (knitless.consumeOnce); once that has worked, every consume holds the item. A try with the item
-already in hand teaches nothing. One consume at a time, as the game's ClickHold allows; the busy
-mark is a deadline, so a thread that never comes back cannot hold the rest. An item refused both
-ways rests 5 s, twice as long for each refusal in a row, up to 30 s, so triggers that keep firing
-and AutoConsume's look once a second do not keep swapping the hand. A status item (a potion, a
-shield) waits via.settle (1 s on both paths) after it is eaten, until its status has come in; a heal
-that needs missing health does not. A drink not started or dropped sets no rest. An eaten item
-answers truthy: AutoConsume's speed potion tries again on a falsy answer. ]]
+The item goes in hand first: from the inventory the server refuses every one. How long it takes is the
+game's own number (knitless.consumeSeconds), so a change in an update is followed. ConsumeItem goes out
+when that time is over, as the game sends it, or with via.fast CONSUME_EARLY before: the server takes it
+up to 0.25 s before, whatever the item (measured 12-31), the rest is for packets that take longer. An
+item with a consumeCooldown it takes again CONSUME_AGAIN after that cooldown (0.81 s after the last for
+the orange's 0.5), any other at once. One refused is tried once more with CONSUME_LATE on top, and if
+that works, and no swap spoiled the first try, the next minute goes without via.fast.
+
+Knitless the number comes from games/bedwars-data.json, which an update leaves behind. So one refused
+with the hand still is tried a third time, CONSUME_STEP longer for each time that failed as well, and a
+time that works is kept for that item (knitless.consumeLearned).
+
+One consume at a time, as the game's ClickHold allows; the busy mark is a deadline, so a thread that
+never comes back cannot hold the rest. An item refused every time rests 5 s, twice as long for each
+refusal in a row, up to 30 s, so triggers that keep firing and AutoConsume's looks do not keep swapping
+the hand. A status item (a potion, a shield) waits via.settle (1 s on both paths) after it is eaten,
+until its status has come in; a heal that needs missing health does not. A drink not started or dropped
+sets no rest. An eaten item answers truthy: AutoConsume looks for the next thing to eat after one. ]]
+knitless.CONSUME_EARLY, knitless.CONSUME_LATE, knitless.CONSUME_AGAIN, knitless.CONSUME_STEP = 0.1, 0.1, 0.37, 0.5
+knitless.consumeLearned, knitless.consumeLonger = {}, {}
+
+-- How long the game takes to eat this: consumeTime, through the check its ConsumeController asks (a mode
+-- can change it). In a thread of its own, since it runs the game's listeners.
+function knitless.consumeSeconds(name, consumable)
+	local seconds = type(consumable) == 'table' and tonumber(consumable.consumeTime) or 0.8
+	task.spawn(function()
+		pcall(function()
+			local changed = bedwars.ClientSyncEvents.ConsumableConsumeTimeModifierCheck:fire(seconds).consumeTime
+			if type(changed) == 'number' and changed >= 0 and changed < 60 then seconds = changed end
+		end)
+	end)
+	return knitless.consumeLearned[name] or seconds
+end
+
 function knitless.consumeRemote(call, via)
-	via = via or {net = knitless.ctx.net, Promise = knitless.ctx.Promise, log = knitless.log, settle = 1}
+	via = via or {}
+	if not via.net then
+		via.net, via.Promise, via.log, via.settle = knitless.ctx.net, knitless.ctx.Promise, knitless.log, 1
+	end
 	knitless.consumeRefused = knitless.consumeRefused or setmetatable({}, {__mode = 'k'})
 	local function consume(args)
 		local item = type(args) == 'table' and args.item or nil
@@ -11568,26 +11783,31 @@ function knitless.consumeRemote(call, via)
 		end
 		local meta = bedwars.ItemMeta and bedwars.ItemMeta[item.Name]
 		local consumable = type(meta) == 'table' and meta.consumable or nil
-		local seconds = type(consumable) == 'table' and tonumber(consumable.consumeTime) or 0.8
-		local deadline = os.clock() + (seconds + 5) * 2
+		local seconds = knitless.consumeSeconds(item.Name, consumable)
+		local again = type(consumable) == 'table' and tonumber(consumable.consumeCooldown)
+		again = again and again + knitless.CONSUME_AGAIN or 0
+		local deadline = os.clock() + (seconds + 5) * 3
 		knitless.consumeBusy = deadline
 		local ok, result = pcall(function()
-			local held = knitless.consumeHold == true
-			local link = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-			local inHand = link ~= nil and link:IsA('ObjectValue') and link.Value == item
-			local answer, eaten, moved, busy = knitless.consumeOnce(call, args, item, seconds, held, via)
+			local early = via.fast and os.clock() >= (knitless.consumeLateUntil or 0)
+			local wait = early and math.max(seconds - knitless.CONSUME_EARLY, 0) or seconds
+			local answer, eaten, busy, moved = knitless.consumeOnce(call, args, item, wait, again, via)
 			if busy then return nil end
-			if not eaten and not held and item.Parent then
-				local still = moved == 0
-				via.log('ConsumeItem '..item.Name..(not still and ': not eaten, the hand moved; once more'
-					or inHand and ': not eaten in hand; once more'
-					or ': not eaten from the inventory; once more in hand'))
-				local busyAgain
-				answer, eaten, moved, busyAgain = knitless.consumeOnce(call, args, item, seconds, still, via)
-				if busyAgain then return nil end
-				if eaten and still and not inHand then
-					knitless.consumeHold = true
-					via.log('ConsumeItem: the server eats only what is in hand; every consume holds the item now')
+			if not eaten and item.Parent then
+				via.log('ConsumeItem '..item.Name..': not eaten; once more, a little longer')
+				local first = moved
+				answer, eaten, busy, moved = knitless.consumeOnce(call, args, item, seconds + knitless.CONSUME_LATE, again, via)
+				if busy then return nil end
+				if eaten and early and first == 0 then knitless.consumeLateUntil = os.clock() + 60 end
+			end
+			if not eaten and knitless.active and moved == 0 and item.Parent then
+				local longer = (knitless.consumeLonger[item.Name] or 0) + knitless.CONSUME_STEP
+				knitless.consumeLonger[item.Name] = longer < 3 and longer or nil
+				via.log(string.format('ConsumeItem %s: not eaten; once more, %.1f s longer', item.Name, longer))
+				answer, eaten, busy = knitless.consumeOnce(call, args, item, seconds + longer, again, via)
+				if busy then return nil end
+				if eaten then
+					knitless.consumeLearned[item.Name], knitless.consumeLonger[item.Name] = seconds + longer, nil
 				end
 			end
 			if eaten then
@@ -11671,7 +11891,10 @@ function knitless.holdHand(item, hard)
 	end
 	store.handLock = lock
 	local function release(drop)
-		if drop then lock.dropped = true end
+		if drop then
+			if lock.restore then lock.restore() end
+			lock.dropped = true
+		end
 		if not lock.ended then lock.ended = os.clock() end
 		if store.handLock == lock then store.handLock = nil end
 		if store.handRelease == release then store.handRelease = nil end
@@ -11685,50 +11908,76 @@ function knitless.holdHand(item, hard)
 	return release, lock
 end
 
---[[ One StartConsume and ConsumeItem for knitless.consumeRemote. Returns the server's answer, whether
-the item was eaten (a truthy answer, or the item gone or fewer within half a second of it), how
-often the hand moved between StartConsume and ConsumeItem, and true when the drink was not started
-because another action has the hand, or was dropped because its hold was let go from outside (a
-death, AutoConsume turned off). With hold, the item goes in hand first the way the game's equipItem
-puts it there (HandInvItem, then SetInvItem, whose reply is waited for), and the previous hand goes
-back after unless something else took the hand.
+--[[ One StartConsume and ConsumeItem, `wait` seconds apart and `again` after the last one of this
+item, for knitless.consumeRemote. Returns the
+server's answer, whether the item was eaten (a truthy answer, or none and the item gone or fewer
+within half a second), and true when it was not started because another action has the hand, or was
+dropped because its hold was let go from outside (a death, AutoConsume turned off), and how often the
+hand moved in between. The item goes in hand the way the game's equipItem puts it there (HandInvItem, then SetInvItem; StartConsume follows
+without waiting for the reply, since the server gets them in that order), and the previous hand goes
+back after unless something else took the hand. That swap has to be answered before the next item
+(knitless.handSends): with two on the way the server refused the item.
 
 The hand is held (knitless.holdHand) from before StartConsume until just after the reply: the server
 times a drink from StartConsume, and a swap in between (Killaura's sword, the aura's bow or raven)
 spoils it. Putting the item back after such a swap is one more swap, so a moved hand is only
-counted. A frame passes first, so a swap another module sent before the hold goes out ahead of
-StartConsume, and because AutoConsume can be called from inside the character's AttributeChanged.
-ConsumeItem goes a little past the item's time, as the game's own request does. The store's hand
-lags HandInvItem by a Heartbeat, so the previous hand is read from the link. ]]
-function knitless.consumeOnce(call, args, item, seconds, hold, via)
-	local link = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+counted, for the log. A frame passes first, so a swap another module sent before the hold goes out
+ahead of StartConsume, and because AutoConsume can be called from inside the character's
+AttributeChanged. The store's hand lags HandInvItem by a Heartbeat, so the previous hand is read from
+the link. ]]
+function knitless.consumeOnce(call, args, item, wait, again, via)
+	local character = lplr.Character
+	local link = character and character:FindFirstChild('HandInvItem')
 	if not (link and link:IsA('ObjectValue')) then link = nil end
 	local previous = if link then link.Value else store.hand and store.hand.tool
-	local swap = hold and link ~= nil and link.Value ~= item
-	local release, taken = knitless.holdHand(item, seconds + (swap and 1.2 or 0.7))
+	if not link and previous ~= item then return nil, false, true end
+	local swap = link ~= nil and link.Value ~= item
+	local release, taken = knitless.holdHand(item, math.max(wait, again) + (swap and 1.3 or 0.8))
 	if not release then
 		local key = tostring(taken)..'#'..tostring(genv.ItemOwnerToken)
 		if knitless.handBusyLogged ~= key then
 			knitless.handBusyLogged = key
 			via.log('ConsumeItem '..item.Name..': not started, the hand is busy ('..tostring(taken)..')')
 		end
-		return nil, false, 0, true
+		return nil, false, true
 	end
 	knitless.handBusyLogged = nil
 	local function hand(tool)
 		link.Value = tool
+		knitless.handSends = (knitless.handSends or 0) + 1
 		local fine, err = pcall(function()
 			bedwars.Client:Get(remotes.EquipItem):CallServer({hand = tool or false})
 		end)
+		knitless.handSends -= 1
 		if not fine then
 			via.log('ConsumeItem: SetInvItem failed: '..tostring(err))
 		end
 	end
+	local lostHand = function()
+		return taken.dropped or store.handLock ~= taken or (taken.owned and not taken.owned())
+			or character ~= lplr.Character or (link and not link.Parent)
+	end
+	local restoreHand = function()
+		if swap and not lostHand() and (link.Value == item or (link.Value == nil and not item.Parent)) then
+			local back = previous ~= item and previous and previous.Parent and previous or nil
+			if link.Value ~= back then
+				task.spawn(hand, back)
+			end
+		end
+	end
+	if swap then taken.restore = restoreHand end
 	local moved, watch = 0, nil
 	local ok, answer, eaten, dropped = pcall(function()
-		task.wait()
+		local stop = os.clock() + 0.5
+		repeat
+			task.wait()
+		until (knitless.handSends or 0) <= 0 or os.clock() > stop
+		if lostHand() or not item.Parent or (link and link.Value ~= previous) then
+			return nil, false, true
+		end
 		if swap then
-			hand(item)
+			task.spawn(hand, item)
+			if lostHand() or link.Value ~= item or not item.Parent then return nil, false, true end
 		end
 		if link then
 			local expect = link.Value
@@ -11740,13 +11989,15 @@ function knitless.consumeOnce(call, args, item, seconds, hold, via)
 		local started = pcall(function()
 			via.net:Get('StartConsume'):SendToServer({item = item})
 		end)
+		knitless.consumedAt = knitless.consumedAt or {}
 		if started then
-			task.wait(seconds + 0.1)
+			task.wait(math.max(wait, (knitless.consumedAt[item.Name] or 0) + again - os.clock()))
 		else
 			via.log('StartConsume could not be sent; ConsumeItem goes alone')
 		end
-		local dropping = taken.dropped == true
+		local dropping = lostHand() or (link and link.Value ~= item and item.Parent ~= nil)
 		local sent, reply, done = true, nil, false
+		local sentAt = os.clock()
 		if not dropping then
 			sent, reply = pcall(call.CallServer, call, args)
 		end
@@ -11758,20 +12009,16 @@ function knitless.consumeOnce(call, args, item, seconds, hold, via)
 		end
 		if not dropping then
 			done = sent and (reply and true or gone())
-			if sent and not done then
+			if sent and not done and reply == nil then
 				local stop = os.clock() + 0.5
 				repeat
 					task.wait()
 					done = gone()
 				until done or os.clock() > stop
 			end
+			if done then knitless.consumedAt[item.Name] = sentAt end
 		end
-		if swap and link.Parent and (link.Value == item or link.Value == nil) then
-			local back = previous ~= item and previous and previous.Parent and previous or nil
-			if link.Value ~= back then
-				task.spawn(hand, back)
-			end
-		end
+		restoreHand()
 		if not sent then error(reply, 0) end
 		return reply, done, dropping
 	end)
@@ -11781,14 +12028,15 @@ function knitless.consumeOnce(call, args, item, seconds, hold, via)
 		error(answer, 0)
 	end
 	if dropped then
+		release()
 		via.log('ConsumeItem '..item.Name..': dropped, the hand was let go mid-drink')
-		return nil, false, moved, true
+		return nil, false, true
 	end
 	via.log('ConsumeItem '..item.Name..(swap and ' (in hand)' or '')..': '..tostring(answer)
 		..(eaten and ', eaten' or ', not eaten')
 		..string.format('; hand held %.2f s', (taken.ended or os.clock()) - taken.since)
 		..(moved > 0 and ', the hand moved '..moved..'x during the drink' or ''))
-	return answer, eaten, moved
+	return answer, eaten, false, moved
 end
 
 --[[ SetInvItem during a jade slam, knitless with no namecall hook to hold it back (Xeno). The slam
@@ -12186,12 +12434,14 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	ConsumeController asks Client:Get for ConsumeItem when you eat, after its own StartConsume and
 	consumeTime, so Client.Get leaves it alone there and AutoConsume asks here instead: the real
 	remote, wrapped, with the game's remotes client and Promise. A status item eaten here settles
-	for a second before it is eaten again (via.settle), as knitless. ]]
-	bedwars.getConsumeRemote = function()
+	for a second before it is eaten again (via.settle), as knitless. It eats at the game's own pace,
+	with `fast` as fast as the server takes it. ]]
+	bedwars.getConsumeRemote = function(fast)
 		if knitless.active then
-			return client:Get(remotes.ConsumeItem)
+			return knitless.consumeRemote(oldGet(client, remotes.ConsumeItem), {fast = fast})
 		end
 		return knitless.consumeRemote(oldGet(client, remotes.ConsumeItem), {
+			fast = fast,
 			net = client,
 			Promise = bedwars.RuntimeLib.Promise,
 			settle = 1,
@@ -13122,14 +13372,25 @@ local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	-- made it. A swap logged here with no switchItem or EquipItem line just before it did
 	-- not come from a request this client sent.
 	if shared.PistonwareDeveloper then
+		local handConnection
+		local closed = false
+		slinky:clean(function()
+			closed = true
+			if handConnection then handConnection:Disconnect() end
+		end)
 		local function watchHand(char)
 			local handInv = char:WaitForChild('HandInvItem', 10)
+			if closed or char ~= lplr.Character then return end
+			if handConnection then
+				handConnection:Disconnect()
+				handConnection = nil
+			end
 			if not handInv then return end
-			slinky:clean(handInv:GetPropertyChangedSignal('Value'):Connect(function()
+			handConnection = handInv:GetPropertyChangedSignal('Value'):Connect(function()
 				local tool = handInv.Value
 				print(string.format('[pistonware equip] t=%.3f hand changed -> %s',
 					os.clock(), tool and tool.Name or 'nothing'))
-			end))
+			end)
 		end
 		if lplr.Character then task.spawn(watchHand, lplr.Character) end
 		slinky:clean(lplr.CharacterAdded:Connect(watchHand))
@@ -13747,6 +14008,7 @@ run(function()
 	local firstPersonOnly
 	local projectiles
 	local projectileRange
+	local ignoreShielder
 	local speedRoll, speedRollAt = 0, 0
 	local HOLD, NEARER = 1, 3
 	local held, heldAt = nil, 0
@@ -13869,6 +14131,11 @@ run(function()
 		return (ent.RootPart.Position - entitylib.character.RootPart.Position).Magnitude
 	end
 
+	-- An Infernal Shielder's raised shield sends projectiles back.
+	local function shieldUp(ent)
+		return typeof(ent.Character) == 'Instance' and ent.Character:GetAttribute('InfernalShieldRaised') == true
+	end
+
 	local function followKillaura(view)
 		local now = os.clock()
 		local target = store.KillauraTarget
@@ -13902,7 +14169,7 @@ run(function()
 			Cache = true,
 			Output = candidates
 		}) do
-			if not isFalconDecoy(ent) and inAngle(ent, view) then
+			if not isFalconDecoy(ent) and inAngle(ent, view) and not (range and ignoreShielder.enabled and shieldUp(ent)) then
 				local rank = mode == 'Closest' and 0 or priorityRank(ent, mode)
 				if ent == held then heldRank = rank end
 				if not best or rank < bestRank then
@@ -14043,6 +14310,9 @@ run(function()
 			if projectileRange then
 				projectileRange.row.Visible = callback
 			end
+			if ignoreShielder then
+				ignoreShielder.row.Visible = callback
+			end
 		end,
 		about = 'Also aims bows, crossbows and other launchers: ahead of a moving target\nand above it for the drop. With Click Aim, only while you are drawing.'
 	})
@@ -14053,6 +14323,11 @@ run(function()
 		sub = true,
 		visible = false,
 		suffix = 'studs'
+	})
+	ignoreShielder = aimAssist:toggle('Ignore Shielder', {
+		sub = true,
+		visible = false,
+		about = 'Does not aim your projectiles at an Infernal Shielder while their shield is up, since it sends them back.'
 	})
 end)
 	
@@ -15549,7 +15824,17 @@ gains along the launch in the WINDOW after one is the launch, KitExtender's extr
 impulse comes a moment after its method returns, so it is looked for in every step of it. It wears off the
 way it does by itself, measured 2026-12-23: 144 studs/s every second in the air, 180 on the ground, and
 running into something ends it. Only one of the three writes at a time, so a launch goes on when you
-switch from one to another. ]]
+switch from one to another.
+
+Davey's cannon asks the server first and pushes as its method returns, so it is noted after the call; without
+it Speed and Fly cancelled the whole launch (measured 2026-12-27). Its hook goes in once, before AutoDavey puts its
+own on top, and stays until the script unloads. A cannon also shoots up, and Fly writes the height: lift hands
+it what is left of that, less gravity, until Fly's own is more or something stops it.
+
+A module switched on in the middle of a launch takes over the speed you really have: with none of them writing
+since (idle), what is left is what you move at above your walking, for FLIGHT seconds after the launch. Without
+that, Fly switched on in the middle of a cannon shot cut it to a fraction of its speed (measured 2026-12-31), and one
+switched off and on again went on with the old speed. Your height is Fly's from then on. ]]
 local kitLaunch = {
 	METHODS = {
 		{controller = 'DaoController', method = 'dashForward', direction = 1},
@@ -15561,6 +15846,7 @@ local kitLaunch = {
 	OVER = 10,
 	AIR_BRAKE = 144,
 	GROUND_BRAKE = 180,
+	FLIGHT = 4,
 	written = Vector3.zero,
 	writtenAt = 0
 }
@@ -15576,7 +15862,47 @@ function kitLaunch.note(direction)
 	end
 end
 
+function kitLaunch.watchCannon()
+	if kitLaunch.cannonHook then return end
+	kitLaunch.cannonHook = fieldPatch.wrap(bedwars.CannonHandController, 'launchSelf', function(current)
+		return function(self, block, ...)
+			local result = current(self, block, ...)
+			local look = typeof(block) == 'Instance' and block:GetAttribute('LookVector')
+			if typeof(look) == 'Vector3' then
+				local flat, last = look * Vector3.new(1, 0, 1), kitLaunch.current
+				local way = flat.Magnitude > 0.01 and flat.Unit or Vector3.xAxis
+				local left = last and last.speed > 0 and math.max(last.way:Dot(way), 0) * last.speed or 0
+				kitLaunch.current = {way = way, at = os.clock(), speed = left, going = left > 0}
+				kitLaunch.rise = {at = os.clock(), speed = 0}
+			end
+			return result
+		end
+	end)
+end
+
+function kitLaunch.lift(root, own, dt)
+	local rise = kitLaunch.rise
+	if not rise then return own end
+	local moving = root.AssemblyLinearVelocity.Y
+	if not rise.going then
+		if os.clock() - rise.at >= kitLaunch.WINDOW then
+			kitLaunch.rise = nil
+		elseif moving - own > kitLaunch.GAIN then
+			rise.speed, rise.going = moving, true
+			return moving
+		end
+		return own
+	end
+	rise.speed -= workspace.Gravity * dt
+	if rise.speed <= math.max(own, 0) or moving < rise.speed * 0.3 then
+		kitLaunch.rise = nil
+		return own
+	end
+	return rise.speed
+end
+
 function kitLaunch.watch(module)
+	pcall(kitLaunch.watchCannon)
 	local hooks = {}
 	for _, entry in kitLaunch.METHODS do
 		table.insert(hooks, fieldPatch.wrap(bedwars[entry.controller], entry.method, function(current)
@@ -15598,9 +15924,17 @@ function kitLaunch.remaining(root, hum, walking, dt)
 	if not current then return Vector3.zero end
 	local now = os.clock()
 	local waiting = now - current.at < kitLaunch.WINDOW
+	local idle = now - kitLaunch.writtenAt >= 0.1
 	local moving = root.AssemblyLinearVelocity:Dot(current.way)
-	local before = (now - kitLaunch.writtenAt < 0.1 and kitLaunch.written or walking):Dot(current.way)
-	if waiting and moving - before > kitLaunch.GAIN then
+	local before = (idle and walking or kitLaunch.written):Dot(current.way)
+	if idle and not waiting then
+		current.speed = now - current.at < kitLaunch.FLIGHT and moving - before or 0
+		current.going = current.speed > kitLaunch.GAIN
+		if not current.going then
+			kitLaunch.current = nil
+			return Vector3.zero
+		end
+	elseif waiting and moving - before > kitLaunch.GAIN then
 		current.speed += moving - before
 		current.going = true
 	elseif current.going then
@@ -15621,6 +15955,11 @@ function kitLaunch.velocity(root, hum, walking, dt)
 	kitLaunch.writtenAt = os.clock()
 	return kitLaunch.written
 end
+
+pcall(kitLaunch.watchCannon)
+slinky:clean(function()
+	if kitLaunch.cannonHook then kitLaunch.cannonHook.remove() end
+end)
 
 --[[ Fly
 Flies by moving the root up to Speed each physics step and setting its vertical velocity; jump rises
@@ -15680,7 +16019,7 @@ run(function()
 						end
 
 						root.CFrame += destination
-						root.AssemblyLinearVelocity = kitLaunch.velocity(root, char.Humanoid, moveDirection * velo, dt) + Vector3.new(0, mass, 0)
+						root.AssemblyLinearVelocity = kitLaunch.velocity(root, char.Humanoid, moveDirection * velo, dt) + Vector3.new(0, kitLaunch.lift(root, mass, dt), 0)
 					end
 				end))
 
@@ -16734,8 +17073,12 @@ run(function()
 					notif('BedESP', 'Your executor has no Drawing library to draw with.', 5, 'warning')
 					return
 				end
+				local active = true
+				bedESP:clean(function() active = false end)
 				bedESP:clean(collectionService:GetInstanceAddedSignal('bed'):Connect(function(bed)
-					task.delay(0.2, addBed, bed)
+					task.delay(0.2, function()
+						if active then addBed(bed) end
+					end)
 				end))
 				bedESP:clean(collectionService:GetInstanceRemovedSignal('bed'):Connect(function(bed)
 					task.defer(removeBed, bed)
@@ -17046,7 +17389,9 @@ run(function()
 		metal_detector = {'hidden-metal', 'iron'},
 		sheep_herder = {'SheepModel', 'purple_hay_bale'},
 		sorcerer = {'alchemy_crystal', 'wild_flower'},
-		star_collector = {'stars', 'crit_star'}
+		star_collector = {'stars', function(ent)
+			return ent.Name:match('VitalityStar$') and 'vitality_star' or 'crit_star'
+		end}
 	}
 
 	-- The game's own chimney markers that are switched off: ChimneyBillboardController hangs a BillboardGui
@@ -18761,10 +19106,12 @@ run(function()
 		end)
 	end
 
-	local function added(v)
+	local function added(v, batch)
+		if batch ~= pending then return end
 		if reference[v] or pending[v] then return end
 		pending[v] = true
 		local chest = v:WaitForChild('ChestFolderValue', 3)
+		if batch ~= pending then return end
 		pending[v] = nil
 		chest = chest and chest:IsA('ObjectValue') and chest.Value
 		if not (chest and storageESP.enabled and v.Parent) or reference[v] then return end
@@ -18848,7 +19195,7 @@ run(function()
 		end
 		table.clear(chestWatch)
 		table.clear(reference)
-		table.clear(pending)
+		pending = {}
 		folder:ClearAllChildren()
 	end
 
@@ -18888,7 +19235,7 @@ run(function()
 					end))
 				end
 				storageESP:clean(collectionService:GetInstanceAddedSignal('chest'):Connect(function(v)
-					task.defer(added, v)
+					task.defer(added, v, pending)
 				end))
 				storageESP:clean(lplr:GetAttributeChangedSignal('Team'):Connect(function()
 					for _, v in reference do
@@ -18916,14 +19263,14 @@ run(function()
 					end)
 				end))
 				for _, v in collectionService:GetTagged('chest') do
-					task.spawn(added, v)
+					task.spawn(added, v, pending)
 				end
 				storageESP:clean(task.spawn(function()
 					repeat
 						task.wait(1)
 						for _, v in collectionService:GetTagged('chest') do
 							if not (reference[v] or pending[v]) then
-								task.spawn(added, v)
+								task.spawn(added, v, pending)
 							end
 						end
 					until not storageESP.enabled
@@ -19492,12 +19839,25 @@ run(function()
 		end
 	end
 
+	local weatherThread
+	local function stopWeatherThread()
+		local worker = weatherThread
+		weatherThread = nil
+		if worker and coroutine.status(worker) == 'suspended' then task.cancel(worker) end
+	end
+
+	local function startWeather()
+		stopWeatherThread()
+		weatherThread = task.spawn(show)
+	end
+
 	weatherChanger = slinky.categories.Render:module('WeatherChanger', {
 		toggled = function(on)
 			if not on then return end
+			weatherChanger:clean(stopWeatherThread)
 			weatherChanger:clean(clear)
 			weatherChanger:clean(runService.Heartbeat:Connect(follow))
-			task.spawn(show)
+			startWeather()
 		end,
 		info = function()
 			return weather and weather.value or nil
@@ -19509,7 +19869,7 @@ run(function()
 		default = 'Snow',
 		changed = function()
 			if weatherChanger.enabled then
-				task.spawn(show)
+				startWeather()
 			end
 		end,
 		about = 'Which weather you see.'
@@ -20198,17 +20558,36 @@ end)
 Sends a missile at the player nearest your mouse. ]]
 run(function()
 	local missileTP
-	
+	local ignoreShielder
+
+	-- The player nearest the mouse; with Ignore Shielder past anyone whose raised shield would send the
+	-- missile back. The search never yields, so nobody else sees them untargetable.
+	local function pickTarget()
+		local passed, plr = {}, nil
+		repeat
+			plr = entitylib.EntityMouse({
+				Range = 1000,
+				Players = true,
+				Part = 'RootPart'
+			})
+			local up = plr and ignoreShielder.enabled and plr.Character:GetAttribute('InfernalShieldRaised') == true
+			if up then
+				plr.Targetable = false
+				table.insert(passed, plr)
+			end
+		until not up
+		for _, ent in passed do
+			ent.Targetable = true
+		end
+		return plr
+	end
+
 	missileTP = utility:module('MissileTP', {
 		tab = 'Combat',
 		toggled = function(on)
 			if on then
 				missileTP:flip(nil, true)
-				local plr = entitylib.EntityMouse({
-					Range = 1000,
-					Players = true,
-					Part = 'RootPart'
-				})
+				local plr = pickTarget()
 	
 				if getItem('guided_missile') and plr then
 					local projectile = bedwars.RuntimeLib.await(bedwars.GuidedProjectileController.fireGuidedProjectile:CallServerAsync('guided_missile'))
@@ -20234,6 +20613,9 @@ run(function()
 			end
 		end,
 		about = 'Sends a missile at the player nearest your mouse.'
+	})
+	ignoreShielder = missileTP:toggle('Ignore Shielder', {
+		about = 'Does not send it at an Infernal Shielder while their shield is up, since it comes back.'
 	})
 end)
 
@@ -20368,384 +20750,6 @@ run(function()
 		end,
 		about = 'Sends a raven at the player nearest your mouse.'
 	})
-end)
-	
-run(function()
-	local staffDetector
-	local mode
-	local clans
-	local party
-	local profile
-	local users
-	local blacklistedclans = {'gg', 'gg2', 'DV', 'DV2'}
-	local blacklisteduserids = {3826146717, 4531785383, 1049767300, 4926350670, 653085195, 184655415, 2752307430, 5087196317, 5744061325, 1536265275}
-	local joined = {}
-
-	if slinky.threadFix then
-		setthreadidentity(8)
-	end
-	
-	local function getRole(plr, id)
-		local suc, res = pcall(function()
-			return plr:GetRankInGroup(id)
-		end)
-		if not suc then
-			notif('StaffDetector', res, 30, 'alert')
-		end
-		return suc and res or 0
-	end
-	
-	local function staffFunction(plr, checktype)
-		if not slinky.loaded then
-			repeat task.wait(0.1) until slinky.loaded
-		end
-	
-		notif('StaffDetector', 'Staff Detected ('..checktype..'): '..plr.Name..' ('..plr.UserId..')', 60, 'alert')
-		tags.customtags[plr.Name] = {{text = 'GAME STAFF', color = Color3.new(1, 0, 0)}}
-	
-		if party.enabled and not checktype:find('clan') then
-			bedwars.PartyController:leaveParty()
-		end
-	
-		if mode.value == 'Uninject' then
-			task.spawn(function()
-				slinky:unload()
-			end)
-			game:GetService('StarterGui'):SetCore('SendNotification', {
-				Title = 'StaffDetector',
-				Text = 'Staff Detected ('..checktype..')\n'..plr.Name..' ('..plr.UserId..')',
-				Duration = 60,
-			})
-		elseif mode.value == 'Requeue' then
-			bedwars.QueueController:joinQueue(store.queueType)
-		elseif mode.value == 'Profile' then
-			slinky.save = function() end
-			if slinky.profile ~= profile.value then
-				slinky:load(true, profile.value)
-			end
-		elseif mode.value == 'AutoConfig' then
-			local safe = {'AutoClicker', 'Reach', 'Sprint', 'HitFix', 'StaffDetector'}
-			slinky.save = function() end
-			for i, v in (slinky.eachModule and slinky:eachModule() or slinky.modules) do
-				if not (table.find(safe, i) or v.category == 'Render') then
-					if v.enabled then
-						v:flip()
-					end
-					if v.bind then v.bind:set({}) end
-				end
-			end
-		end
-	end
-	
-	local function checkFriends(list)
-		for _, v in list do
-			if joined[v] then
-				return joined[v]
-			end
-		end
-		return nil
-	end
-	
-	--[[ MatchState.RUNNING (match-state module: PRE 0, RUNNING 1, POST 2). ]]
-	local MATCH_RUNNING = 1
-	--[[ A whole queue teleports into the server at once, but slow clients keep trickling in for a
-	while after the match has already flipped to RUNNING, and until the server finishes with
-	them they look exactly like a mid-match join: Spectator with no Team. Anyone who turns up
-	inside this window counts as part of the original queue. ]]
-	local JOIN_GRACE = 45
-	--[[ Time to let a Team assignment land before calling someone team-less. ]]
-	local SETTLE = 10
-	--[[ A queue loader can still be waiting on its Team after SETTLE. Observers (friend
-	spectates, mod teleports) never get one, so only non-observers wait, and the wait ends the
-	moment a Team lands. ]]
-	local TEAM_LATE = 20
-	--[[ A spectator can land before the friend they followed. Anyone who turns up this long
-	after SETTLE still gets checked as that friend before anything is flagged. ]]
-	local LATE_FRIEND = 10
-	--[[ The friend list is 50 rows a page and up to 1000 friends, each page its own web
-	request. The cap only stops a list that never says IsFinished. ]]
-	local MAX_PAGES = 25
-	local LOOKUP_TRIES = 3
-	--[[ How long a decision waits on a friend lookup that is still running. ]]
-	local LOOKUP_WAIT = 30
-	--[[ A lookup that failed every try gets one more full attempt this much later, so a
-	throttled lookup cannot quietly let a mod through. ]]
-	local RETRY_AFTER = 30
-	--[[ Per-pair friendship checks: requests in flight at once, and the time they all get. ]]
-	local ASK_PARALLEL = 6
-	local ASK_TIMEOUT = 8
-	local matchRunningSince
-	--[[ Weak keys: entries for players who left go away on their own instead of pinning the Player
-	instance for the rest of the session. ]]
-	local arrivedAfter = setmetatable({}, {__mode = 'k'})
-	local resolved = setmetatable({}, {__mode = 'k'})
-
-	--[[ Seconds the match has been RUNNING, or nil if it is not. Injecting mid-match starts this
-	clock at injection rather than at the true match start, which only ever makes the check
-	below more conservative. Read straight off the store rather than store.matchState: the
-	mirror is only filled in by the Store.changed handler, so it still reads PRE for the first
-	dispatch or two after injecting into an already-running match. ]]
-	local function matchRunningFor()
-		if bedwars.Store:getState().Game.matchState ~= MATCH_RUNNING then
-			matchRunningSince = nil
-			return nil
-		end
-		matchRunningSince = matchRunningSince or os.clock()
-		return os.clock() - matchRunningSince
-	end
-
-	local function isSpectating(plr)
-		return plr:GetAttribute('Spectator') == true and not plr:GetAttribute('Team')
-	end
-
-	--[[ Also false once StaffDetector is off, so a check that was mid-wait never flags after it. ]]
-	local function stillSpectating(plr)
-		return staffDetector.enabled and plr.Parent ~= nil and isSpectating(plr)
-	end
-
-	--[[ Reads plr's whole friend list into st.ids while checkJoin waits on other things. Hidden
-	friends come back as Id -1 and can never match, so they are dropped. Any page request can
-	throw, so a failure starts the list again after a short backoff. Rows from a failed try are
-	kept: a match among them is still a real friend. st.ok is set only by a full read. ]]
-	local function lookupFriends(plr, st)
-		for try = 1, LOOKUP_TRIES do
-			local suc = pcall(function()
-				local pages = playersService:GetFriendsAsync(plr.UserId)
-				for _ = 1, MAX_PAGES do
-					for _, v in pages:GetCurrentPage() do
-						if v.Id ~= -1 then
-							table.insert(st.ids, v.Id)
-						end
-					end
-					if pages.IsFinished or st.stop then break end
-					pages:AdvanceToNextPageAsync()
-				end
-			end)
-			if suc or st.stop then
-				st.ok = suc
-				break
-			end
-			if try < LOOKUP_TRIES then
-				task.wait(try * 2)
-			end
-		end
-		st.done = true
-	end
-
-	--[[ IsFriendsWithAsync is the current name. Older clients only have the deprecated
-	IsFriendsWith, and reading a member a client lacks throws. ]]
-	local function isFriendsWith(plr, id)
-		local suc, fn = pcall(function()
-			return plr.IsFriendsWithAsync
-		end)
-		return (suc and fn or plr.IsFriendsWith)(plr, id)
-	end
-
-	--[[ Asks Roblox about each pair directly, a few at a time. This finds friends the list hides
-	or has not reached yet. ids maps UserId to name; returns the first friend's name. ]]
-	local function askFriends(plr, ids)
-		local found, busy, deadline = nil, 0, os.clock() + ASK_TIMEOUT
-		for id, name in ids do
-			while busy >= ASK_PARALLEL and not found and os.clock() < deadline do
-				task.wait(0.1)
-			end
-			if found or os.clock() >= deadline or not plr.Parent then break end
-			busy += 1
-			task.spawn(function()
-				local suc, res = pcall(isFriendsWith, plr, id)
-				busy -= 1
-				if suc and res == true then
-					found = found or name
-				end
-			end)
-		end
-		while busy > 0 and not found and os.clock() < deadline do
-			task.wait(0.1)
-		end
-		return found
-	end
-
-	--[[ Everyone StaffDetector has seen in this server except plr, minus the ids in skip. ]]
-	local function othersIn(plr, skip)
-		local ids = {}
-		for id, name in joined do
-			if id ~= plr.UserId and not (skip and skip[id]) then
-				ids[id] = name
-			end
-		end
-		return ids
-	end
-
-	--[[ again = the one retry after a failed lookup: the player has already settled and had the
-	late-friend window, so only the lookup and the friend checks run. ]]
-	local function checkJoin(plr, again)
-		if resolved[plr] or not plr.Parent or not isSpectating(plr) then return end
-		if bedwars.Store:getState().Game.customMatch then return end
-
-		--[[ Gate on when the player ARRIVED, not on when this check happens to fire. A late
-		loader's Spectator attribute can settle minutes into the match, long past the grace
-		window, so accepting any late check, as the old version did, is what flagged them. nil
-		means they were already here when StaffDetector turned on,
-		and we never saw them arrive, so there is nothing to judge. ]]
-		local arrival = arrivedAfter[plr]
-		if not arrival or arrival < JOIN_GRACE then return end
-
-		resolved[plr] = true
-		--[[ Start the friend lookup now so its page requests overlap the waits below instead of
-		adding to them. ]]
-		local st = {ids = {}}
-		task.spawn(lookupFriends, plr, st)
-		local windowEnd = 0
-		if not again then
-			--[[ Let them finish loading before deciding they have no team. 'PlayerConnected' is the
-			game's own has-this-client-finished-connecting flag (GamePlayer.hasFinishedConnecting). ]]
-			local deadline = os.clock() + 30
-			while plr.Parent and plr:GetAttribute('PlayerConnected') ~= true and os.clock() < deadline do
-				task.wait(0.5)
-			end
-			task.wait(SETTLE)
-			--[[ Re-verify. A late loader has a Team by now, at which point there was never anything
-			to report; clearing resolved lets a genuine later transition still be caught. ]]
-			if not stillSpectating(plr) then
-				st.stop, resolved[plr] = true, nil
-				return
-			end
-			windowEnd = os.clock() + LATE_FRIEND
-			if plr:GetAttribute('IsObserver') ~= true then
-				local teamDeadline = os.clock() + TEAM_LATE
-				while stillSpectating(plr) and os.clock() < teamDeadline do
-					task.wait(0.25)
-				end
-				if not stillSpectating(plr) then
-					st.stop, resolved[plr] = true, nil
-					return
-				end
-			end
-		end
-
-		local lookupDeadline = os.clock() + LOOKUP_WAIT
-		local asked = othersIn(plr)
-		local friend = checkFriends(st.ids) or askFriends(plr, asked)
-		if not friend then
-			--[[ Time already spent waiting on a Team counts toward the late-friend window. ]]
-			while stillSpectating(plr) and (os.clock() < windowEnd or not st.done) and os.clock() < lookupDeadline do
-				task.wait(0.25)
-			end
-			if not stillSpectating(plr) then
-				st.stop, resolved[plr] = true, nil
-				return
-			end
-			friend = checkFriends(st.ids) or askFriends(plr, othersIn(plr, asked))
-		end
-		st.stop = true
-
-		if friend then
-			notif('StaffDetector', string.format('Spectator %s joined from %s', plr.Name, friend), 20, 'warning')
-		elseif not stillSpectating(plr) then
-			--[[ The friend checks above can take seconds. Re-verify, or a Team that landed, a leave
-			or StaffDetector turning off in that time would still end in a flag. ]]
-			resolved[plr] = nil
-		elseif not st.ok then
-			--[[ A failed lookup is not evidence of anything -- treating it as 'has no friends here'
-			would flag on nothing. ]]
-			resolved[plr] = nil
-			if not again then
-				staffDetector:clean(task.delay(RETRY_AFTER, checkJoin, plr, true))
-			end
-		else
-			staffFunction(plr, 'impossible_join')
-		end
-	end
-
-	local function playerAdded(plr, existing)
-		--[[ A UserId already seen in this server is someone reconnecting to their own match, not
-		a new arrival, so they get no arrival stamp. ]]
-		local seenBefore = joined[plr.UserId] ~= nil
-		joined[plr.UserId] = plr.Name
-		if plr == lplr then return end
-		if not existing and not seenBefore then
-			arrivedAfter[plr] = matchRunningFor()
-		end
-
-		if table.find(blacklisteduserids, plr.UserId) or table.find(users.active, tostring(plr.UserId)) then
-			staffFunction(plr, 'blacklisted_user')
-		elseif getRole(plr, 5774246) >= 100 then
-			staffFunction(plr, 'staff_role')
-		else
-			--[[ Spawned rather than called inline: checkJoin now yields while the player settles,
-			and blocking the signal handler would stall every later attribute change on them. ]]
-			staffDetector:clean(plr:GetAttributeChangedSignal('Spectator'):Connect(function()
-				task.spawn(checkJoin, plr)
-			end))
-			--[[ Covers a mid-match join whose Spectator attribute replicated with the player, so
-			no change signal ever fires for it. ]]
-			task.spawn(checkJoin, plr)
-
-			if not plr:GetAttribute('ClanTag') then
-				plr:GetAttributeChangedSignal('ClanTag'):Wait()
-			end
-
-			if table.find(blacklistedclans, plr:GetAttribute('ClanTag')) and slinky.loaded and clans.enabled then
-				resolved[plr] = true
-				staffFunction(plr, 'blacklisted_clan_'..plr:GetAttribute('ClanTag'):lower())
-			end
-		end
-	end
-	
-	staffDetector = utility:module('StaffDetector', {
-		toggled = function(on)
-			if on then
-				--[[ Keep the match clock running from the moment the match flips to RUNNING. Left to
-				playerAdded, it started at the first arrival after that, so that player and anyone
-				within JOIN_GRACE of them were never judged. ]]
-				staffDetector:clean(task.spawn(function()
-					repeat
-						matchRunningFor()
-					until not task.wait(1)
-				end))
-				staffDetector:clean(playersService.PlayerAdded:Connect(playerAdded))
-				for _, v in playersService:GetPlayers() do
-					--[[ existing = true: these were already here, so no arrival stamp and no
-					impossible-join check. The blacklist and staff-role checks still run. ]]
-					task.spawn(playerAdded, v, true)
-				end
-			else
-				--[[ joined is kept: it is per server and only ever lets someone off, and clearing it
-				would forget a friend who has left since, so their spectator would be flagged. ]]
-				table.clear(arrivedAfter)
-				table.clear(resolved)
-				matchRunningSince = nil
-			end
-		end,
-		about = 'Warns you when staff are in your server.\nCan also unload, requeue, swap profile or turn modules off.'
-	})
-	mode = staffDetector:dropdown('Mode', {
-		choices = {'Uninject', 'Profile', 'Requeue', 'AutoConfig', 'Notify'},
-		changed = function(val)
-			if profile.row then
-				profile.row.Visible = val == 'Profile'
-			end
-		end
-	})
-	clans = staffDetector:toggle('Blacklist clans', {
-		default = true
-	})
-	party = staffDetector:toggle('Leave party')
-	profile = staffDetector:textbox('Profile', {
-		default = 'default',
-		sub = true,
-		visible = false
-	})
-	users = staffDetector:list('Users', {
-		placeholder = 'player (userid)'
-	})
-	
-	task.spawn(function()
-		repeat task.wait(1) until slinky.loaded or slinky.loaded == nil
-		if slinky.loaded and not staffDetector.enabled then
-			staffDetector:flip()
-		end
-	end)
 end)
 	
 --[[ Match Lookup
@@ -22730,89 +22734,138 @@ run(function()
 end)
 	
 --[[ AutoConsume
-Drinks speed potions, eats apples below Health Percent and uses shield potions. Besides the
-inventory and attribute events it looks once a second: one consume runs at a time, so a trigger
-during one gets nothing, and knitless a refused item rests a while (knitless.consumeRemote). The
-look is connected before the first check, which can yield for seconds.
-
-A death, or turning AutoConsume off mid-drink, calls store.handRelease, which drops the drink and
-gives the hand back to the other modules (knitless.holdHand). A speed potion is retried up to four
-times only while AutoConsume is on and you are alive, since a drink let go mid-way answers nil as a
-refusal does. ]]
+Drinks speed potions, eats apples below Health Percent, uses shield potions and drinks the other
+potions, each with a toggle of its own and any on the Custom Potions list, one after the other as
+long as there is something it needs; knitless.consumeRemote does the eating and lets an item the server refused rest. It looks when the inventory, your health,
+your shield or an effect changes, and every LOOK seconds for a hand that was busy then. A potion waits
+while its effect is on: the server refuses some (jump, speed) and takes the others for nothing. With
+Limit to items only what you hold counts, eaten at the game's own pace, from the moment you take it
+out. A death, or turning it off, drops the item half eaten (store.handRelease). ]]
 run(function()
 	local autoConsume
 	local health
-	local speedPotion
 	local apple
 	local shieldPotion
-	
-	local function consumeCheck(attribute)
-		if entitylib.isAlive then
-			if speedPotion.enabled and (not attribute or attribute == 'StatusEffect_speed') then
-				local speedpotion = getItem('speed_potion')
-				if speedpotion and (not lplr.Character:GetAttribute('StatusEffect_speed')) then
-					for _ = 1, 4 do
-						if not (autoConsume.enabled and entitylib.isAlive) then break end
-						if bedwars.getConsumeRemote():CallServer({item = speedpotion.tool}) then break end
-					end
-				end
-			end
-	
-			if apple.enabled and (not attribute or attribute:find('Health')) then
-				if (lplr.Character:GetAttribute('Health') / lplr.Character:GetAttribute('MaxHealth')) <= (health.value / 100) then
-					local apple = getItem('orange') or (not lplr.Character:GetAttribute('StatusEffect_golden_apple') and getItem('golden_apple')) or getItem('apple')
-					
-					if apple then
-						bedwars.getConsumeRemote():CallServerAsync({
-							item = apple.tool
-						})
-					end
-				end
-			end
-	
-			if shieldPotion.enabled and (not attribute or attribute:find('Shield')) then
-				if (lplr.Character:GetAttribute('Shield_POTION') or 0) == 0 then
-					local shield = getItem('big_shield') or getItem('mini_shield')
-	
-					if shield then
-						bedwars.getConsumeRemote():CallServerAsync({
-							item = shield.tool
-						})
-					end
-				end
+	local customPotions
+	local limit
+	local LOOK = 0.3
+	local POTIONS = {
+		{'Speed Potions', 'speed_potion'},
+		{'Jump Potions', 'jump_potion'},
+		{'Fury Potions', 'fury_potion'},
+		{'Serpents Touch Potions', 'serpents_touch_potion'},
+		{'Invisibility Potions', 'invisibility_potion'}
+	}
+	local drinks = {}
+
+	-- The effect is named like the potion, some without the _potion. The list may leave it out too.
+	local function active(character, potion)
+		local effect = 'StatusEffect_'..potion:gsub('_potion$', '')
+		return character:GetAttribute(effect) ~= nil or character:GetAttribute(effect..'_potion') ~= nil
+	end
+
+	local function have(name)
+		if not limit.enabled then return (getItem(name)) end
+		local link = lplr.Character:FindFirstChild('HandInvItem')
+		local tool = link and link.Value
+		return tool and tool.Name == name and {tool = tool} or nil
+	end
+
+	-- What you need right now, in the order it is used: speed, your health, a shield, the other potions.
+	local function wanted(character)
+		local items = {}
+		local function drink(name)
+			if not active(character, name) then
+				table.insert(items, have(name) or have(name..'_potion'))
 			end
 		end
+		if drinks.speed_potion.enabled then drink('speed_potion') end
+		if apple.enabled then
+			local hp, maxHp = character:GetAttribute('Health'), character:GetAttribute('MaxHealth')
+			if hp and maxHp and maxHp > 0 and hp / maxHp <= health.value / 100 then
+				table.insert(items, have('orange')
+					or (not character:GetAttribute('StatusEffect_golden_apple') and have('golden_apple')) or have('apple'))
+			end
+		end
+		if shieldPotion.enabled and (character:GetAttribute('Shield_POTION') or 0) == 0 then
+			table.insert(items, have('big_shield') or have('mini_shield'))
+		end
+		for _, potion in POTIONS do
+			if potion[2] ~= 'speed_potion' and drinks[potion[2]].enabled then drink(potion[2]) end
+		end
+		for _, name in customPotions.active do
+			name = name:lower():gsub(' ', '_')
+			drink(name)
+		end
+		return items
 	end
-	
+
+	local looking
+	local function look()
+		if looking or not (autoConsume.enabled and entitylib.isAlive and lplr.Character) then return end
+		local turn, character, token = {}, lplr.Character, autoConsume.startToken
+		looking = turn
+		local function current()
+			return looking == turn and autoConsume.enabled and autoConsume.startToken == token
+				and entitylib.isAlive and lplr.Character == character
+		end
+		local ok, err = pcall(function()
+			local eaten
+			repeat
+				eaten = false
+				for _, item in wanted(character) do
+					eaten = current() and item.tool and item.tool.Parent
+						and bedwars.getConsumeRemote(not limit.enabled):CallServer({item = item.tool})
+					if eaten then break end
+				end
+				if eaten then
+					-- until the hand is back and what it did to your health has come in
+					local stop = os.clock() + 0.5
+					task.wait(0.05)
+					while (knitless.handSends or 0) > 0 and os.clock() < stop do task.wait() end
+				end
+			until not eaten or not current()
+		end)
+		if looking == turn then looking = nil end
+		if not ok then error(err, 0) end
+	end
+
 	autoConsume = inventory:module('AutoConsume', {
 		info = function()
 			return health and health.value..'%' or nil
 		end,
 		toggled = function(on)
 			if on then
-				autoConsume:clean(slinkyEvents.InventoryAmountChanged.Event:Connect(consumeCheck))
+				autoConsume:clean(function() looking = nil end)
+				autoConsume:clean(slinkyEvents.InventoryAmountChanged.Event:Connect(look))
 				autoConsume:clean(slinkyEvents.AttributeChanged.Event:Connect(function(attribute)
-					if attribute:find('Shield') or attribute:find('Health') or attribute == 'StatusEffect_speed' then
-						consumeCheck(attribute)
+					if attribute:find('Shield') or attribute:find('Health') or attribute:find('^StatusEffect_') then
+						look()
 					end
 				end))
 				do
-					local nextLook = os.clock() + 1
+					local nextLook, held = os.clock() + LOOK, nil
 					autoConsume:clean(runService.Heartbeat:Connect(function()
+						if limit.enabled then
+							local link = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+							local tool = link and link.Value
+							if tool ~= held then held, nextLook = tool, 0 end
+						end
 						if os.clock() < nextLook then return end
-						nextLook = os.clock() + 1
-						task.spawn(consumeCheck)
+						nextLook = os.clock() + LOOK
+						task.spawn(look)
 					end))
 				end
 				autoConsume:clean(entitylib.Events.LocalRemoved:Connect(function()
+					looking = nil
 					if store.handRelease then store.handRelease(true) end
 				end))
-				consumeCheck()
+				look()
 			elseif store.handRelease then
 				store.handRelease(true)
 			end
 		end,
-		about = 'Uses healing items and potions when you need them.\nCovers apples, speed potions and shield potions.'
+		about = 'Uses healing items and potions when you need them.\nCovers speed, jump and other potions, shield potions and apples.'
 	})
 	health = autoConsume:slider('Health Percent', {
 		min = 1,
@@ -22820,14 +22873,30 @@ run(function()
 		default = 70,
 		suffix = '%'
 	})
-	speedPotion = autoConsume:toggle('Speed Potions', {
+	limit = autoConsume:toggle('Limit to items', {
+		about = 'Only uses an item while you are holding it, as fast as you would yourself.'
+	})
+	for _, potion in POTIONS do
+		local label, item = potion[1], potion[2]
+		drinks[item] = autoConsume:toggle(label, {
+			default = true,
+			changed = function(on)
+				if not on and store.handRelease and store.handLock and store.handLock.item.Name == item then
+					store.handRelease(true)
+				end
+			end
+		})
+	end
+	shieldPotion = autoConsume:toggle('Shield Potions', {
 		default = true
 	})
 	apple = autoConsume:toggle('Apple', {
 		default = true
 	})
-	shieldPotion = autoConsume:toggle('Shield Potions', {
-		default = true
+	customPotions = autoConsume:list('Custom Potion List', {
+		label = 'Custom Potions',
+		default = {'forcefield_potion'},
+		about = 'Other potions to drink as soon as you get them.'
 	})
 end)
 	
@@ -23183,7 +23252,7 @@ run(function()
 			end
 		end)
 		if slinky.guiscale then
-			slinky.guiscale:GetPropertyChangedSignal('Scale'):Connect(queueFit)
+			slinky:clean(slinky.guiscale:GetPropertyChangedSignal('Scale'):Connect(queueFit))
 		end
 		if gameCamera then
 			slinky:clean(gameCamera:GetPropertyChangedSignal('ViewportSize'):Connect(queueFit))
@@ -24848,6 +24917,13 @@ run(function()
 	
 	fov = legit:module('FOV', {
 		toggled = function(on)
+			if exec.Knitless then
+				if on then
+					bedwars.FovController:setOverride(amount.value)
+					fov:clean(function() bedwars.FovController:setOverride(nil) end)
+				end
+				return
+			end
 			if on then
 				old = bedwars.FovController.setFOV
 				old2 = bedwars.FovController.getFOV
@@ -24870,6 +24946,11 @@ run(function()
 	amount = fov:slider('FOV', {
 		min = 30,
 		max = 120,
+		changed = function(value)
+			if exec.Knitless and fov.enabled then
+				bedwars.FovController:setOverride(value)
+			end
+		end,
 		suffix = '°'
 	})
 end)
@@ -27053,19 +27134,6 @@ run(function()
 			return bedwars.GameAnimationUtil:getAssetId(bedwars.AnimationType.FP_WALK)
 		end)
 		walkAsset = ok and type(id) == 'string' and id:match('%d+$') or '8091867276'
-		local function watch(model)
-			local humanoid = model:IsA('Model') and model:FindFirstChildOfClass('Humanoid')
-			local animator = humanoid and humanoid:FindFirstChildOfClass('Animator')
-			if not animator then return end
-			viewmodel:clean(animator.AnimationPlayed:Connect(muteWalk))
-			for _, track in animator:GetPlayingAnimationTracks() do
-				muteWalk(track)
-			end
-		end
-		for _, child in gameCamera:GetChildren() do
-			watch(child)
-		end
-		viewmodel:clean(gameCamera.ChildAdded:Connect(watch))
 		viewmodel:clean(runService.Heartbeat:Connect(function()
 			for track in walkTracks do
 				if track.IsPlaying and weighted(track) then
@@ -27084,8 +27152,87 @@ run(function()
 		table.clear(walkTracks)
 	end
 	
+	local function applyOffsets()
+		local controller = lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']
+		controller:SetAttribute('ConstantManager_DEPTH_OFFSET', -depth.value)
+		controller:SetAttribute('ConstantManager_HORIZONTAL_OFFSET', horizontal.value)
+		controller:SetAttribute('ConstantManager_VERTICAL_OFFSET', vertical.value)
+	end
+
+	local wrist, base, rotated
+	local function resetWrist()
+		if rotated and wrist and wrist.Parent and wrist.C1 == rotated then
+			wrist.C1 = base
+		end
+		wrist, base, rotated = nil, nil, nil
+	end
+
+	local function rotateWrist()
+		if not wrist or not wrist.Parent then return end
+		local x, y, z = rots[1].value, rots[2].value, rots[3].value
+		if x == 0 and y == 0 and z == 0 then
+			if rotated then wrist.C1 = base end
+			rotated = nil
+			return
+		end
+		wrist.C1 = base * CFrame.Angles(math.rad(x), math.rad(y), math.rad(z))
+		rotated = wrist.C1
+	end
+
+	local function watchKnitlessViewmodel()
+		local added, removed, played, current
+		local function disconnectModel()
+			if played then played:Disconnect() end
+			played, current = nil, nil
+			resetWrist()
+		end
+		local function bind(model)
+			if model.Name ~= 'Viewmodel' or not model:IsA('Model') or current == model then return end
+			disconnectModel()
+			current = model
+			applyOffsets()
+			local hand = model:FindFirstChild('RightHand')
+			local joint = hand and hand:FindFirstChild('RightWrist')
+			if joint and joint:IsA('Motor6D') then
+				wrist, base = joint, joint.C1
+				rotateWrist()
+			end
+			local humanoid = noBob.enabled and model:FindFirstChildOfClass('Humanoid')
+			local animator = humanoid and humanoid:FindFirstChildOfClass('Animator')
+			if animator then
+				played = animator.AnimationPlayed:Connect(muteWalk)
+				for _, track in animator:GetPlayingAnimationTracks() do muteWalk(track) end
+			end
+		end
+		local function disconnectCamera()
+			if added then added:Disconnect() end
+			if removed then removed:Disconnect() end
+			disconnectModel()
+		end
+		local function watchCamera()
+			disconnectCamera()
+			local camera = workspace.CurrentCamera
+			if not camera then return end
+			added = camera.ChildAdded:Connect(bind)
+			removed = camera.ChildRemoved:Connect(function(model)
+				if current == model then disconnectModel() end
+			end)
+			local model = camera:FindFirstChild('Viewmodel')
+			if model then bind(model) end
+		end
+		viewmodel:clean(disconnectCamera)
+		viewmodel:clean(workspace:GetPropertyChangedSignal('CurrentCamera'):Connect(watchCamera))
+		watchCamera()
+	end
+
 	viewmodel = legit:module('Viewmodel', {
 		toggled = function(on)
+			if on and exec.Knitless then
+				applyOffsets()
+				if noBob.enabled then muteBob() end
+				watchKnitlessViewmodel()
+				return
+			end
 			local model = gameCamera:FindFirstChild('Viewmodel')
 			if on then
 				old = bedwars.ViewmodelController.playAnimation
@@ -27108,18 +27255,13 @@ run(function()
 				if model then
 					gameCamera.Viewmodel.RightHand.RightWrist.C1 = oldc1 * CFrame.Angles(math.rad(rots[1].value), math.rad(rots[2].value), math.rad(rots[3].value))
 				end
-				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_DEPTH_OFFSET', -depth.value)
-				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_HORIZONTAL_OFFSET', horizontal.value)
-				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_VERTICAL_OFFSET', vertical.value)
-				if exec.Knitless and noBob.enabled then
-					muteBob()
-				end
+				applyOffsets()
 			else
 				if exec.Knitless then
 					unmuteBob()
+				else
+					bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
 				end
-
-				bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_DEPTH_OFFSET', 0)
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_HORIZONTAL_OFFSET', 0)
 				lplr.PlayerScripts.TS.controllers.global.viewmodel['viewmodel-controller']:SetAttribute('ConstantManager_VERTICAL_OFFSET', 0)
@@ -27169,6 +27311,7 @@ run(function()
 			max = 360,
 			changed = function(val)
 				if viewmodel.enabled then
+					if exec.Knitless then return rotateWrist() end
 					gameCamera.Viewmodel.RightHand.RightWrist.C1 = oldc1 * CFrame.Angles(math.rad(rots[1].value), math.rad(rots[2].value), math.rad(rots[3].value))
 				end
 			end,

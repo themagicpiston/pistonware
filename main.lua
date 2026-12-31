@@ -247,13 +247,14 @@ end
 
 --[[ A heartbeat in the trace, so the log says when the client died and not only where. Every 2 s it
 rewrites one line in place with the uptime and the last 15 heap readings, so a long run costs one
-small write each time. It stops once a reinject has put a fresh table in
+small write each time. It stops on GUI unload or when a new boot replaces
 shared.PistonwareTraceLines. ]]
+local traceThread
 if traceOn then
 	local started = os.clock()
 	local index
 	local trend = {}
-	task.spawn(function()
+	traceThread = task.spawn(function()
 		while true do
 			task.wait(2)
 			if shared.PistonwareTraceLines ~= traceLines then return end
@@ -394,8 +395,9 @@ boot, but the old one's profile waiter is still polling: without this it would w
 or apply into the new session, leaving saving off with no message. ]]
 local bootToken = {}
 shared.PistonwareBootToken = bootToken
+local bootClosed = false
 local function isCurrentBoot()
-	return shared.PistonwareBootToken == bootToken
+	return not bootClosed and shared.PistonwareBootToken == bootToken
 end
 -- slinky is only assigned further down, once the GUI library chunk has run; until then there is
 -- nothing to block, and failBoot below re-applies the block once it exists.
@@ -425,7 +427,7 @@ local function withdraw(message)
 		local deadline = os.clock() + 10
 		repeat
 			task.wait()
-		until bootSettled or os.clock() > deadline
+		until bootSettled or os.clock() > deadline or not isCurrentBoot()
 		if not isCurrentBoot() then return end
 		pcall(function() slinky:unload() end)
 		pcall(rawset, shared, 'PistonwareTeleportOwned', nil)
@@ -475,12 +477,14 @@ local function failBoot(stageName, err)
 			task.spawn(function()
 				local deadline = os.clock() + 30
 				repeat
+					if not isCurrentBoot() then return end
 					if type(slinky) == 'table' and type(slinky.notify) == 'function' then
 						pcall(slinky.notify, slinky, 'Pistonware', message, 20, 'alert')
 						return
 					end
 					task.wait(0.5)
 				until os.clock() > deadline
+				if not isCurrentBoot() then return end
 				pcall(function()
 					game:GetService('StarterGui'):SetCore('SendNotification', {Title = 'Pistonware', Text = message, Duration = 20})
 				end)
@@ -546,6 +550,7 @@ queue_on_teleport runs before the save, and the save is pcall'd and only taken a
 applied: the callback runs while the client tears down for the teleport, a blocking write in that
 window can take the game down (worst on mobile), and a save error must never stop the queue. ]]
 local function finishLoading()
+	if not isCurrentBoot() then return end
 	slinky.init = nil
 	local customProfile = shared.SlinkyCustomProfile
 	shared.SlinkyCustomProfile = nil
@@ -576,6 +581,7 @@ local function finishLoading()
 		local loadOk, _, canSave = xpcall(function()
 			return slinky:load(nil, customProfile)
 		end, errorTrace)
+		if not isCurrentBoot() then return end
 		if loadOk and canSave == false then
 			pcall(function()
 				local httpService = game:GetService('HttpService')
@@ -658,8 +664,10 @@ local function finishLoading()
 		applyProfile(true)
 		settleMatch()
 	else
-		task.spawn(function()
+		local waiting = true
+		local waiter = task.spawn(function()
 			local complete = waitForModules()
+			if not isCurrentBoot() then return end
 			if not complete and not withdrawing and shared.slinky == slinky then
 				bufferWarn('profile.wait', 'payload still registering after 120s -- the profile is applied when it finishes')
 				local deadline = needsPayload and os.clock() + 180 or math.huge
@@ -673,12 +681,19 @@ local function finishLoading()
 				if shared.slinky ~= slinky or not isCurrentBoot() then return end
 				complete = modulesDone()
 			end
+			waiting = false
 			if withdrawing then return end
 			applyProfile(complete)
 			settleMatch()
 		end)
+		slinky:clean(function()
+			if waiting and coroutine.status(waiter) == 'suspended' then
+				task.cancel(waiter)
+			end
+		end)
 	end
 
+	if not isCurrentBoot() then return end
 	local teleportedServers
 	slinky.teleportHooked = true
 	pcall(function()
@@ -1831,6 +1846,7 @@ end
 (loader.lua). The match file takes it over from shared.PistonwarePayload: it sets ready once
 shared.bedwars is there, and loads the payload itself when there is no start, when the early one
 broke or when it never reports in (arrived). One that breaks after that fails the boot here. ]]
+local payloadFailureHandler
 local payloadStart = shared.PistonwarePayload
 if type(payloadStart) == 'table' and payloadStart.fresh and needsPayload and not shared.PistonwareDeveloper then
 	payloadStart.fresh = nil
@@ -1840,8 +1856,17 @@ if type(payloadStart) == 'table' and payloadStart.fresh and needsPayload and not
 			reportRuntimeError('bedwars.payload.execute', err, err)
 		end
 	end
+	payloadFailureHandler = payloadStart.onFail
 else
 	payloadStart, shared.PistonwarePayload = nil, nil
+end
+
+local function cancelPayloadStart()
+	if not payloadStart then return end
+	payloadStart.cancelled = true
+	if payloadStart.onFail == payloadFailureHandler then
+		payloadStart.onFail = nil
+	end
 end
 
 	--[[
@@ -1910,15 +1935,18 @@ end
 	slinky = runChunk(downloadFile(GUI_PATH, nil, 'gui'), 'gui')
 	stage('gui chunk returned')
 	if not slinky then
-		if payloadStart then payloadStart.cancelled = true end
+		if traceThread and coroutine.status(traceThread) == 'suspended' then pcall(task.cancel, traceThread) end
+		cancelPayloadStart()
 		return
 	end
 	shared.slinky = slinky
+	slinky:clean(function()
+		bootClosed = true
+	end)
+	if traceThread then slinky:clean(traceThread) end
 	slinky.menuLocked = needsPayload or nil
 	if payloadStart then
-		slinky:clean(function()
-			payloadStart.cancelled = true
-		end)
+		slinky:clean(cancelPayloadStart)
 	end
 
 --[[ Runs universal.lua and the place's game script, then finishLoading; with shared.SlinkyIndependent,

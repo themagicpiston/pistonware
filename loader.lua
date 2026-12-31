@@ -765,6 +765,35 @@ local function httpGet(url, nocache)
 	return response.Body
 end
 
+-- The repository's file list once fetchRepoTree has it, for the size check below.
+local repoTree
+
+--[[ One try at a file of the repository, at ref or the release. Odd tries ask GitHub's raw host, even ones
+jsDelivr's copy of the release commit, for networks where the raw host is blocked or turns down more
+requests. The mirror is only asked for a commit, never a branch, whose copy there can be hours old, and
+its answer must have the size GitHub's file list gives, when that list is here. ]]
+local function fetchProjectFile(relPath, attempt, ref)
+	local commit = release.commit
+	if attempt % 2 == 1 or type(commit) ~= 'string' or not commit:match('^%x+$') or #commit ~= 40 then
+		return httpGet(projectRawUrl(relPath, ref), true)
+	end
+	local ok, body = pcall(httpGet, 'https://cdn.jsdelivr.net/gh/themagicpiston/pistonware@'..commit..'/'..relPath, true)
+	if not ok then error('mirror: '..tostring(body), 0) end
+	if body:find("^Couldn't find the requested") or body:find('^Failed to fetch') then
+		error('the mirror does not have it', 0)
+	end
+	local path = relPath:gsub('%%20', ' ')
+	for _, entry in repoTree and repoTree.tree or {} do
+		if entry.path == path then
+			if tonumber(entry.size) and #body ~= tonumber(entry.size) then
+				error(('the mirror sent %d of %d bytes'):format(#body, entry.size), 0)
+			end
+			break
+		end
+	end
+	return body
+end
+
 shared.PistonwareRawUrl = projectRawUrl
 shared.PistonwareProtectedRawUrl = protectedRawUrl
 shared.PistonwareRewriteUrl = rewriteProjectUrl
@@ -965,8 +994,9 @@ once before its copy on disk runs, not four times with waits between, which held
 local repairOffline = false
 
 --[[ Returns a file's text from the cache, or downloads it with up to 4 tries (waits of 1, 2 and 3 s) and
-caches it. A Lua file must compile and any other file must not be an error page; a cached config or
-asset that is an error page is fetched again. With chunkName the compiled chunk is returned as well,
+caches it. The tries take turns between GitHub and its mirror (fetchProjectFile). A Lua file must compile
+and any other file must not be an error page; a cached config or asset that is an error page is fetched
+again. With chunkName the compiled chunk is returned as well,
 so the chunk that passed the compile check is the one the caller runs. With func it returns
 func(path), which reads the file back off disk.
 
@@ -994,15 +1024,24 @@ local function downloadFile(path, func, chunkName)
 				onDisk, onDiskChunk = false, nil
 			end
 		end
-		local attempts = 0
+		local attempts, problems = 0, {}
 		for attempt = 1, 4 do
 			attempts = attempt
 			local suc, res = pcall(function()
 				if isBedwars then
 					return httpGet(protectedRawUrl(), true)
 				end
-				return httpGet(projectRawUrl(relPath), true)
+				return fetchProjectFile(relPath, attempt)
 			end)
+			local problem
+			if not suc then
+				problem = tostring(res):gsub('https?://%S+', ''):gsub('%s+', ' '):sub(1, 120)
+			elseif not res or res == '' then
+				problem = 'the answer was empty'
+			else
+				problem = ('the answer was not the file, %d bytes'):format(#res)
+			end
+			if not table.find(problems, problem) then table.insert(problems, problem) end
 			if suc and res and res ~= '' and res ~= '404: Not Found' then
 				if not isLua then
 					if not unusableBody(path, res) then
@@ -1041,6 +1080,7 @@ local function downloadFile(path, func, chunkName)
 		end
 		if not content then
 			local message = 'failed to download '..path..' after '..attempts..(attempts == 1 and ' attempt' or ' attempts')
+				..(#problems > 0 and ' ('..table.concat(problems, '; ')..')' or '')
 			reportError('source.download', message, nil, false)
 			error(message, 2)
 		end
@@ -1204,7 +1244,7 @@ local function githubJson(url)
 	return decoded
 end
 
-local repoTree, repoTreeTried, repoTreeDone
+local repoTreeTried, repoTreeDone
 local repoTreeError
 --[[ Fetches the repository's recursive tree at the release ref once per boot and keeps it. It also goes
 to shared.PistonwareRepoTree, so main.lua's asset prefetch reads the paths from it instead of
@@ -1591,7 +1631,7 @@ local function downloadProfilesListing(body, commit, onProgress)
 				pcall(function()
 					for attempt = 1, 4 do
 						local suc, res = pcall(function()
-							return httpGet(projectRawUrl(relPath, commit or release.sourceRef), true)
+							return fetchProjectFile(relPath, attempt, commit or release.sourceRef)
 						end)
 						if suc and not unusableBody('pistonware/'..relPath, res) then
 							local wrote = writeChecked('pistonware/'..relPath, mergeGuiState('pistonware/'..relPath, res))
@@ -1727,7 +1767,7 @@ local function updateCachedFiles(onProgress)
 				local attempts = (release.cacheReady == true and manifest[path] == nil) and 1 or 4
 				for attempt = 1, attempts do
 					local suc, res = pcall(function()
-							return httpGet(projectRawUrl(select(1, path:gsub(' ', '%%20')), headSha), true)
+							return fetchProjectFile(select(1, path:gsub(' ', '%%20')), attempt, headSha)
 					end)
 					if suc and res and res ~= '' and res ~= '404: Not Found' and (#res == sizes[path] or loadstring(res) ~= nil) then
 						reached = true
@@ -2075,9 +2115,14 @@ local function createConsole()
 
 	--[[ Connections on services and the camera, which outlive screen:Destroy() -- unlike the
 	button and titlebar ones, which are parented into the GUI and go with it. ]]
+	local closed, aborted, finished = false, false, false
 	local connections = {}
 	local function track(connection)
-		table.insert(connections, connection)
+		if closed then
+			connection:Disconnect()
+		else
+			connections[connection] = true
+		end
 		return connection
 	end
 
@@ -2203,20 +2248,21 @@ local function createConsole()
 
 	--[[ `finished` is raised by Finish(): from then on the boot is complete and the window is only
 	counting itself out. ]]
-	local closed, aborted, finished = false, false, false
 	local console
 	--[[ Closes the loader window. closed is set first, so the reveal thread and every wait loop stop
 	even if destroying the GUI throws. shared.PistonwareLoaderTeardown is cleared only while it is
 	still this window's, since a newer console may own it. The logger outlives the window, so it
 	lets go of this console. ]]
-	local function destroy()
+	local function destroy(screenDestroying)
 		if closed then return end
 		closed = true
-		for _, connection in connections do
+		for connection in connections do
 			pcall(function() connection:Disconnect() end)
 		end
 		table.clear(connections)
-		pcall(function() screen:Destroy() end)
+		if screenDestroying ~= screen then
+			pcall(function() screen:Destroy() end)
+		end
 		if shared.PistonwareLoaderTeardown == destroy then
 			shared.PistonwareLoaderTeardown = nil
 		end
@@ -2224,6 +2270,10 @@ local function createConsole()
 			logger.console = nil
 		end
 	end
+
+	screen.Destroying:Connect(function()
+		destroy(screen)
+	end)
 
 	--[[ Closing the window by hand is a cancel, not a dismissal: the boot stops at the next
 	checkpoint, and on a first install everything the run wrote is deleted so a half-finished
@@ -2334,13 +2384,14 @@ local function createConsole()
 	end-of-press handler disconnects itself, and it is tracked so a window destroyed mid-drag drops
 	it too. ]]
 	titlebar.InputBegan:Connect(function(input)
-		if maximized then return end
+		if closed or maximized then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging, dragStart, dragOrigin = true, input.Position, window.Position
 			local release
 			release = track(input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
+				if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
 					dragging = false
+					connections[release] = nil
 					release:Disconnect()
 				end
 			end))
@@ -2604,6 +2655,10 @@ local function createConsole()
 	function console:SetProgress(alpha)
 		local count = math.clamp(math.floor(alpha * #pistonFace + 0.5), 0, #pistonFace)
 		revealTarget = math.max(revealTarget, count)
+	end
+
+	function console:IsClosed()
+		return closed
 	end
 
 	function console:IsAborted()
@@ -2871,7 +2926,7 @@ local function createConsole()
 	end
 
 	--[[ Published so the next execution can tear this console down before building its own. ]]
-	shared.PistonwareLoaderTeardown = destroy
+	if not closed then shared.PistonwareLoaderTeardown = destroy end
 
 	return console
 end
@@ -2902,6 +2957,7 @@ local function createHeadlessConsole()
 	function console:Settle() end
 	function console:Dismiss() end
 	function console:IsAborted() return false end
+	function console:IsClosed() return false end
 	function console:Ask(question, buttons, timeoutSeconds, fallback)
 		return fallback
 	end
@@ -4069,7 +4125,7 @@ task.spawn(function()
 	local alpha, began, shown = 0.8, os.clock(), 0
 	while injecting do
 		task.wait(0.6)
-		if not injecting then break end
+		if not injecting or console:IsClosed() then break end
 		if alpha < 0.93 then
 			alpha += 0.02
 			console:SetProgress(alpha)
@@ -4150,6 +4206,7 @@ local function finishBoot()
 		local began, shown = os.clock(), 0
 		repeat
 			task.wait(0.1)
+			if console:IsClosed() then return end
 			local seconds = math.floor(os.clock() - began)
 			if seconds >= 5 and seconds ~= shown and rawget(shared, 'PistonwareBootState') == 'loading' then
 				shown = seconds

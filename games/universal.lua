@@ -3597,7 +3597,7 @@ end)
 Lets you walk through walls. Part makes the parts around you passable and puts each back once you
 leave it; Character makes your own parts passable; CFrame and Motor teleport you through a wall no
 thicker than Wall Size; FFlag changes AssemblyExtentsExpansionStudHundredth through setfflag and is
-offered only where the executor has it, a saved FFlag falling back to the first mode. With Spider
+hidden where unsupported. Saved FFlag profiles leave Phase off on those clients. With Spider
 on, Phase only acts while Shift is held.
 
 Character mode lists your parts once, and again only when the character is replaced or gains or
@@ -3613,6 +3613,11 @@ run(function()
 	local overlapCheck = OverlapParams.new()
 	overlapCheck.MaxParts = 9e9
 	local modified, fflag = {}
+	local executorName = (exec.Name or ''):lower()
+	-- A boolean-only setter cannot accept this numeric flag. Xeno has no documented setter.
+	local supportsPhaseFlag = exec.FFlag and type(setfflag) == 'function'
+		and not executorName:find('solara', 1, true)
+		and not executorName:find('xeno', 1, true)
 	local teleported
 	local inBox = {}
 	local charParts, charPartsOf, charPartsStale = {}, nil, true
@@ -3739,7 +3744,7 @@ run(function()
 			end
 		end,
 		FFlag = function()
-			if teleported then return end
+			if not supportsPhaseFlag or teleported then return end
 			setfflag('AssemblyExtentsExpansionStudHundredth', '-10000')
 			fflag = true
 		end
@@ -3760,7 +3765,7 @@ run(function()
 					end
 				end))
 	
-				if mode.value == 'FFlag' then
+				if supportsPhaseFlag and mode.value == 'FFlag' then
 					phase:clean(lplr.OnTeleport:Connect(function()
 						teleported = true
 						setfflag('AssemblyExtentsExpansionStudHundredth', '30')
@@ -3775,7 +3780,7 @@ run(function()
 	phase.autoWinAware = true
 	local modeList = {'Part', 'Character', 'CFrame', 'Motor'}
 	local modeTips = 'Part - Modifies parts collision status around you\nCharacter - Modifies the local collision status of the character\nCFrame - Teleports you past parts\nMotor - Same as CFrame with a bypass'
-	if exec.FFlag then
+	if supportsPhaseFlag then
 		table.insert(modeList, 'FFlag')
 		modeTips ..= '\nFFlag - Directly adjusts all physics collisions'
 	end
@@ -3787,6 +3792,17 @@ run(function()
 		end,
 		about = modeTips
 	})
+	if not supportsPhaseFlag then
+		-- Dropdowns fall back to their first option. Do not activate it on a profile import.
+		local loadPhase = phase.load
+		function phase:load(entry)
+			if entry[slinky:optionKey(self, 'Mode')] == 'FFlag' then
+				entry = table.clone(entry)
+				slinky:savedOn(entry, false)
+			end
+			return loadPhase(self, entry)
+		end
+	end
 	studLimit = phase:slider('Wall Size', {
 		min = 1,
 		max = 20,
@@ -7881,15 +7897,22 @@ run(function()
 	local idBox
 	local priority
 	local speed
-	local anim, animobject
+	local anim, animobject, stopped
 	
-	local function playAnimation(char)
+	local function stopAnimation()
+		if stopped then
+			stopped:Disconnect()
+			stopped = nil
+		end
 		local animcheck = anim
 		if animcheck then
 			anim = nil
 			animcheck:Stop()
 		end
-	
+	end
+
+	local function playAnimation(char)
+		stopAnimation()
 		local suc, res = pcall(function()
 			anim = char.Humanoid.Animator:LoadAnimation(animobject)
 		end)
@@ -7899,11 +7922,11 @@ run(function()
 			anim.Priority = Enum.AnimationPriority[priority.value]
 			anim:Play()
 			anim:AdjustSpeed(speed.value)
-			animationPlayer:clean(anim.Stopped:Connect(function()
+			stopped = anim.Stopped:Connect(function()
 				if currentanim == anim then
 					anim:Play()
 				end
-			end))
+			end)
 		else
 			notif('AnimationPlayer', 'failed to load anim : '..(res or 'invalid animation id'), 5, 'warning')
 		end
@@ -7913,20 +7936,22 @@ run(function()
 		toggled = function(on)
 			if on then
 				animobject = Instance.new('Animation')
+				local current = animobject
+				animationPlayer:clean(current)
+				animationPlayer:clean(function()
+					animobject = nil
+					stopAnimation()
+				end)
 				local suc, id = pcall(function()
 					return string.match(game:GetObjects('rbxassetid://'..idBox.value)[1].AnimationId, '%?id=(%d+)')
 				end)
+				if current ~= animobject then return end
 				animobject.AnimationId = 'rbxassetid://'..(suc and id or idBox.value)
 	
 				if entitylib.isAlive then
 					playAnimation(entitylib.character)
 				end
 				animationPlayer:clean(entitylib.Events.LocalAdded:Connect(playAnimation))
-				animationPlayer:clean(animobject)
-			else
-				if anim then
-					anim:Stop()
-				end
 			end
 		end,
 		about = 'Plays an animation of your choosing.\nEnter an animation id, then set its speed and priority.'
@@ -9394,6 +9419,24 @@ run(function()
 		outline.OutlineTransparency = 1 - outlineColor.opacity
 	end
 	
+	-- The camera-owned cape misses the character's accessory scaling pass.
+	-- Recompute from the original dimensions so repeated potions never compound.
+	local baseSize = Vector3.new(2, 4, 0.1)
+	local function fitCape(char)
+		local depth = char.Humanoid:FindFirstChild('BodyDepthScale')
+		local scale = depth and depth:IsA('NumberValue') and depth.Value > 0 and depth.Value or 1
+		local size = baseSize * scale
+		local torso = motor.Part1.Size
+		if part.Size ~= size then part.Size = size end
+		if motor.C0.Y ~= size.Y / 2 then
+			motor.C0 = CFrame.new(0, size.Y / 2, 0) * CFrame.Angles(0, math.rad(-90), 0)
+		end
+		local back = torso.Z * 0.45
+		if motor.C1.Y ~= torso.Y / 2 or math.abs(motor.C1.Z - back) > 0.0001 then
+			motor.C1 = CFrame.new(0, torso.Y / 2, back) * CFrame.Angles(0, math.rad(90), 0)
+		end
+	end
+
 	local function createMotor(char)
 		if motor then 
 			motor:Destroy() 
@@ -9407,8 +9450,7 @@ run(function()
 		motor.MaxVelocity = 0.08
 		motor.Part0 = part
 		motor.Part1 = char.Character:FindFirstChild('UpperTorso') or char.RootPart
-		motor.C0 = CFrame.new(0, 2, 0) * CFrame.Angles(0, math.rad(-90), 0)
-		motor.C1 = CFrame.new(0, motor.Part1.Size.Y / 2, 0.45) * CFrame.Angles(0, math.rad(90), 0)
+		fitCape(char)
 		motor.Parent = part
 	end
 	
@@ -9417,7 +9459,7 @@ run(function()
 			generation += 1
 			if on then
 				part = Instance.new('Part')
-				part.Size = Vector3.new(2, 4, 0.1)
+				part.Size = baseSize
 				part.CanCollide = false
 				part.CanQuery = false
 				part.Massless = true
@@ -9476,6 +9518,8 @@ run(function()
 						local want = char.Character:FindFirstChild('UpperTorso') or char.RootPart
 						if not (motor and motor.Parent == part and motor.Part1 == want) then
 							createMotor(char)
+						else
+							fitCape(char)
 						end
 						if motor then
 							local velo = math.min(char.RootPart.Velocity.Magnitude, 90)
@@ -10887,12 +10931,12 @@ run(function()
 		label = 'Chat Mover',
 		toggled = function(on)
 			if on then
-				task.spawn(function()
+				chatMover:clean(task.spawn(function()
 					textChatService:WaitForChild('ChatWindowConfiguration', 10)
 					if chatMover.enabled then
 						apply()
 					end
-				end)
+				end))
 			else
 				local config = textChatService:FindFirstChild('ChatWindowConfiguration')
 				if config and original ~= nil then

@@ -675,10 +675,43 @@ run(function()
 		if not playing and math.abs(camera.FieldOfView - base * RUN_FOV_MULT) > 0.05 then return end
 		tweenSprintFov(base)
 	end
-	local function sprintWithoutKnit(callback)
-		if inputService.TouchEnabled then
-			pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = not callback end)
+	-- MobileUI children are numbered by layout. Attack and Interact can precede Sprint.
+	local function hideSprintButton()
+		if not inputService.TouchEnabled then return end
+		local gui = lplr:FindFirstChildOfClass('PlayerGui')
+		if not gui then return end
+		local icons = {
+			['rbxassetid://96923204132884'] = true,
+			['rbxassetid://98564397399451'] = true
+		}
+		local hidden = setmetatable({}, {__mode = 'kv'})
+		local function inspect(button)
+			if not button:IsA('ImageButton') or not icons[button.Image] then return end
+			local mobile = gui:FindFirstChild('MobileUI')
+			if not mobile or not button:IsDescendantOf(mobile) then return end
+			local frame = button
+			while frame.Parent ~= mobile do frame = frame.Parent end
+			if frame:IsA('GuiObject') and frame.Visible then
+				hidden[frame] = button
+				frame.Visible = false
+			end
 		end
+		local function watchMobile(mobile)
+			if mobile.Name ~= 'MobileUI' then return end
+			sprint:clean(mobile.DescendantAdded:Connect(inspect))
+			for _, child in mobile:GetDescendants() do inspect(child) end
+		end
+		sprint:clean(gui.ChildAdded:Connect(watchMobile))
+		sprint:clean(function()
+			for frame, button in hidden do
+				if frame.Parent and button.Parent and icons[button.Image] then frame.Visible = true end
+			end
+			table.clear(hidden)
+		end)
+		local mobile = gui:FindFirstChild('MobileUI')
+		if mobile then watchMobile(mobile) end
+	end
+	local function sprintWithoutKnit(callback)
 		if callback then
 			sprint:clean(runService.Heartbeat:Connect(function()
 				local character = lplr.Character
@@ -710,12 +743,12 @@ run(function()
 	sprint = combat:module('Sprint', {
 		tab = 'Move',
 		toggled = function(on)
+			if on then hideSprintButton() end
 			if not bedwars.SprintController then
 				sprintWithoutKnit(on)
 				return
 			end
 			if on then
-				if inputService.TouchEnabled then pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = false end) end
 				old = bedwars.SprintController.stopSprinting
 				bedwars.SprintController.stopSprinting = function(...)
 					local call = old(...)
@@ -728,7 +761,6 @@ run(function()
 				sprint:clean(entitylib.Events.LocalAdded:Connect(function() bedwars.SprintController:stopSprinting() end))
 				bedwars.SprintController:stopSprinting()
 			else
-				if inputService.TouchEnabled then pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = true end) end
 				bedwars.SprintController:stopSprinting()
 			end
 		end,

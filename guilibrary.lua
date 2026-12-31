@@ -1837,10 +1837,14 @@ do
 		end
 	end
 
+	function anim.shutdown()
+		disconnect()
+		table.clear(anim.Active)
+	end
+
 	local function step(dt)
 		if slinky.loaded == nil then
-			disconnect()
-			table.clear(anim.Active)
+			anim.shutdown()
 			return
 		end
 		local keys = {}
@@ -3462,6 +3466,27 @@ local function addCorner(parent, radius)
 	return corner
 end
 
+-- A press can outlive its control. Keep only live service listeners until release or unload.
+local pendingInputs = {}
+local function watchInput(owner, first, second)
+	local destroyed
+	local function stop()
+		if not pendingInputs[stop] then return false end
+		pendingInputs[stop] = nil
+		first:Disconnect()
+		if second then second:Disconnect() end
+		if destroyed then destroyed:Disconnect() end
+		return true
+	end
+	pendingInputs[stop] = true
+	if slinky.loaded == nil then
+		stop()
+	else
+		destroyed = owner.Destroying:Connect(stop)
+	end
+	return stop
+end
+
 --[[ Lets a press drag gui, on its top 40 px or anywhere when window is given, and saves on release. Only
 the press that started the drag moves it: a touch keeps one InputObject for its whole life, so a
 second finger on the thumbstick does not pull the widget. ]]
@@ -3478,7 +3503,7 @@ local function addDragHandler(gui, window)
 				gui.AbsolutePosition.Y - input.Position.Y + guiService:GetGuiInset().Y
 			) / scale.Scale
 
-			local releaseConnection
+			local releaseConnection, stopDrag
 			local moveConnection = inputService.InputChanged:Connect(function(newInput)
 				if newInput == input or (input.UserInputType == Enum.UserInputType.MouseButton1 and newInput.UserInputType == Enum.UserInputType.MouseMovement) then
 					local position = newInput.Position
@@ -3493,11 +3518,11 @@ local function addDragHandler(gui, window)
 
 			releaseConnection = input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
-					moveConnection:Disconnect()
-					releaseConnection:Disconnect()
+					if not stopDrag() then return end
 					slinky:requestSave()
 				end
 			end)
+			stopDrag = watchInput(gui, moveConnection, releaseConnection)
 		end
 	end)
 end
@@ -3547,6 +3572,15 @@ local function cleanupConnection(connection)
 			return
 		end
 	end
+end
+
+local function drainConnections(owner)
+	local connections = owner.connections
+	if not connections then return end
+	for _, connection in connections do
+		cleanupConnection(connection)
+	end
+	table.clear(connections)
 end
 
 local tooltipsEnabled = true
@@ -6333,6 +6367,12 @@ button is not taken for Escape, and a text box letting go of the keyboard so Esc
 the typing. Each acts after its event, never inside it, and each signal is looked up under pcall. ]]
 function build.root()
 	addMaid(slinky)
+	slinky:clean(function()
+		for stop in pendingInputs do
+			pcall(stop)
+		end
+	end)
+	slinky:clean(ui.anim.shutdown)
 	gui = Instance.new('ScreenGui')
 	gui.Name = randomString()
 	gui.DisplayOrder = 9999999
@@ -11620,6 +11660,9 @@ function slinky:remove(obj)
 				pcall(component.flip, component)
 			end
 		end
+		if isModule or component.kind == 'legitModule' or component.kind == 'overlay' then
+			drainConnections(component)
+		end
 		if type(component.options) == 'table' then
 			for _, option in component.options do
 				removeRainbowSlider(option)
@@ -11901,18 +11944,21 @@ function slinky:unload()
 		if module.enabled then
 			module:flip()
 		end
+		drainConnections(module)
 	end
 
 	for _, module in orderedModules(self.legit.order) do
 		if module.enabled then
 			module:flip()
 		end
+		drainConnections(module)
 	end
 
 	for _, category in self.categories do
 		if category.kind == 'overlay' and category.switch.enabled then
 			category.switch:flip()
 		end
+		if category.kind == 'overlay' then drainConnections(category) end
 	end
 
 	if layout and layout.OpenLists then
@@ -12111,6 +12157,9 @@ else
 	local function watch(members, kind, name)
 		local known = quietFor(kind)
 		local own = {}
+		if kind == 'module' and name == 'PromptChanger' then
+			own.originalRanges, own.originalHolds = true, true
+		end
 		for key in members do
 			own[key] = true
 		end
@@ -12193,6 +12242,70 @@ cards, bind badges and lists that scroll by themselves. ColorDirty marks a colou
 the menu shut (see build.loops); RecentColors is the colour pickers' shared 'Recently used' row,
 newest first. ]]
 layout = {
+	-- Search-only names, indexed by the original module key. Shortcuts match whole queries.
+	SearchAliases = {
+		AimAssist = {'aa', 'bowassist'},
+		AnimationPlayer = {'setemote'},
+		AntiEffect = {'antieffects', 'stun', 'stundisabler'},
+		AntiFall = {'antivoid'},
+		Atmosphere = {'shaders'},
+		AutoBank = {'autochestsplit', 'autopchest'},
+		AutoBeekeeper = {'autobk'},
+		AutoBuy = {'ab'},
+		AutoCharge = {'autochargeproj'},
+		AutoClicker = {'ac'},
+		AutoConsume = {'autoeat'},
+		AutoPearl = {'aggro', 'autopearlaggro', 'pearlchase'},
+		AutoPickpocket = {'automimic'},
+		AutoQueueDodge = {'automatchdodge'},
+		AutoShoot = {'autocb'},
+		AutoTrixie = {'infinitetrixie'},
+		AutoWhim = {'autowhimelement'},
+		AutoWin = {'aw'},
+		BedProtector = {'autopatch', 'bedpatcher'},
+		Blink = {'fakelag'},
+		BlockPlates = {'bedplates', 'cropesp', 'potesp', 'trapesp'},
+		ChestSteal = {'as', 'autosteal', 'cs'},
+		Crosshair = {'xhair'},
+		CryptAura = {'autonecromancer'},
+		FalconAura = {'autofalconer'},
+		FastBreak = {'fb'},
+		FastPlace = {'fp'},
+		GeneratorESP = {'genesp'},
+		['Hit Color'] = {'hitvisuals'},
+		HitBoxes = {'hb'},
+		HitRateAdjuster = {'hitreg', 'hitregadjuster'},
+		InfiniteFly = {'inffly'},
+		InfiniteJump = {'ij', 'infjump'},
+		InfiniteStamina = {'infkrystal', 'infyamini'},
+		ItemESP = {'lootesp'},
+		Killaura = {'ka'},
+		KitDisplay = {'kitrender'},
+		KitESP = {'beeesp', 'beehiveesp'},
+		LongJump = {'lj'},
+		['Match Lookup'] = {'history', 'matchhistory', 'matchhistoryviewer', 'mh', 'viewmatchhistory'},
+		MotionBlur = {'mb'},
+		NameHider = {'nickhider', 'streamermode'},
+		NoClickDelay = {'ncd'},
+		NoFall = {'nf'},
+		Nuker = {'breaker'},
+		Optimizer = {'fpsboost', 'fpsbooster'},
+		Piercing = {'phasemine'},
+		ProjectileAimbot = {'pa', 'projaimbot'},
+		ProjectileAura = {'projaura'},
+		PromptChanger = {'fastproxprompt', 'interactextender', 'promptextender', 'promptmodifier'},
+		QuickBuy = {'shopclicker'},
+		Scaffold = {'autoblockup', 'autobridge'},
+		Speed = {'spd'},
+		SpinBot = {'sb'},
+		TerraAimbot = {'autoterra'},
+		TrapDisabler = {'antitrap', 'stundisabler'},
+		TriggerBot = {'tb'},
+		['UI Cleanup'] = {'topbarremover'},
+		Undisguise = {'streamermode'},
+		Velocity = {'antikb', 'antiknockback', 'kb', 'knockback'},
+		Viewmodel = {'vm'},
+	},
 	ColorDirty = true,
 	Entries = {},
 	Pages = {},
@@ -12230,6 +12343,7 @@ function layout.request(tab)
 end
 
 function layout.add(entry)
+	entry.CompactName = (entry.Name or ''):lower():gsub('[%s_%-]+', '')
 	table.insert(layout.Entries, entry)
 	layout.request(entry.Tab)
 	return entry
@@ -12247,10 +12361,18 @@ function layout.remove(card)
 	layout.request('*')
 end
 
-local function entryMatches(entry, query)
+local entryMatches = function(entry, query, compact)
 	if query == '' then return false end
 	for _, text in entry.Search do
 		if text:find(query, 1, true) then return true end
+	end
+	if compact == '' then return false end
+	if entry.CompactName:find(compact, 1, true) then return true end
+	local aliases = layout.SearchAliases[entry.Name]
+	if aliases then
+		for _, alias in aliases do
+			if alias == compact or (#compact >= 3 and alias:find(compact, 1, true)) then return true end
+		end
 	end
 	return false
 end
@@ -12265,11 +12387,12 @@ function layout.place(tab)
 	if not page or not page.Left then return end
 	local columns = layout.Columns
 	local searching = layout.Search ~= ''
+	local compact = tab == 'Search' and layout.Search:gsub('[%s_%-]+', '') or ''
 	local list = {}
 	for _, entry in layout.Entries do
 		local included
 		if tab == 'Search' then
-			included = searching and entryMatches(entry, layout.Search)
+			included = searching and entryMatches(entry, layout.Search, compact)
 		else
 			included = not searching and entry.Tab == tab
 		end
@@ -12379,7 +12502,7 @@ local function trackDrag(input, track, onMove, onEnd)
 	local isMouse = input.UserInputType == Enum.UserInputType.MouseButton1
 	local last = math.clamp((input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
 	onMove(last)
-	local releaseConnection
+	local releaseConnection, stopDrag
 	local moveConnection = inputService.InputChanged:Connect(function(newInput)
 		if newInput == input or (isMouse and newInput.UserInputType == Enum.UserInputType.MouseMovement) then
 			last = math.clamp((newInput.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
@@ -12388,11 +12511,11 @@ local function trackDrag(input, track, onMove, onEnd)
 	end)
 	releaseConnection = input.Changed:Connect(function()
 		if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
-			moveConnection:Disconnect()
-			releaseConnection:Disconnect()
+			if not stopDrag() then return end
 			if onEnd then onEnd(last) end
 		end
 	end)
+	stopDrag = watchInput(track, moveConnection, releaseConnection)
 end
 
 local function isPress(input)
@@ -12907,7 +13030,7 @@ components.keybind = function(props, children, api)
 		local press, pressEnd
 		local function release()
 			if pressEnd then
-				pressEnd:Disconnect()
+				pressEnd()
 				pressEnd = nil
 			end
 			if press then
@@ -12924,11 +13047,11 @@ components.keybind = function(props, children, api)
 			local kind = input.UserInputType
 			if press or not self.hold or (kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1) then return end
 			press = input
-			pressEnd = inputService.InputEnded:Connect(function(ended)
+			pressEnd = watchInput(button, inputService.InputEnded:Connect(function(ended)
 				if ended == input or (kind == Enum.UserInputType.MouseButton1 and ended.UserInputType == kind) then
 					release()
 				end
-			end)
+			end))
 			self.triggered:Fire(true)
 			button.BackgroundColor3 = api.enabled and theme.Accent() or theme.Bar
 		end)
@@ -14808,17 +14931,17 @@ components.dropdown = function(props, children, api)
 		ui.pushEscape(closeList, closeList, function()
 			return box.Open == true
 		end)
-		box.Watch = inputService.InputBegan:Connect(function(input)
+		box.Watch = watchInput(button, inputService.InputBegan:Connect(function(input)
 			if not (isPress(input) or input.UserInputType == Enum.UserInputType.MouseButton2) then return end
 			if not ui.within(Vector2.new(input.Position.X, input.Position.Y), button.AbsolutePosition, button.AbsoluteSize) then
 				closeList()
 			end
-		end)
+		end))
 		animate()
 	end
 	function closeList()
 		if box.Watch then
-			box.Watch:Disconnect()
+			box.Watch()
 			box.Watch = nil
 		end
 		layout.OpenLists[closeList] = nil
@@ -14830,6 +14953,14 @@ components.dropdown = function(props, children, api)
 		title.Visible = true
 		animate()
 	end
+	button.Destroying:Connect(function()
+		if box.Watch then
+			box.Watch()
+			box.Watch = nil
+			layout.OpenLists[closeList] = nil
+			ui.popEscape(closeList)
+		end
+	end)
 
 	function component:setChoices(list)
 		props.choices = list or {}
@@ -14988,12 +15119,12 @@ components.gui = function(props, children, api)
 	-- Shown and hidden with the menu by layout.MenuShown, from the menu's deferred Visible watcher.
 	-- Tabs the layout left marked while the menu was shut are placed as it opens. Only a request:
 	-- nothing is written inside the property change.
-	clickgui:GetPropertyChangedSignal('Visible'):Connect(function()
+	slinky:clean(clickgui:GetPropertyChangedSignal('Visible'):Connect(function()
 		local pending = next(layout.Dirty)
 		if pending ~= nil and clickgui.Visible then
 			layout.request(pending)
 		end
-	end)
+	end))
 
 	--[[ No panel, as Slinky has none: the tab bar and the cards are laid straight onto the screen from
 	12 down, with no height of their own, and whatever is past the screen's foot is cut there. The
@@ -17363,10 +17494,7 @@ components.legitModule = function(props, children, api)
 		view.Switch:Set(self.enabled)
 
 		if not self.enabled then
-			for _, v in self.connections do
-				cleanupConnection(v)
-			end
-			table.clear(self.connections)
+			drainConnections(self)
 		end
 
 		slinky:requestSave()
@@ -17588,15 +17716,13 @@ components.module = function(props, children, api)
 			self.bind.mobile.BackgroundColor3 = self.enabled and theme.Accent() or theme.Bar
 		end
 
-		if fromBind and not quiet and slinky.loaded and not slinky.applying and slinky.toggleNotifications and slinky.toggleNotifications.enabled then
+		if fromBind and not quiet and slinky.loaded and not slinky.applying and slinky.toggleNotifications and slinky.toggleNotifications.enabled
+			and not (props.quietBind and props.quietBind(enabled)) then
 			slinky:notify('Pistonware', (self.enabled and 'Enabled ' or 'Disabled ')..(self.label or props.name), 2)
 		end
 
 		if not self.enabled then
-			for _, v in self.connections do
-				cleanupConnection(v)
-			end
-			table.clear(self.connections)
+			drainConnections(self)
 		end
 
 		if slinky.loaded ~= nil then
@@ -17668,7 +17794,7 @@ components.module = function(props, children, api)
 				task.wait()
 			until (os.clock() - holdtime) > 1 or not isHeld or not clickgui.Visible
 
-			if isHeld and clickgui.Visible then
+			if isHeld and slinky.loaded ~= nil and view.Header.Parent and clickgui.Visible then
 				if slinky.threadFix then
 					setthreadidentity(8)
 				end
@@ -17682,9 +17808,9 @@ components.module = function(props, children, api)
 					end
 				end
 
-				local connection
-				connection = inputService.InputBegan:Connect(function(input)
-					if input.UserInputType == Enum.UserInputType.Touch then
+				local stopPlacement
+				local connection = inputService.InputBegan:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.Touch and stopPlacement() then
 						if slinky.threadFix then
 							setthreadidentity(8)
 						end
@@ -17700,9 +17826,9 @@ components.module = function(props, children, api)
 							end
 						end
 
-						connection:Disconnect()
 					end
 				end)
+				stopPlacement = watchInput(view.Header, connection)
 			end
 		end
 
@@ -17749,7 +17875,7 @@ function ui.dragBy(handle, target, enabled)
 			target.AbsolutePosition.Y - input.Position.Y + guiService:GetGuiInset().Y
 		) / scale.Scale
 		local isMouse = input.UserInputType == Enum.UserInputType.MouseButton1
-		local releaseConnection
+		local releaseConnection, stopDrag
 		local moveConnection = inputService.InputChanged:Connect(function(newInput)
 			if newInput == input or (isMouse and newInput.UserInputType == Enum.UserInputType.MouseMovement) then
 				local position = newInput.Position
@@ -17762,11 +17888,11 @@ function ui.dragBy(handle, target, enabled)
 		end)
 		releaseConnection = input.Changed:Connect(function()
 			if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
-				moveConnection:Disconnect()
-				releaseConnection:Disconnect()
+				if not stopDrag() then return end
 				slinky:requestSave()
 			end
 		end)
+		stopDrag = watchInput(handle, moveConnection, releaseConnection)
 	end)
 end
 
@@ -17798,10 +17924,7 @@ components.overlay = function(props, children, api)
 				window.Visible = callback and (clickgui.Visible or component.pinned)
 
 				if not callback then
-					for _, v in component.connections do
-						cleanupConnection(v)
-					end
-					table.clear(component.connections)
+					drainConnections(component)
 				end
 
 				if props.toggled then
@@ -19193,13 +19316,13 @@ components.range = function(props, children, api)
 	end
 	local function setFollow(on)
 		if on and not follow then
-			follow = runService.RenderStepped:Connect(function()
+			follow = watchInput(holder, runService.RenderStepped:Connect(function()
 				if tip and tip.Label.Visible then
 					placeTip(false)
 				end
-			end)
+			end))
 		elseif not on and follow then
-			follow:Disconnect()
+			follow()
 			follow = nil
 		end
 	end
