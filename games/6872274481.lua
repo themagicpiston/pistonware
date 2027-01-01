@@ -17325,7 +17325,10 @@ over every chimney, within 80 studs for a Santa player and 20 for anyone else, s
 off while ours are up, the filtered out ones too, and on again with the module. That marker also counts
 down to the chimney's next payout, so Show Timer puts the seconds on our icon (chimneyTime): only a
 claimed silver chimney has a NextActivation, every 30 s, and it pays the players of the team that
-claimed it, so only your own team's are counted. The game adds these tags on its own thread
+claimed it, so only your own team's are counted. Fishing spots carry no tag: the game puts a model
+in the workspace for each, FishPondOne or the better FishPondTwo (Chroma or Spirit after that with a
+kit skin), so those go by their names, and their icon is a piece of their own water, whose colour
+tells the two apart. The game adds the tags on its own thread
 at identity 2, and a billboard parented to slinky.gui (CoreGui or gethui where the identity can be
 set) from that thread fails, so the tag signals only note what came and went and the module's own
 loop builds and removes. Some executors drop a raised identity when the thread yields, so it is
@@ -17380,11 +17383,15 @@ run(function()
 		return left > 0 and tostring(math.ceil(left)) or nil
 	end
 
+	local WATER = 'water'
+	-- The icon's share of its card: 28 of 36 pixels, a whole 4 on every side.
+	local INSIDE = 28 / 36
 	local espKits = {
 		santa = {'SantaChimney', chimneyIcon},
 		alchemist = {'alchemist_ingedients', 'wild_flower'},
 		beekeeper = {'bee', 'bee'},
 		bigman = {'treeOrb', 'natures_essence_1'},
+		fisherman = {nil, WATER},
 		ghost_catcher = {'ghost', 'ghost_orb'},
 		metal_detector = {'hidden-metal', 'iron'},
 		sheep_herder = {'SheepModel', 'purple_hay_bale'},
@@ -17413,7 +17420,49 @@ run(function()
 		table.clear(gameMarkers)
 	end
 
-	-- The item whose icon goes over ent, nil for none.
+	-- Whether ent, which came with one of the kit's signals, is for it: the workspace's bring everything.
+	local function isFor(kit, ent)
+		return kit[1] ~= nil or ent.Name:find('^FishPond') ~= nil
+	end
+
+	local function allOf(kit)
+		if kit[1] then return collectionService:GetTagged(kit[1]) end
+		local spots = {}
+		for _, v in workspace:GetChildren() do
+			if isFor(kit, v) then table.insert(spots, v) end
+		end
+		return spots
+	end
+
+	local function signalsOf(kit)
+		if not kit[1] then return workspace.ChildAdded, workspace.ChildRemoved end
+		return collectionService:GetInstanceAddedSignal(kit[1]), collectionService:GetInstanceRemovedSignal(kit[1])
+	end
+
+	--[[ Makes image the water of a fishing spot: the pool's colour as it looks through the glass it is made
+	of, under the pool's own texture. Only a fifth of that is shown, four times over each other, or its thin
+	lines are lost at this size. ]]
+	local function drawWater(image, part)
+		local texture = part:FindFirstChildOfClass('Texture')
+		image.BackgroundColor3 = Color3.new(part.Color.R * 0.75, part.Color.G * 0.7, part.Color.B * 0.88)
+		image.BackgroundTransparency = 0
+		for layer = 1, texture and 4 or 1 do
+			local water = image
+			if layer > 1 then
+				water = Instance.new('ImageLabel')
+				water.Name = 'Water'
+				water.Size = UDim2.fromScale(1, 1)
+				water.BackgroundTransparency = 1
+				water.Parent = image
+			end
+			water.Image = texture and texture.Texture or ''
+			water.ScaleType = Enum.ScaleType.Tile
+			water.TileSize = UDim2.fromScale(5, 5)
+			loaderStyle.corner(water, 4)
+		end
+	end
+
+	-- The item whose icon goes over ent, WATER for a fishing spot, nil for none.
 	local function iconFor(kit, ent)
 		local icon = kit[2]
 		if type(icon) == 'function' then return icon(ent) end
@@ -17503,13 +17552,19 @@ run(function()
 			loaderStyle.stroke(plate).Enabled = background.enabled
 			local image = Instance.new('ImageLabel')
 			image.Name = 'Icon'
-			image.Size = background.enabled and UDim2.fromScale(0.8, 0.8) or UDim2.fromScale(1, 1)
+			image.Size = background.enabled and UDim2.fromScale(INSIDE, INSIDE) or UDim2.fromScale(1, 1)
 			image.Position = UDim2.fromScale(0.5, 0.5)
 			image.AnchorPoint = Vector2.new(0.5, 0.5)
 			image.BackgroundTransparency = 1
 			image.BorderSizePixel = 0
-			local iconOk, iconImage = pcall(bedwars.getIcon, {itemType = icon}, true)
-			image.Image = iconOk and type(iconImage) == 'string' and iconImage or ''
+			if icon == WATER then
+				drawWater(image, part)
+				-- In the middle of the surface. The offset turns with the part, and a pool is a cylinder on its side.
+				billboard.StudsOffsetWorldSpace = part.CFrame:VectorToObjectSpace(Vector3.new(0, part.Size.X / 2, 0))
+			else
+				local iconOk, iconImage = pcall(bedwars.getIcon, {itemType = icon}, true)
+				image.Image = iconOk and type(iconImage) == 'string' and iconImage or ''
+			end
 			image.Parent = plate
 		end)
 		if ok then return billboard end
@@ -17600,11 +17655,14 @@ run(function()
 							for _, name in kits do
 								local kit = espKits[name]
 								if kit then
-									table.insert(connections, collectionService:GetInstanceAddedSignal(kit[1]):Connect(function(ent)
+									local came, went = signalsOf(kit)
+									table.insert(connections, came:Connect(function(ent)
+										if not isFor(kit, ent) then return end
 										removing[ent] = nil
 										pending[ent] = iconFor(kit, ent)
 									end))
-									table.insert(connections, collectionService:GetInstanceRemovedSignal(kit[1]):Connect(function(ent)
+									table.insert(connections, went:Connect(function(ent)
+										if not isFor(kit, ent) then return end
 										pending[ent] = nil
 										removing[ent] = true
 									end))
@@ -17614,7 +17672,7 @@ run(function()
 						for _, name in kits do
 							local kit = espKits[name]
 							if kit then
-								for _, v in collectionService:GetTagged(kit[1]) do
+								for _, v in allOf(kit) do
 									if name == 'santa' then
 										pcall(hideGameMarker, v)
 									end
@@ -17654,7 +17712,7 @@ run(function()
 				clearAll()
 			end
 		end,
-		about = 'Highlights things your kit collects, like bees and orbs.'
+		about = 'Highlights things your kit collects, like bees, orbs and fishing spots.'
 	})
 
 	scale = kitESP:slider('Scale', {
@@ -17681,7 +17739,7 @@ run(function()
 			eachBillboard(function(billboard)
 				billboard.Plate.BackgroundTransparency = 1 - (callback and color.opacity or 0)
 				billboard.Plate.UIStroke.Enabled = callback
-				billboard.Plate.Icon.Size = callback and UDim2.fromScale(0.8, 0.8) or UDim2.fromScale(1, 1)
+				billboard.Plate.Icon.Size = callback and UDim2.fromScale(INSIDE, INSIDE) or UDim2.fromScale(1, 1)
 			end)
 		end,
 		default = true
