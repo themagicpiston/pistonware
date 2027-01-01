@@ -11922,7 +11922,7 @@ dropped because its hold was let go from outside (a death, AutoConsume turned of
 hand moved in between. The item goes in hand the way the game's equipItem puts it there (HandInvItem, then SetInvItem; StartConsume follows
 without waiting for the reply, since the server gets them in that order), and the previous hand goes
 back after unless something else took the hand. That swap has to be answered before the next item
-(knitless.handSends): with two on the way the server refused the item.
+(store.handSends): with two on the way the server refused the item.
 
 The hand is held (knitless.holdHand) from before StartConsume until just after the reply: the server
 times a drink from StartConsume, and a swap in between (Killaura's sword, the aura's bow or raven)
@@ -11950,11 +11950,11 @@ function knitless.consumeOnce(call, args, item, wait, again, via)
 	knitless.handBusyLogged = nil
 	local function hand(tool)
 		link.Value = tool
-		knitless.handSends = (knitless.handSends or 0) + 1
+		store.handSends = (store.handSends or 0) + 1
 		local fine, err = pcall(function()
 			bedwars.Client:Get(remotes.EquipItem):CallServer({hand = tool or false})
 		end)
-		knitless.handSends -= 1
+		store.handSends -= 1
 		if not fine then
 			via.log('ConsumeItem: SetInvItem failed: '..tostring(err))
 		end
@@ -11977,7 +11977,7 @@ function knitless.consumeOnce(call, args, item, wait, again, via)
 		local stop = os.clock() + 0.5
 		repeat
 			task.wait()
-		until (knitless.handSends or 0) <= 0 or os.clock() > stop
+		until (store.handSends or 0) <= 0 or os.clock() > stop
 		if lostHand() or not item.Parent or (link and link.Value ~= previous) then
 			return nil, false, true
 		end
@@ -23145,7 +23145,7 @@ run(function()
 					-- until the hand is back and what it did to your health has come in
 					local stop = os.clock() + 0.5
 					task.wait(0.05)
-					while (knitless.handSends or 0) > 0 and os.clock() < stop do task.wait() end
+					while (store.handSends or 0) > 0 and os.clock() < stop do task.wait() end
 				end
 			until not eaten or not current()
 		end)
