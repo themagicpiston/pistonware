@@ -328,10 +328,17 @@ end
 --[[ Runs one module block at the raised identity. A block that throws costs only its own modules: the
 error goes to the buffer and every later block still registers, the sessioninfo library other files
 capture among them. main.lua pcalls this file, so an uncaught error here would stop the rest of it
-silently. ]]
+silently. Between two blocks the game gets a frame once they have taken long enough (main.lua's pace); a boot that
+was replaced or unloaded in that frame stops building. ]]
+local bootPace, bootSlinky = shared.PistonwarePace, shared.slinky
 local run = function(func)
+	if shared.slinky ~= bootSlinky then return end
+	if bootPace then
+		bootPace.step()
+		if shared.slinky ~= bootSlinky then return end
+	end
 	local ok, err = callWithThreadFix(func)
-	if not ok then
+	if not ok and shared.slinky == bootSlinky then
 		bufferError('universal.module', err, {traceback = err})
 	end
 end
@@ -3620,6 +3627,10 @@ run(function()
 		and not executorName:find('xeno', 1, true)
 	local teleported
 	local inBox = {}
+	--[[ The box Part searches reaches 3.5 studs past you on every side, so in between two searches it is enough to
+	wait this long or to have moved this far. ]]
+	local SEARCH_EVERY, SEARCH_STEP = 0.012, 0.5
+	local searchedAt, searchedFrom, searchedOpen = 0, Vector3.zero, false
 	local charParts, charPartsOf, charPartsStale = {}, nil, true
 	local charWatch = {}
 
@@ -3676,6 +3687,7 @@ run(function()
 		end
 		table.clear(modified)
 		table.clear(inBox)
+		searchedAt = 0
 		dropCharacterParts()
 		fflag = nil
 	end
@@ -3687,17 +3699,31 @@ run(function()
 
 	local functions = {
 		Part = function()
+			-- With Spider on and Shift up nothing is made passable. Once the last part is solid again there is nothing to do.
+			local opens = not spider.enabled or spiderShift
+			if not opens and next(modified) == nil then
+				searchedAt = 0
+				return
+			end
+			local root = entitylib.character.RootPart
+			local now, cframe = os.clock(), root.CFrame
+			if opens == searchedOpen and now >= searchedAt and now - searchedAt < SEARCH_EVERY
+				and (cframe.Position - searchedFrom).Magnitude < SEARCH_STEP then
+				return
+			end
+			searchedAt, searchedFrom, searchedOpen = now, cframe.Position, opens
+
 			local chars = {gameCamera, lplr.Character}
 			for _, v in entitylib.List do
 				table.insert(chars, v.Character)
 			end
 			setFilter(overlapCheck, chars)
 
-			local parts = workspace:GetPartBoundsInBox(entitylib.character.RootPart.CFrame + Vector3.new(0, 1, 0), entitylib.character.RootPart.Size + Vector3.new(7, entitylib.character.HipHeight, 7), overlapCheck)
+			local parts = workspace:GetPartBoundsInBox(cframe + Vector3.new(0, 1, 0), root.Size + Vector3.new(7, entitylib.character.HipHeight, 7), overlapCheck)
 			table.clear(inBox)
 			for _, part in parts do
 				inBox[part] = true
-				if part.CanCollide and (not spider.enabled or spiderShift) then
+				if opens and part.CanCollide then
 					modified[part] = true
 					part.CanCollide = false
 				end
@@ -3981,6 +4007,9 @@ run(function()
 	rayCheck.RespectCanCollide = true
 	local active, truss
 	local trussAt, trussPos
+	-- While no wall is in reach it is felt for this often, not every physics step. On one it is every step.
+	local FEEL_EVERY = 0.012
+	local feltAt = 0
 
 	--[[ The climb speed, less the closer a ceiling is, down to nothing CEILING_ROOM below it. Pressed against
 	one at full speed the server has you inside it, and you suffocate. A flat box is cast up from the
@@ -4038,18 +4067,23 @@ run(function()
 							placeTruss(Vector3.zero)
 						end
 					elseif entitylib.isAlive then
+						spiderShift = inputService:IsKeyDown(Enum.KeyCode.LeftShift)
+						local vec = entitylib.character.Humanoid.MoveDirection * 2.5
+						if not active and mode.value ~= 'Part' then
+							local now = os.clock()
+							if vec == Vector3.zero or now >= feltAt and now - feltAt < FEEL_EVERY then return end
+							feltAt = now
+						end
+
 						local root = entitylib.character.RootPart
 						local chars = {gameCamera, lplr.Character, truss}
 						for _, v in entitylib.List do
 							table.insert(chars, v.Character)
 						end
-
-						spiderShift = inputService:IsKeyDown(Enum.KeyCode.LeftShift)
 						setFilter(rayCheck, chars)
 						rayCheck.CollisionGroup = root.CollisionGroup
 	
 						if mode.value ~= 'Part' then
-							local vec = entitylib.character.Humanoid.MoveDirection * 2.5
 							local ray = workspace:Raycast(atFeet(root), vec, rayCheck)
 							if active and not ray then
 								root.Velocity = Vector3.new(root.Velocity.X, 0, root.Velocity.Z)
@@ -5223,14 +5257,15 @@ bars, team or manual colours and a red flash when they take damage; Override tar
 box in fixed border and fill colours. Without the Drawing library it warns and turns off; that is
 checked by use, since some executors hand Drawing over as userdata.
 
-The frame loop is kept cheap. WorldToViewportPoint is called as a plain function, not with ':'
-through __namecall and the hook Pistonware keeps there: on Potassium that costs about a microsecond
-and 48 bytes of garbage a call, at three a player every frame. Every Drawing write goes through set,
+The frame loop is kept cheap. Screen points come from the library's view instead of WorldToViewportPoint,
+at three a player every frame. Every Drawing write goes through set,
 which skips a value equal to the last one written, and whether each player is shown is kept so most
 frames touch nothing. A new Color3, Vector2 or CFrame per write would be about 20 objects a box a
 frame, some 4.6 MB a second at 500 fps, and makes the collector stall the game: option colours are
-made once per change, boxes keep the pixel values they last drew, and box corners are worked out in
-vector maths except when looking straight up or down.
+made once per change, and a box and its bar are written only when they moved by a pixel. The corners of a 2D
+box lie in the camera's own plane, so they are worked out from the one point of the root; within a stud of
+the camera the points are asked for one by one. The automatic colour is looked up ten times a second and at
+once when a friend, the friends' colour or the player changes.
 
 Everything runs at the raised identity: where Drawing is built from GUI objects in a protected
 container (on phones, see slinky.drawing) a write without it can fail, and a RenderStepped callback
@@ -5272,11 +5307,8 @@ run(function()
 	local DROP_OFFSET = Vector2.new(1, 1)
 	local BACKGROUND_PADDING = Vector2.new(8, 4)
 
-	local worldToViewport
-	local function screenPoint(pos)
-		worldToViewport = worldToViewport or gameCamera.WorldToViewportPoint
-		return worldToViewport(gameCamera, pos)
-	end
+	local view = slinky.libraries.view
+	local screenPoint = view.point
 
 	local function espWorldToViewport(pos)
 		local newpos = screenPoint(pos)
@@ -5352,7 +5384,19 @@ run(function()
 		return color, alpha
 	end
 
-	local function baseColor(ent)
+	local AUTOMATIC_EVERY = 0.1
+	local automatic = setmetatable({}, {__mode = 'k'})
+	local function automaticColor(ent, now)
+		local known, ask = automatic[ent], entitylib.getEntityColor
+		if not known or known.Ask ~= ask or now >= known.Until or now < known.Until - AUTOMATIC_EVERY then
+			known = known or {}
+			known.Ask, known.Until, known.Color = ask, now + AUTOMATIC_EVERY, ask(ent)
+			automatic[ent] = known
+		end
+		return known.Color
+	end
+
+	local function baseColor(ent, now)
 		if overrideTarget.enabled then
 			return optionColor(targetColor)
 		end
@@ -5360,14 +5404,14 @@ run(function()
 			local friendly = ent.Friend or not ent.Targetable
 			return optionColor(friendly and friendColor or color)
 		end
-		return entitylib.getEntityColor(ent) or optionColor(color)
+		return automaticColor(ent, now) or optionColor(color)
 	end
 
 	local function entityColor(ent, now)
 		if overrideTarget.enabled then
-			return baseColor(ent)
+			return baseColor(ent, now)
 		end
-		return hurtTint(ent, now, baseColor(ent))
+		return hurtTint(ent, now, baseColor(ent, now))
 	end
 
 	local function applyProps(obj, props)
@@ -5404,24 +5448,23 @@ run(function()
 			cache = {}
 			bars[entityESP] = cache
 		end
-		if cache.X ~= x or cache.TrackTop ~= trackTop or cache.TrackBottom ~= trackBottom
-			or cache.BarBottom ~= barBottom or cache.BarTop ~= barTop then
-			cache.X, cache.TrackTop, cache.TrackBottom, cache.BarBottom, cache.BarTop = x, trackTop, trackBottom, barBottom, barTop
-			cache.TrackFrom, cache.TrackTo = Vector2.new(x, trackTop), Vector2.new(x, trackBottom)
-			cache.BarFrom, cache.BarTo = Vector2.new(x, barBottom), Vector2.new(x, barTop)
-		end
-		if cache.Fraction ~= fraction then
-			cache.Fraction = fraction
-			cache.Color = Color3.fromHSV(fraction / 2.5, 0.89, 0.75)
-		end
 		local track, bar = entityESP.HealthBorder, entityESP.HealthLine
-		if track then
-			setLine(track, cache.TrackFrom, cache.TrackTo)
-		end
 		if bar then
 			set(bar, 'Visible', fraction > 0)
-			setLine(bar, cache.BarFrom, cache.BarTo)
-			set(bar, 'Color', cache.Color)
+			if cache.Fraction ~= fraction then
+				bar.Color = Color3.fromHSV(fraction / 2.5, 0.89, 0.75)
+				cache.Fraction = fraction
+			end
+		end
+		if cache.X ~= x or cache.TrackTop ~= trackTop or cache.TrackBottom ~= trackBottom
+			or cache.BarBottom ~= barBottom or cache.BarTop ~= barTop then
+			if track then
+				track.From, track.To = Vector2.new(x, trackTop), Vector2.new(x, trackBottom)
+			end
+			if bar then
+				bar.From, bar.To = Vector2.new(x, barBottom), Vector2.new(x, barTop)
+			end
+			cache.X, cache.TrackTop, cache.TrackBottom, cache.BarBottom, cache.BarTop = x, trackTop, trackBottom, barBottom, barTop
 		end
 	end
 
@@ -5566,6 +5609,7 @@ run(function()
 	end
 
 	local function espUpdated(ent)
+		automatic[ent] = nil
 		local shown = reference[ent] ~= nil
 		if passes(ent) ~= shown then
 			if shown then
@@ -5622,67 +5666,117 @@ run(function()
 			setAll(entityESP, false)
 			return nil
 		end
-		local rootPos, rootVis = screenPoint(position)
+		local rootPos, rootVis = screenPoint(position, true)
 		setAll(entityESP, rootVis)
 		return rootVis and rootPos or nil, position
 	end
 
-	local function draw2D(ent, entityESP, origin, menuOpen, now, camera)
-		local rootPos, position = screenRoot(ent, entityESP, origin, menuOpen)
-		if not rootPos then return end
-
+	-- The camera for this frame, and how a step to the right and up on the screen reads from it.
+	local lens = {}
+	local function readLens(camera)
+		lens.Frame, lens.Scale, lens.CenterX, lens.CenterY, lens.Width, lens.Height = view.lens()
 		local lookDir = camera.LookVector
-		local right = lookDir:Cross(Vector3.yAxis)
-		local topWorld, bottomWorld
+		local right, up = lookDir:Cross(Vector3.yAxis), nil
 		if right.Magnitude > 1e-4 then
 			right = right.Unit
-			local up = right:Cross(lookDir).Unit
-			topWorld = position + right * 2 + up * ent.HipHeight
-			bottomWorld = position - right * 2 - up * (ent.HipHeight + 1)
+			up = right:Cross(lookDir).Unit
 		else
-			local look = CFrame.lookAlong(position, lookDir)
-			topWorld = (look * CFrame.new(2, ent.HipHeight, 0)).Position
-			bottomWorld = (look * CFrame.new(-2, -ent.HipHeight - 1, 0)).Position
+			local look = CFrame.lookAlong(Vector3.zero, lookDir)
+			right, up = look.RightVector, look.UpVector
 		end
-		local topPos = screenPoint(topWorld)
-		local bottomPos = screenPoint(bottomWorld)
-		local width, height = math.abs(topPos.X - bottomPos.X), math.abs(topPos.Y - bottomPos.Y)
-		local left, top = rootPos.X - width / 2, rootPos.Y - height / 2
+		lens.Right, lens.Up = right, up
+		if lens.Frame then
+			lens.SideX, lens.SideY = lens.Frame:VectorToObjectSpace(right), lens.Frame:VectorToObjectSpace(up)
+		end
+	end
+
+	-- The root on the screen, and the width and height of the box round it. nil when it is not to be seen.
+	local function boxAround(ent, entityESP, origin, menuOpen)
+		local frame, root = lens.Frame, ent.RootPart
+		if frame and not menuOpen and root and root.Parent then
+			local position = root.Position
+			if origin and (origin - position).Magnitude > range.value then
+				setAll(entityESP, false)
+				return nil
+			end
+			local at = frame:PointToObjectSpace(position)
+			local atX, atY, depth = at.X, at.Y, -at.Z
+			if depth <= 0 then
+				setAll(entityESP, false)
+				return nil
+			end
+			if depth > 1 then
+				local scale = lens.Scale
+				local zoom = scale / depth
+				local x, y = lens.CenterX + atX * zoom, lens.CenterY - atY * zoom
+				local visible = x >= 0 and x <= lens.Width and y >= 0 and y <= lens.Height
+				setAll(entityESP, visible)
+				if not visible then return nil end
+
+				local sideX, sideY, high = lens.SideX, lens.SideY, ent.HipHeight
+				local low = high + 1
+				local topZoom = scale / (depth - sideX.Z * 2 - sideY.Z * high)
+				local lowZoom = scale / (depth + sideX.Z * 2 + sideY.Z * low)
+				local width = (atX + sideX.X * 2 + sideY.X * high) * topZoom - (atX - sideX.X * 2 - sideY.X * low) * lowZoom
+				local height = (atY + sideX.Y * 2 + sideY.Y * high) * topZoom - (atY - sideX.Y * 2 - sideY.Y * low) * lowZoom
+				return x, y, math.abs(width), math.abs(height)
+			end
+		end
+
+		local rootPos, position = screenRoot(ent, entityESP, origin, menuOpen)
+		if not rootPos then return nil end
+		local topPos = screenPoint(position + lens.Right * 2 + lens.Up * ent.HipHeight)
+		local bottomPos = screenPoint(position - lens.Right * 2 - lens.Up * (ent.HipHeight + 1))
+		return rootPos.X, rootPos.Y, math.abs(topPos.X - bottomPos.X), math.abs(topPos.Y - bottomPos.Y)
+	end
+
+	local function draw2D(ent, entityESP, origin, menuOpen, now)
+		local rootX, rootY, width, height = boxAround(ent, entityESP, origin, menuOpen)
+		if not rootX then return end
+
+		local left, top = rootX - width / 2, rootY - height / 2
 		local box = boxes[entityESP]
 		if not box then
 			box = {}
 			boxes[entityESP] = box
 		end
+		local main, border, fill = entityESP.Main, entityESP.Border, entityESP.Fill
 		local x, y, w, h = math.floor(left), math.floor(top), math.floor(width), math.floor(height)
 		if box.X ~= x or box.Y ~= y or box.W ~= w or box.H ~= h then
+			local boxPos, boxSize = Vector2.new(x, y), Vector2.new(w, h)
+			if main then
+				main.Position, main.Size = boxPos, boxSize
+			end
+			if border then
+				border.Position, border.Size = boxPos, boxSize
+			end
+			if fill then
+				fill.Position, fill.Size = boxPos, boxSize
+			end
 			box.X, box.Y, box.W, box.H = x, y, w, h
-			box.Pos, box.Size = Vector2.new(x, y), Vector2.new(w, h)
 		end
-		local boxPos, boxSize = box.Pos, box.Size
 		local color = entityColor(ent, now)
-		local main, border, fill = entityESP.Main, entityESP.Border, entityESP.Fill
-		if main then
-			set(main, 'Position', boxPos)
-			set(main, 'Size', boxSize)
-			set(main, 'Color', color)
-		end
-		if border then
-			set(border, 'Position', boxPos)
-			set(border, 'Size', boxSize)
+		if main and box.Color ~= color then
+			main.Color = color
+			box.Color = color
 		end
 		if fill then
 			local fillColor, fillAlpha = fillFor(ent, now, color, 0.25)
-			set(fill, 'Position', boxPos)
-			set(fill, 'Size', boxSize)
-			set(fill, 'Color', fillColor)
-			set(fill, 'Transparency', fillAlpha)
+			if box.FillColor ~= fillColor then
+				fill.Color = fillColor
+				box.FillColor = fillColor
+			end
+			if box.FillAlpha ~= fillAlpha then
+				fill.Transparency = fillAlpha
+				box.FillAlpha = fillAlpha
+			end
 		end
 		if entityESP.HealthLine or entityESP.HealthBorder then
 			drawHealthBar(entityESP, ent, left, top, top + height)
 		end
 		local text = entityESP.Text
 		if text then
-			local textPos = Vector2.new(rootPos.X, top - 28) // 1
+			local textPos = Vector2.new(rootX, top - 28) // 1
 			set(text, 'Color', color)
 			set(text, 'Position', textPos)
 			if entityESP.Drop then
@@ -5792,8 +5886,10 @@ run(function()
 			local camera = gameCamera.CFrame
 			local origin = entitylib.isAlive and entitylib.character.RootPart.Position or camera.Position
 			local menuOpen = clickGuiOpen()
+			view.look(gameCamera)
+			readLens(camera)
 			for ent, entityESP in reference do
-				if not pcall(drawOne, ent, entityESP, origin, menuOpen, now, camera) then
+				if not pcall(drawOne, ent, entityESP, origin, menuOpen, now) then
 					pcall(setAll, entityESP, false)
 				end
 			end
@@ -5840,6 +5936,11 @@ run(function()
 					espAdded[methodused](ent)
 				end))
 				esp:clean(entitylib.Events.EntityUpdated:Connect(espUpdated))
+				local function forgetColors()
+					table.clear(automatic)
+				end
+				esp:clean(slinky.categories.Friends.update.Event:Connect(forgetColors))
+				esp:clean(slinky.categories.Friends.colorUpdate.Event:Connect(forgetColors))
 				esp:clean(runService.RenderStepped:Connect(espLoop[methodused]))
 			else
 				for i in reference do
@@ -9502,7 +9603,11 @@ run(function()
 				end
 
 				local gen = generation
+				local nextFit, wasShown = 0, nil
+				-- The cape swings slowly: with this between two steps there are 90 to 160 a second on a fast screen.
+				local STEP = 0.006
 				repeat
+					local stepped, fitted = os.clock(), false
 					if part.Parent ~= gameCamera and not pcall(function() part.Parent = gameCamera end) then
 						task.defer(function()
 							if cape.enabled and generation == gen then
@@ -9515,11 +9620,15 @@ run(function()
 					local char = entitylib.isAlive and entitylib.character or nil
 					local alive = char ~= nil and char.Humanoid.Health > 0
 					if alive then
-						local want = char.Character:FindFirstChild('UpperTorso') or char.RootPart
-						if not (motor and motor.Parent == part and motor.Part1 == want) then
-							createMotor(char)
-						else
-							fitCape(char)
+						-- Your body changes with a potion, a respawn or an outfit: ten looks a second are enough for that.
+						if not (motor and motor.Parent == part) or stepped >= nextFit then
+							nextFit, fitted = stepped + 0.1, true
+							local want = char.Character:FindFirstChild('UpperTorso') or char.RootPart
+							if not (motor and motor.Parent == part and motor.Part1 == want) then
+								createMotor(char)
+							else
+								fitCape(char)
+							end
 						end
 						if motor then
 							local velo = math.min(char.RootPart.Velocity.Magnitude, 90)
@@ -9531,9 +9640,14 @@ run(function()
 						part.Anchored = true
 					end
 					local shown = alive and (gameCamera.CFrame.Position - gameCamera.Focus.Position).Magnitude > 0.6
-					capesurface.Enabled = shown
-					part.Transparency = shown and 0 or 1
-					task.wait()
+					if shown ~= wasShown or fitted then
+						wasShown = shown
+						capesurface.Enabled = shown
+						part.Transparency = shown and 0 or 1
+					end
+					repeat
+						task.wait()
+					until os.clock() - stepped >= STEP or not cape.enabled or generation ~= gen
 				until not cape.enabled or generation ~= gen
 			else
 				part = nil

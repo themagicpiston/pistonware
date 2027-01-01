@@ -156,6 +156,27 @@ local function takeValidatedChunk(source, name)
 	return nil
 end
 
+--[[ The pace of the boot, for every file of it (shared.PistonwarePace). step yields a frame once the boot has held
+the game thread for longer than the budget. How long a step may be goes by how long a frame of the game takes on
+this client, measured right before anything is built: one and a half of it. So a fast client, a millisecond or two a
+frame, goes on in steps of 8 ms and keeps running, and from 60 fps down it stays at the 30 ms it always was, since a
+slow phone would spend most of its boot waiting. ]]
+local pace = {budget = 0.03, held = os.clock()}
+function pace.step()
+	if os.clock() - pace.held <= pace.budget then return end
+	task.wait()
+	pace.held = os.clock()
+end
+function pace.measure()
+	task.wait()
+	local began = os.clock()
+	task.wait()
+	pace.held = os.clock()
+	local frame = pace.held - began
+	pace.budget = shared.SlinkySmoothBoot and 0.008 or frame > 0.015 and 0.03 or math.clamp(frame * 1.5, 0.008, 0.03)
+end
+shared.PistonwarePace = pace
+
 local function runChunk(source, name)
 	local chunk = takeValidatedChunk(source, name) or loadstring(source, name)
 	return chunk and chunk()
@@ -1932,7 +1953,16 @@ end
 		makefolder(ICON_FOLDER)
 	end
 	stage('downloading gui')
-	slinky = runChunk(downloadFile(GUI_PATH, nil, 'gui'), 'gui')
+	pace.measure()
+	local guiSource = downloadFile(GUI_PATH, nil, 'gui')
+	pace.step()
+	-- Another boot may have begun in those frames; its menu is the one to build then.
+	if not isCurrentBoot() then
+		if traceThread and coroutine.status(traceThread) == 'suspended' then pcall(task.cancel, traceThread) end
+		cancelPayloadStart()
+		return
+	end
+	slinky = runChunk(guiSource, 'gui')
 	stage('gui chunk returned')
 	if not slinky then
 		if traceThread and coroutine.status(traceThread) == 'suspended' then pcall(task.cancel, traceThread) end
@@ -1979,12 +2009,18 @@ if not shared.SlinkyIndependent then
 	stage('universal.lua start')
 	do
 		local okUniversal, universalError = xpcall(function()
-			runChunk(downloadFile('pistonware/games/universal.lua', nil, 'universal'), 'universal')
+			pace.step()
+			local source = downloadFile('pistonware/games/universal.lua', nil, 'universal')
+			pace.step()
+			if not isCurrentBoot() then return end
+			runChunk(source, 'universal')
 		end, errorTrace)
 		if not okUniversal then
 			failBoot('universal.load', universalError)
 			reportRuntimeError('universal.load', universalError, universalError)
 		end
+		pace.step()
+		if not isCurrentBoot() then return end
 	end
 
 	local gameArgs = table.pack(...)
@@ -2015,6 +2051,8 @@ if not shared.SlinkyIndependent then
 
 		local started = os.clock()
 		task.spawn(function()
+			pace.step()
+			if not isCurrentBoot() then return end
 			local ok, result = xpcall(function()
 				return fn(table.unpack(gameArgs, 1, gameArgs.n))
 			end, errorTrace)

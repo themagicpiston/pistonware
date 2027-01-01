@@ -365,9 +365,18 @@ any two blocks, so this yields only when the frame is actually spent: a boot tha
 frame is exactly as fast as before. At 30 fps a step of 12 ms left most of every frame waiting, and
 the more steps a slow phone needs the more of its boot went by like that, so a step may take 30 ms.
 SlinkySmoothBoot used to yield before every block, a full frame each even for small blocks; it now
-gets a smaller budget instead. ]]
+gets a smaller budget instead. main.lua's pace goes before this: it makes the step fit the client. ]]
 local FRAME_BUDGET = shared.SlinkySmoothBoot and 0.008 or 0.03
 local lastBootYield = os.clock()
+local bootPace = shared.PistonwarePace
+local function yieldBoot()
+	if bootPace then
+		bootPace.step()
+	elseif os.clock() - lastBootYield > FRAME_BUDGET then
+		task.wait()
+		lastBootYield = os.clock()
+	end
+end
 -- A reinject replaces shared.slinky; the blocks of the boot it superseded then stop building.
 local bootSlinky = shared.slinky
 --[[ Runs one registration block of the boot through callWithThreadFix, yielding a frame first once the
@@ -377,11 +386,8 @@ table would leave its connections and hooks behind with nothing to clean them. A
 whose boot was replaced is that teardown and is not reported. ]]
 local run = function(func)
 	if shared.slinky ~= bootSlinky then return end
-	if os.clock() - lastBootYield > FRAME_BUDGET then
-		task.wait()
-		lastBootYield = os.clock()
-		if shared.slinky ~= bootSlinky then return end
-	end
+	yieldBoot()
+	if shared.slinky ~= bootSlinky then return end
 	local ok, err = callWithThreadFix(func)
 	if not ok and shared.slinky == bootSlinky then
 		bufferCall('error', 'bedwars.module', err, {traceback = err})
@@ -12107,9 +12113,8 @@ local function activateKnitless()
 	end
 end
 if knitless.active then activateKnitless() end
-if shared.SlinkySmoothBoot and os.clock() - lastBootYield > FRAME_BUDGET then
-	task.wait()
-	lastBootYield = os.clock()
+if shared.SlinkySmoothBoot then
+	yieldBoot()
 end
 local bootstrapOk, bootstrapError = callWithThreadFix(function()
 	-- Knitless: every require below hands back the layer's stand-in for that module.
@@ -15275,7 +15280,10 @@ local antiFallDirection
 Puts a part 2 studs under the map's lowest open block once the match has started, to catch you over
 the void. Normal walks you back towards the nearest ground, Velocity throws you up at 100 studs/s,
 Collide makes it a floor. While it acts it holds AutoWin's ANTIFALL movement priority, and Normal
-stops as soon as Fly is on, a LongJump runs (store.LongJumpDone) or the game teleports you. ]]
+stops as soon as Fly is on, a LongJump runs (store.LongJumpDone) or the game teleports you.
+
+The lowest open block is looked for among all of the map's, 180,000 on some: on at the start of a match or as the
+profile loads, that is done a few milliseconds a frame. Switched on later, maybe in a fall, it is done at once. ]]
 run(function()
 	local antiFall
 	local mode
@@ -15309,15 +15317,22 @@ run(function()
 		end)
 	end
 
-	local function getLowGround()
-		local mag = math.huge
-		for _, pos in bedwars.BlockController:getStore():getAllBlockPositions() do
-			pos = pos * 3
-			if pos.Y < mag and not getPlacedBlock(pos + Vector3.new(0, 3, 0)) then
-				mag = pos.Y
+	local LOOK_TIME = 0.004
+	local function getLowGround(unhurried)
+		local lowest, blocks = math.huge, bedwars.BlockController:getStore()
+		local started, count = os.clock(), 0
+		for _, cell in blocks:getAllBlockPositions() do
+			if cell.Y < lowest and not blocks:getBlockAt(cell + Vector3.yAxis) then
+				lowest = cell.Y
+			end
+			count += 1
+			if unhurried and count % 500 == 0 and os.clock() - started > LOOK_TIME then
+				task.wait()
+				if not antiFall.enabled then break end
+				started = os.clock()
 			end
 		end
-		return mag
+		return lowest * 3
 	end
 
 	antiFall = blatant:module('AntiFall', {
@@ -15326,10 +15341,12 @@ run(function()
 		end,
 		toggled = function(on)
 			if on then
+				local unhurried = store.matchState == 0 or slinky.saveBlocked == true
 				repeat task.wait(0.1) until store.matchState ~= 0 or (not antiFall.enabled)
 				if not antiFall.enabled then return end
 
-				local ground, debounce = getLowGround(), os.clock()
+				local ground, debounce = getLowGround(unhurried), os.clock()
+				if not antiFall.enabled then return end
 				if ground ~= math.huge then
 					antiFallPart = Instance.new('Part')
 					antiFallPart.Size = Vector3.new(10000, 1, 10000)
@@ -16489,6 +16506,7 @@ run(function()
 	local alwaysJump
 	local pauseOnLagback
 	local rayCheck = RaycastParams.new()
+	local filterChar, filterCamera
 	rayCheck.RespectCanCollide = true
 	local ownedAt, owned = 0, true
 	local function ownsCharacter(root)
@@ -16563,8 +16581,13 @@ run(function()
 						local moveDirection = antiFallDirection or hum.MoveDirection
 						local destination = (moveDirection * math.max(amount.value - velo, 0) * dt)
 
-						if wallCheck.enabled then
-							rayCheck.FilterDescendantsInstances = {lplr.Character, gameCamera}
+						if wallCheck.enabled and destination ~= Vector3.zero then
+							-- The filter is handed over only when one of its parts changes.
+							local body = lplr.Character
+							if filterChar ~= body or filterCamera ~= gameCamera then
+								filterChar, filterCamera = body, gameCamera
+								rayCheck.FilterDescendantsInstances = {body, gameCamera}
+							end
 							rayCheck.CollisionGroup = root.CollisionGroup
 							local ray = workspace:Raycast(root.Position, destination, rayCheck)
 							if ray then
@@ -16643,8 +16666,9 @@ Team attribute is the bed's id names the Roblox Team, else the one Team whose Te
 bed's paint with no player of another team on it. Health is the block engine's value over MaxHealth
 or the block meta's, read 5 times a second; with no max known the highest value seen stands in.
 
-The 2D box, bar and name are written only when they moved, visibility only when it changes, and
-everything is hidden while the menu is open or a corner is behind the camera. Removal waits a frame,
+A bed stands still: where it is, whose it is and how wide its name is drawn are looked up five times a second. The
+2D box, bar and name are written only when they moved, visibility only when it changes, and everything is hidden
+while the menu is open, a corner is behind the camera or the bed is off the screen. Removal waits a frame,
 because the tag signal fires inside the write that caused it. Drawings are also removed on uninject.
 ]]
 run(function()
@@ -16833,7 +16857,7 @@ run(function()
 		end
 
 		local teamName, teamColor, retry = teamInfo(bed, teamId)
-		local ref = {Objects = {}, Points = {}, TeamColor = teamColor, Label = teamName..' Bed', HealthAt = 0, TeamId = teamId, TeamAt = 0, Retry = retry}
+		local ref = {Objects = {}, Points = {}, TeamColor = teamColor, Label = teamName..' Bed', HealthAt = 0, LookAt = 0, TeamId = teamId, TeamAt = 0, Retry = retry}
 		local color = colorOf(ref)
 		local ok = pcall(function()
 			local objects = ref.Objects
@@ -16944,6 +16968,29 @@ run(function()
 		return ref.TeamId
 	end
 
+	local LOOK_EVERY = 0.2
+	-- How far past the edge a box may be before nothing of it, its bar and its name is on the screen.
+	local PAST_EDGE = 200
+
+	local function look(bed, ref)
+		ref.LookAt = os.clock() + LOOK_EVERY
+		ref.Middle, ref.Bounds = nil, nil
+		local teamId = teamOf(bed, ref)
+		local ownTeam = teammates.enabled and lplr:GetAttribute('Team')
+		if ownTeam ~= nil and ownTeam ~= false and teamId ~= nil and tostring(teamId) == tostring(ownTeam) then return end
+		local cframe, size = bedBox(bed)
+		if not cframe then return end
+		ref.Middle = cframe.Position
+		if ref.CornersOf ~= cframe or ref.CornersSize ~= size then
+			local corners = {}
+			for index, corner in CORNERS do
+				corners[index] = cframe:PointToWorldSpace(corner * size / 2)
+			end
+			ref.Corners, ref.CornersOf, ref.CornersSize = corners, cframe, size
+			ref.SideX, ref.SideY, ref.SideZ = cframe.XVector * size.X / 2, cframe.YVector * size.Y / 2, cframe.ZVector * size.Z / 2
+		end
+	end
+
 	local function render()
 		if clickGuiOpen() then
 			if not menuHidden then
@@ -16955,47 +17002,52 @@ run(function()
 			return
 		end
 		menuHidden = false
-		local camera = workspace.CurrentCamera
-		local rootPos = entitylib.isAlive and entitylib.character.RootPart.Position
+		local view, camera = slinky.libraries.view, workspace.CurrentCamera
+		view.look(camera)
+		local screenSize = camera.ViewportSize
+		local rightEdge, bottomEdge = screenSize.X + PAST_EDGE, screenSize.Y + PAST_EDGE
+		local rootPos = distance.enabled and entitylib.isAlive and entitylib.character.RootPart.Position
 		local now = os.clock()
-		local ownTeam = teammates.enabled and lplr:GetAttribute('Team')
 		for bed, ref in reference do
-			if not bed.Parent then
-				removeBed(bed)
-				continue
+			if now >= ref.LookAt then
+				if not bed.Parent then
+					removeBed(bed)
+					continue
+				end
+				look(bed, ref)
 			end
-			local teamId = teamOf(bed, ref)
-			if ownTeam ~= nil and ownTeam ~= false and teamId ~= nil and tostring(teamId) == tostring(ownTeam) then
-				hide(ref)
-				continue
-			end
-			local cframe, size = bedBox(bed)
-			if not cframe then
+			local middle = ref.Middle
+			if not middle then
 				hide(ref)
 				continue
 			end
 			if distance.enabled then
-				local distance = rootPos and (rootPos - cframe.Position).Magnitude or math.huge
+				local distance = rootPos and (rootPos - middle).Magnitude or math.huge
 				if distance < distanceLimit.min or distance > distanceLimit.max then
 					hide(ref)
 					continue
 				end
 			end
 
-			local points, minX, minY, maxX, maxY = ref.Points, math.huge, math.huge, -math.huge, -math.huge
-			local behind = false
-			for index, corner in CORNERS do
-				local screen = camera:WorldToViewportPoint(cframe:PointToWorldSpace(corner * size / 2))
-				if screen.Z <= 0 then
-					behind = true
-					break
+			local points, behind = ref.Points, false
+			local minX, minY, maxX, maxY = view.box(middle, ref.SideX, ref.SideY, ref.SideZ)
+			if minX == nil then
+				behind = true
+			elseif minX == false or ref.Lines then
+				minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+				for index, corner in ref.Corners do
+					local screen = view.point(corner, true)
+					if not screen or screen.Z <= 0 then
+						behind = true
+						break
+					end
+					local point = Vector2.new(screen.X, screen.Y)
+					points[index] = point
+					minX, minY = math.min(minX, point.X), math.min(minY, point.Y)
+					maxX, maxY = math.max(maxX, point.X), math.max(maxY, point.Y)
 				end
-				local point = Vector2.new(screen.X, screen.Y)
-				points[index] = point
-				minX, minY = math.min(minX, point.X), math.min(minY, point.Y)
-				maxX, maxY = math.max(maxX, point.X), math.max(maxY, point.Y)
 			end
-			if behind then
+			if behind or maxX < -PAST_EDGE or minX > rightEdge or maxY < -PAST_EDGE or minY > bottomEdge then
 				hide(ref)
 				continue
 			end
@@ -17042,7 +17094,11 @@ run(function()
 			end
 
 			if ref.Text then
-				local bounds = ref.Text.TextBounds
+				local bounds = ref.Bounds
+				if not bounds then
+					bounds = ref.Text.TextBounds
+					ref.Bounds = bounds
+				end
 				if moved or bounds ~= ref.DrawnBounds then
 					local textPos = Vector2.new(posX + sizeX / 2, posY - bounds.Y - 4) // 1
 					ref.Text.Position = textPos
@@ -17856,6 +17912,12 @@ refreshes and removals run a frame later, once per tag. The tag's own text is hi
 two layers, a dark copy one pixel down and right under the coloured text; every write goes through
 setTagText and setTagColor. Colour emoji keep their width in the shadow but are not drawn.
 
+The distance changes many times a second for every player in view, so it is put together from parts: the text
+before it is prepared once (headOf), and the two layers get it with the new number. How wide that is adds up from
+its words, each measured once (wordWidth: a hundred of it in a row give its width to a fraction of a pixel), and
+is rounded as the game rounds it, so the box is the one a full measurement gives. Until every word of a tag is
+known, and for a font where it does not add up, the whole text is measured as before.
+
 Kit, rank and enchant icons sit inline after the text, sized to the tag's height, and only an icon
 that shows something takes a slot. The equipment row sits above the tag, centred, filled slots only.
 getRanks skips the server once its cache holds anything, so the rank fetch is forced. Every step of
@@ -17878,9 +17940,8 @@ a slot changes) rebuilds nothing.
 
 The frame loop paints each tag under its own pcall, so one throw cannot freeze the rest. A missing
 RootPart hides the tag but keeps its reference entry, through which Removed finds the label.
-WorldToViewportPoint is called as a plain function to skip the __namecall hook (on Potassium about a
-microsecond and 48 bytes of garbage a call); Position is written only after half a pixel of movement
-and Visible only on change. Tags are hidden while the menu is open.
+The screen point comes from the library's view, not from WorldToViewportPoint; Position is written only
+after half a pixel of movement and Visible only on change. Tags are hidden while the menu is open.
 
 Applying a profile flips the module once per changed option and the starts run back to back, so a
 start drops the previous setup first. Once a second a sweep tags whoever is missing one and removes
@@ -17947,12 +18008,20 @@ run(function()
 		return label.Text
 	end
 
+	local function shadowText(text)
+		local plain = removeTags(text):gsub('&', '&amp;'):gsub('<', '&lt;'):gsub('>', '&gt;')
+		return (plain:gsub('[\128-\255]+', shadowRun))
+	end
+
+	-- What a tag shows. Its own text, which is not drawn, can be a few studs behind.
+	local shownText = setmetatable({}, {__mode = 'k'})
+
 	local function syncTagText(nametag, layers)
 		local text = nametag.Text
 		layers.Synced = text
 		layers.Front.Text = text
-		local plain = removeTags(text):gsub('&', '&amp;'):gsub('<', '&lt;'):gsub('>', '&gt;')
-		layers.Shadow.Text = (plain:gsub('[\128-\255]+', shadowRun))
+		layers.Shadow.Text = shadowText(text)
+		shownText[nametag] = text
 	end
 
 	local function shadeTag(nametag)
@@ -17984,7 +18053,7 @@ run(function()
 			if slinky.threadFix then
 				setthreadidentity(8)
 			end
-			if not nametag.Parent or layers.Front.Text == nametag.Text then return end
+			if not nametag.Parent or layers.Synced == nametag.Text then return end
 			syncTagText(nametag, layers)
 		end
 		nametag:GetPropertyChangedSignal('Text'):Connect(function()
@@ -17997,8 +18066,11 @@ run(function()
 	end
 
 	local function setTagText(nametag, text)
-		nametag.Text = text
 		local layers = tagLayers[nametag]
+		if layers then
+			layers.Synced = text
+		end
+		nametag.Text = text
 		if layers then
 			syncTagText(nametag, layers)
 		end
@@ -18062,6 +18134,7 @@ run(function()
 		local iconSize = height or ICON_SIZE
 		local offset = width + 10
 		local icons = iconsOf(nametag)
+		icons.Inline, icons.InlineSize = {}, iconSize
 		for _, icon in icons.Right do
 			local shown = icon.Image ~= ''
 			icon.Visible = shown
@@ -18069,6 +18142,7 @@ run(function()
 				icon.Size = UDim2.fromOffset(iconSize, iconSize)
 				icon.Position = UDim2.fromOffset(offset, 0)
 				offset += iconSize
+				table.insert(icons.Inline, icon)
 			end
 		end
 
@@ -18094,16 +18168,96 @@ run(function()
 	local placedX, placedY = setmetatable({}, {__mode = 'k'}), setmetatable({}, {__mode = 'k'})
 	local tagShown = setmetatable({}, {__mode = 'k'})
 
+	-- Only the width changed: what hangs on it is the box and the icons after the text.
+	local function widenTag(nametag, width)
+		measuredWidth[nametag] = width
+		nametag.Size = UDim2.fromOffset(width + 8, measuredHeight[nametag])
+		local icons = iconsOf(nametag)
+		for index, icon in icons.Inline or {} do
+			icon.Position = UDim2.fromOffset(width + 10 + (index - 1) * icons.InlineSize, 0)
+		end
+	end
+
+	local MANY = 100
+	local textService = cloneref(game:GetService('TextService'))
+	local words = {Width = {}, Queue = {}, Queued = {}, Run = 0}
+
+	local function forgetWords()
+		words = {Width = {}, Queue = {}, Queued = {}, Run = words.Run + 1}
+	end
+
+	local function learnWords(known)
+		local params = Instance.new('GetTextBoundsParams')
+		params.Size = 14 * scale.value
+		params.Font = fontOption.value
+		params.Width = math.huge
+		local function wide(text)
+			params.Text = text
+			return textService:GetTextBoundsAsync(params).X
+		end
+		if not known.Space then
+			known.Space = (wide(string.rep('a ', MANY)..'a') - wide(string.rep('a', MANY + 1))) / MANY
+		end
+		while #known.Queue > 0 and words == known do
+			local word = table.remove(known.Queue)
+			known.Width[word] = wide(string.rep(' '..word, MANY)) / MANY - known.Space
+			task.wait()
+		end
+	end
+
+	-- nil until the word has been measured, one a frame.
+	local function wordWidth(word)
+		local known = words
+		local width = known.Width[word]
+		if width or known.Off or known.Queued[word] then return width end
+		known.Queued[word] = true
+		table.insert(known.Queue, word)
+		if not known.Learning then
+			known.Learning = true
+			task.spawn(function()
+				if not pcall(learnWords, known) then
+					known.Off = true
+				end
+				known.Learning = false
+			end)
+		end
+		return known.Width[word]
+	end
+
+	-- The width of a text by its words, before rounding, and whether all of them are known.
+	local function textWidth(text)
+		local total, complete = 0, words.Space ~= nil
+		for word in text:gmatch('%S+') do
+			local width = wordWidth(word)
+			if width then
+				total += width
+			else
+				complete = false
+			end
+		end
+		if not complete then return nil end
+		local _, spaces = text:gsub('%s', '')
+		return total + spaces * words.Space
+	end
+
+	local function wholePixels(width)
+		return math.floor(width + 0.512)
+	end
+
 	local function measureLoop(nametag)
 		repeat
-			local text = nametag.Text
+			local text = shownText[nametag] or nametag.Text
 			if text == lastMeasured[nametag] then
 				positionIcons(nametag, measuredWidth[nametag], measuredHeight[nametag])
 				return
 			end
 			local size = getfontsize(removeTags(text), nametag.TextSize, nametag.FontFace, MEASURE_BOUNDS)
 			if not nametag.Parent then return end
-			if nametag.Text == text then
+			if (shownText[nametag] or nametag.Text) == text then
+				local parts = not words.Off and textWidth(removeTags(text))
+				if parts and math.abs(wholePixels(parts) - size.X) > 1 then
+					words.Off = true
+				end
 				lastMeasured[nametag] = text
 				measuredWidth[nametag], measuredHeight[nametag] = size.X, size.Y + 7
 				nametag.Size = UDim2.fromOffset(size.X + 8, size.Y + 7)
@@ -18124,7 +18278,7 @@ run(function()
 		local started = measuring[nametag]
 		if started and os.clock() - started < 5 then return end
 		local width = measuredWidth[nametag]
-		if width and nametag.Text == lastMeasured[nametag] then
+		if width and (shownText[nametag] or nametag.Text) == lastMeasured[nametag] then
 			if relayout then
 				positionIcons(nametag, width, measuredHeight[nametag])
 			end
@@ -18137,6 +18291,7 @@ run(function()
 
 	local function forgetTag(nametag)
 		tagLayers[nametag] = nil
+		shownText[nametag] = nil
 		tagIcons[nametag] = nil
 		lastMeasured[nametag], measuredWidth[nametag], measuredHeight[nametag] = nil, nil, nil
 		measuring[nametag] = nil
@@ -18216,6 +18371,52 @@ run(function()
 	local function distanceText(studs)
 		local hex = studs > 30 and TAG_GREEN_HEX or studs >= 10 and TAG_YELLOW_HEX or TAG_RED_HEX
 		return '<font color="#'..hex..'">'..studs..'m</font>'
+	end
+
+	local heads = setmetatable({}, {__mode = 'k'})
+	local function headOf(ent)
+		local text, head = strings[ent], heads[ent]
+		if not head or head.Of ~= text then
+			local front = string.format(text, '')
+			head = {Of = text, Front = front, Shadow = shadowText(front), Plain = removeTags(front)}
+			heads[ent] = head
+		end
+		return head
+	end
+
+	local distanceTexts = {}
+	local function showDistance(ent, nametag, studs)
+		local layers = tagLayers[nametag]
+		if not layers then
+			setTagText(nametag, string.format(strings[ent], distanceText(studs)))
+			requestMeasure(nametag)
+			return
+		end
+		local number = distanceTexts[studs]
+		if not number then
+			number = distanceText(studs)
+			distanceTexts[studs] = number
+		end
+		local head = headOf(ent)
+		local text, plain = head.Front..number, studs..'m'
+		shownText[nametag] = text
+		layers.Front.Text = text
+		layers.Shadow.Text = head.Shadow..plain
+
+		if head.Words ~= words then
+			head.Words, head.Width = words, nil
+		end
+		head.Width = head.Width or not words.Off and textWidth(head.Plain) or nil
+		local last = head.Width and wordWidth(plain)
+		if last and not words.Off and measuredHeight[nametag] then
+			lastMeasured[nametag] = text
+			local width = wholePixels(head.Width + last)
+			if width ~= measuredWidth[nametag] then
+				widenTag(nametag, width)
+			end
+			return
+		end
+		requestMeasure(nametag)
 	end
 
 	local function teamOf(teamId, plr)
@@ -18605,7 +18806,7 @@ run(function()
 		end
 	}
 
-	local worldToViewport
+	local view = slinky.libraries.view
 
 	local function setShown(nametag, shown)
 		if tagShown[nametag] ~= shown then
@@ -18636,8 +18837,7 @@ run(function()
 			end
 		end
 
-		worldToViewport = worldToViewport or gameCamera.WorldToViewportPoint
-		local headPos, headVis = worldToViewport(gameCamera, rootPos + Vector3.new(0, ent.HipHeight + 1, 0))
+		local headPos, headVis = view.point(rootPos + Vector3.new(0, ent.HipHeight + 1, 0), true)
 		setShown(nametag, headVis)
 		if not headVis then
 			return
@@ -18646,9 +18846,8 @@ run(function()
 		if distance.enabled then
 			local mag = selfPos and math.floor((selfPos - rootPos).Magnitude) or 0
 			if sizes[ent] ~= mag then
-				setTagText(nametag, string.format(strings[ent], distanceText(mag)))
+				showDistance(ent, nametag, mag)
 				sizes[ent] = mag
-				requestMeasure(nametag)
 			end
 		end
 		local x, y = headPos.X, headPos.Y
@@ -18663,12 +18862,19 @@ run(function()
 		pcall(paintTag, ent, nametag, selfPos)
 	end
 
+	local tagsCheckedAt = 0
 	local function drawAll()
+		local now = os.clock()
+		local checking = now >= tagsCheckedAt
+		if checking then
+			tagsCheckedAt = now + 0.05
+		end
 		local selfPos = entitylib.isAlive and entitylib.character.RootPart.Position
 		local hidden = clickGuiOpen()
 		local hideVersion = genv.PistonwareHideNameVersion
+		view.look(gameCamera)
 		for ent, nametag in reference do
-			if not nametag or not nametag.Parent then
+			if checking and not nametag.Parent then
 				reference[ent] = nil
 				continue
 			end
@@ -18720,6 +18926,7 @@ run(function()
 		table.clear(deviceConns)
 		table.clear(strings)
 		table.clear(sizes)
+		forgetWords()
 
 		liveSetup = false
 	end
@@ -21470,6 +21677,10 @@ loop checks the crate's Team attribute too, as do Steal and a crate opened under
 raw and through tonumber. A crate with no Team is fair game; while your own Team has not replicated
 every crate is left alone.
 
+Without a Delay a chest is asked for SETTLE after it came in reach. The server learns where you are a moment
+later than you do: asked for the instant it is in reach, a chest was turned down, and the next try came half a
+second later, often too late for one you run past.
+
 Chests are opened one at a time with the other modules through bedwars.ChestLock ({Owner, Serial,
 Holds = {[hold] = expiry}}). Every hold expires by itself, so a holder that errors cannot keep the
 lock. rawget and rawset: bedwars' __index would look a missing name up as a Knit controller.
@@ -21932,6 +22143,9 @@ run(function()
 	end
 
 	local function lootChest(chest, taken)
+		local folder = chest and chest.Value
+		-- An emptied chest still holds its ChestOwner mark: only an item counts.
+		if not folder or not folder:FindFirstChildOfClass('Accessory') then return end
 		local hold = claimChestLock(10 + 24 * delaySlider.value)
 		if not hold then return end
 		local looted, lootError = pcall(lootChestUnlocked, chest, taken)
@@ -22052,6 +22266,23 @@ run(function()
 	end
 
 	local PERSONAL_CHESTS = {personal_chest = true, og_personal_chest = true}
+	local SETTLE = 0.05
+	-- Since when a chest has been in reach.
+	local reachedAt = setmetatable({}, {__mode = 'k'})
+
+	local function lootNear(list, localPosition, reach)
+		for _, v in list do
+			if (localPosition - v.at).Magnitude > reach then
+				reachedAt[v.chest] = nil
+				continue
+			end
+			local now = os.clock()
+			reachedAt[v.chest] = reachedAt[v.chest] or now
+			if delaySlider.value > 0 or now - reachedAt[v.chest] >= SETTLE then
+				lootChest(v.link, stash)
+			end
+		end
+	end
 
 	local function nearestPersonalChest(chests, personalChests, localPosition)
 		local best, bestDistance = nil, math.huge
@@ -22079,15 +22310,6 @@ run(function()
 		return (ok and open) and true or false
 	end
 
-	local function stealPass(crates, localPosition)
-		for _, crate in crates do
-			if skipsOwnCrate() and isFriendlyCrate(crate) then continue end
-			if (localPosition - crate.Position).Magnitude <= lootRange.value then
-				lootChest(crate:FindFirstChild('ChestFolderValue'), stash)
-			end
-		end
-	end
-
 	local function depositPass(chests, personalChests, localPosition)
 		if tick() < nextDeposit then return end
 		nextDeposit = tick() + delaySlider.value
@@ -22111,33 +22333,76 @@ run(function()
 				repeat task.wait(0.1) until store.queueType ~= 'bedwars_test' or (not chestSteal.enabled)
 				if not chestSteal.enabled then return end
 				if (not skywars.enabled) or store.queueType:find('skywars') then
+					--[[ Without a Delay this runs every frame. Chests stand still, so a look at all of them tells which are in
+					reach and how far you can go before another one can be (restRoom). Until then only those are gone
+					through. A chest that comes or goes, and 0.08 s, bring a new look. It also settles which chests are to
+					be left alone, and finds what the others hold. ]]
+					local near, nearCrates, nearOwn = {}, {}, false
+					local restAt, restRoom, restUntil, restCount = nil, 0, 0, 0
+					local function lookAround(localPosition, count)
+						restAt, restRoom, restUntil, restCount = localPosition, math.huge, os.clock() + 0.08, count
+						table.clear(near)
+						table.clear(nearCrates)
+						for _, v in chests do
+							local position = v.Position
+							local short = (localPosition - position).Magnitude - range.value
+							if short > 0 then
+								restRoom = math.min(restRoom, short)
+								reachedAt[v] = nil
+							elseif not (PERSONAL_CHESTS[v.Name] or v.Name == 'lucky_block_item_smelter')
+								and not (skipsOwnCrate() and isFriendlyCrate(v)) then
+								table.insert(near, {chest = v, at = position, link = v:FindFirstChild('ChestFolderValue')})
+							end
+						end
+						for _, v in steal.enabled and crates or {} do
+							local position = v.Position
+							local short = (localPosition - position).Magnitude - lootRange.value
+							if short > 0 then
+								restRoom = math.min(restRoom, short)
+								reachedAt[v] = nil
+							elseif not (skipsOwnCrate() and isFriendlyCrate(v)) then
+								table.insert(nearCrates, {chest = v, at = position, link = v:FindFirstChild('ChestFolderValue')})
+							end
+						end
+						nearOwn = false
+						if deposit.enabled then
+							local _, distance = nearestPersonalChest(chests, personalChests, localPosition)
+							nearOwn = distance <= depositRange.value
+							if not nearOwn then
+								restRoom = math.min(restRoom, distance - depositRange.value)
+							end
+						end
+					end
+
 					repeat
-						if entitylib.isAlive and store.matchState == 1 then
-							local localPosition = entitylib.character.RootPart.Position
-							local guiOpen = (not open.enabled) or chestAppOpen()
-
-							if open.enabled then
-								if guiOpen then
-									local observed = lplr.Character and lplr.Character:FindFirstChild('ObservedChestFolder')
-									if not (skipsOwnCrate() and folderIsFriendlyCrate(crates, observed and observed.Value)) then
-										lootChest(observed, stash)
-									end
-								end
-							else
-								for _, v in chests do
-									if PERSONAL_CHESTS[v.Name] or v.Name == 'lucky_block_item_smelter' then continue end
-									if skipsOwnCrate() and isFriendlyCrate(v) then continue end
-									if (localPosition - v.Position).Magnitude <= range.value then
-										lootChest(v:FindFirstChild('ChestFolderValue'), stash)
-									end
-								end
-
-								if steal.enabled then
-									stealPass(crates, localPosition)
+						local localPosition = entitylib.isAlive and store.matchState == 1 and entitylib.character.RootPart.Position
+						if localPosition and open.enabled then
+							restAt = nil
+							local guiOpen = chestAppOpen()
+							if guiOpen then
+								local observed = lplr.Character and lplr.Character:FindFirstChild('ObservedChestFolder')
+								if not (skipsOwnCrate() and folderIsFriendlyCrate(crates, observed and observed.Value)) then
+									lootChest(observed, stash)
 								end
 							end
 
-							if deposit.enabled and guiOpen then
+							if deposit.enabled and guiOpen and #stash > 0 then
+								depositPass(chests, personalChests, localPosition)
+							end
+						elseif localPosition then
+							local count = #chests + #crates + #personalChests
+							if not (restAt and count == restCount and os.clock() < restUntil
+								and (localPosition - restAt).Magnitude < restRoom) then
+								lookAround(localPosition, count)
+							end
+
+							lootNear(near, localPosition, range.value)
+							if steal.enabled then
+								lootNear(nearCrates, localPosition, lootRange.value)
+							end
+
+							-- Your own chest only matters while there is something to put in it.
+							if nearOwn and deposit.enabled and #stash > 0 then
 								depositPass(chests, personalChests, localPosition)
 							end
 						end
@@ -27597,6 +27862,13069 @@ if exec.Knitless then
 	end
 end
 
+--[[ The GUI accent for the boxes, borders and labels the modules below draw. follow(paint) calls
+paint(color) at once and after every change of the accent, and returns the function that stops it;
+now() is the accent at this moment. ]]
+local guiAccent = {FALLBACK = Color3.fromRGB(240, 122, 31)}
+
+function guiAccent.follow(paint)
+	if slinky.followAccent then
+		return slinky:followAccent(paint)
+	end
+	pcall(paint, guiAccent.FALLBACK)
+	return blankFunction
+end
+
+function guiAccent.now()
+	if slinky.accentColor then
+		return slinky:accentColor()
+	end
+	return guiAccent.FALLBACK
+end
+
+--[[ AutoClicker
+Clicks for you while you hold the attack button: swings the sword or Kaida's claws, or places blocks
+at their own Block CPS. The attack input is read from the game's keybind controller, so a rebound
+key and a gamepad's R2 work, with the stock bindings until the controller has loaded. The clicks go
+by the item the game has selected: knitless, store.hand is whatever a module last swapped in, and
+store.selectedHand is the selection.
+
+Kaida's claws have no sword meta and swing through SummonerClawHandController:attack, which keeps
+its own cooldown, frozen and just-equipped checks; while the summon indicator is up, Attack places
+the summon instead. A trap AutoTrap holds (store.trapReserved) is never placed. The game's own rule
+decides mobile controls (a touch screen with no keyboard), where the clicks bridge through
+autoBridge; everywhere else a click places where the mouse aims, asked the way the game's
+BlockPlacer asks it, and a block still waiting on the server is placed against. The game cancels
+blocks placed faster than BLOCK_PLACE_CPS (12 a second, more with FastPlace), so a Block CPS above
+it is written there for the call that places and put back right after: the pace is read before
+placeBlock first waits, and nothing else sees the higher value. Knitless, the
+stand-in placer holds that cell with an unparented copy the mouse ray passes through, so the copy is
+taken as hit where the ray enters its cell; otherwise each block waits a server round trip. On a
+touch button the clicking stops wherever the finger lifts, since MouseButton1Up only fires over the
+button.
+
+Clicks are due on a clock of their own, one gap after the last one was due and not after it went out:
+waiting a whole gap from each click rounded every one up to the next frame, so 7 a second came out as
+6.7 at 60 fps and 6 at 30. CLICK_SLACK lets a frame that comes a hair early take its click. A sword
+click waits, still due, for the frame SwordController takes it (isClickingTooFast: 1/9 s after the last
+swing, no limit with No Hit Delay on); sent before that it was lost and the next came a gap later. ]]
+run(function()
+	local autoClicker
+	local cps
+	local wool
+	local placeBlocks
+	local blockCPS = {}
+	local thread
+
+	local paceOk, pace = pcall(function()
+		return require(replicatedStorage.TS['shared-constants']).CpsConstants
+	end)
+	pace = paceOk and type(pace) == 'table' and type(pace.BLOCK_PLACE_CPS) == 'number' and pace or nil
+
+	local GAME_PLACE_CPS = 12
+	local placeRate = function()
+		local limit = pace and pace.BLOCK_PLACE_CPS or GAME_PLACE_CPS
+		if pace and blockCPS.max > GAME_PLACE_CPS then
+			return math.max(limit, blockCPS.max)
+		end
+		return limit
+	end
+
+	local function placeAt(rate, method, ...)
+		local was = pace and pace.BLOCK_PLACE_CPS
+		if was and rate > was then
+			pace.BLOCK_PLACE_CPS = rate
+		end
+		task.spawn(method, ...)
+		if was then
+			pace.BLOCK_PLACE_CPS = was
+		end
+	end
+
+	local isAttack = function(input)
+		local keybinds
+		pcall(function() keybinds = bedwars.KeybindLoadController:getKeybinds() end)
+		local keyboard = keybinds and keybinds.keyboard and keybinds.keyboard.controlActions.Attack or Enum.UserInputType.MouseButton1
+		local gamepad = keybinds and keybinds.gamepad and keybinds.gamepad.controlActions.Attack or Enum.KeyCode.ButtonR2
+
+		return input.UserInputType == keyboard or input.KeyCode == keyboard or input.KeyCode == gamepad
+	end
+
+	local heldItem = function()
+		return (store.selectedHand and store.selectedHand()) or store.hand
+	end
+
+	local canSwing = function()
+		if bedwars.SwordController:getSwordSwingDisabled() then
+			return false
+		end
+
+		local held = heldItem()
+		local itemmeta = held.tool and bedwars.ItemMeta[held.tool.Name]
+		return itemmeta and itemmeta.sword ~= nil and itemmeta.sword.chargedAttack == nil
+	end
+
+	local canPlace = function()
+		return not bedwars.BlockPlacementController.disabled
+	end
+
+	local holdsBlock = function(held)
+		return held.toolType == 'block'
+			and not (held.tool and store.trapReserved and store.trapReserved(held.tool.Name))
+	end
+
+	local heldClaw = function()
+		local tool = heldItem().tool
+		return tool and tool.Name:find('^summoner_claw') and tool or nil
+	end
+
+	local clawBusy = function()
+		local controllers = bedwars.Knit.Controllers
+		local kit = controllers.SummonerKitController
+		if kit and (kit.targetIndicator or kit.awaitingSummonStart) then
+			return true
+		end
+		for _, name in {'SummonerKitController', 'HalloweenKaidaController'} do
+			local controller = controllers[name]
+			if controller and controller.isPlayerCastingSpell then
+				local ok, casting = pcall(controller.isPlayerCastingSpell, controller, lplr)
+				if ok and casting then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local mobileControls = function()
+		return inputService.TouchEnabled and not inputService.KeyboardEnabled
+	end
+
+	local CELL_AXES = {Vector3.xAxis, Vector3.yAxis, Vector3.zAxis}
+	local CELL_HALF = Vector3.new(1.5, 1.5, 1.5)
+	local aimedPlacement = function(blockPlacer)
+		local selector = blockPlacer.clientManager:getBlockSelector()
+		local mouseinfo = selector:getMouseInfo(0)
+		if not (mouseinfo and mouseinfo.placementPosition == mouseinfo.placementPosition) then return nil end
+		local ray = selector.mouse and selector.mouse.UnitRay
+		if not ray then return mouseinfo end
+		local store = bedwars.BlockController:getStore()
+		local origin, direction = ray.Origin, ray.Direction
+		for _ = 1, 4 do
+			local position = mouseinfo.placementPosition
+			local cell = Vector3.new(math.round(position.X), math.round(position.Y), math.round(position.Z))
+			local copy = store:getBlockAt(cell)
+			if not (copy and copy.Parent == nil and copy:GetAttribute('ClientPlaced') == true) then break end
+			local low, high = cell * 3 - CELL_HALF, cell * 3 + CELL_HALF
+			local enter, leave, normal = -math.huge, math.huge, nil
+			for _, axis in CELL_AXES do
+				local from, step = origin:Dot(axis), direction:Dot(axis)
+				if math.abs(step) < 1e-9 then
+					if from < low:Dot(axis) or from > high:Dot(axis) then return mouseinfo end
+				else
+					local near, far = (low:Dot(axis) - from) / step, (high:Dot(axis) - from) / step
+					if near > far then near, far = far, near end
+					if near > enter then
+						enter, normal = near, step > 0 and -axis or axis
+					end
+					leave = math.min(leave, far)
+				end
+			end
+			if not normal or enter < 0 or enter > leave then break end
+			mouseinfo = {
+				target = {
+					blockInstance = copy,
+					blockRef = {blockPosition = cell},
+					hitPosition = origin + direction * enter,
+					hitNormal = normal
+				},
+				placementPosition = cell + normal
+			}
+		end
+		return mouseinfo
+	end
+
+	local function swingSword()
+		if inputService.TouchEnabled then
+			bedwars.SwordController:mobileSwingPressed()
+		elseif canSwing() and not bedwars.SwordController.disableSwingState then
+			bedwars.SwordController:swingSwordAtMouse(0.39)
+		end
+	end
+
+	local CLICK_SLACK = 0.0015
+	local SWING_GAP = 1 / 9
+	local clickGap = function()
+		return 1 / math.max((holdsBlock(heldItem()) and blockCPS or cps).random(), 1)
+	end
+
+	local swingReady = function()
+		if heldItem().toolType ~= 'sword' then return true end
+		local free = slinky.modules.NoClickDelay
+		if free and free.enabled then return true end
+		local last = bedwars.SwordController.lastSwing
+		return type(last) ~= 'number' or tick() - last >= SWING_GAP
+	end
+
+	local autoClick = function()
+		if thread then
+			task.cancel(thread)
+		end
+
+		thread = task.spawn(function()
+			local due = os.clock() + clickGap()
+			repeat
+				task.wait()
+				local now = os.clock()
+				if now + CLICK_SLACK < due or not swingReady() then continue end
+				due = math.max(due + clickGap(), now)
+				if not clickGuiOpen() and not bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) then
+					local held = heldItem()
+					local blockPlacer = bedwars.BlockPlacementController.blockPlacer
+					if holdsBlock(held) and placeBlocks.enabled and (not wool.enabled or (held.tool and held.tool.Name:find('wool_'))) and blockPlacer and canPlace() then
+						local rate = placeRate()
+						if (workspace:GetServerTimeNow() - bedwars.BlockCpsController.lastPlaceTimestamp) >= ((1 / rate) * 0.5) then
+							if mobileControls() then
+								placeAt(rate, blockPlacer.autoBridge, blockPlacer, workspace:GetServerTimeNow() - bedwars.KnockbackController:getLastKnockbackTime() >= 0.2)
+							else
+								local ok, mouseinfo = pcall(aimedPlacement, blockPlacer)
+								if ok and mouseinfo then
+									placeAt(rate, blockPlacer.placeBlock, blockPlacer, mouseinfo.placementPosition, mouseinfo)
+								end
+							end
+						end
+					elseif heldClaw() then
+						if not clawBusy() then
+							local hand = bedwars.SummonerClawHandController
+							pcall(hand.attack, hand, heldClaw().Name)
+						end
+					elseif held.toolType == 'sword' then
+						swingSword()
+					end
+				end
+			until not autoClicker.enabled
+		end)
+	end
+
+	autoClicker = slinky.categories.Combat:module('AutoClicker', {
+		info = function()
+			if not cps then return nil end
+			local low, high = cps.min, cps.max
+			return low == high and tostring(low) or low..'-'..high
+		end,
+		toggled = function(on)
+			if on then
+				autoClicker:clean(inputService.InputBegan:Connect(function(input)
+					if isAttack(input) then
+						autoClick()
+					end
+				end))
+				autoClicker:clean(function()
+					if thread then
+						task.cancel(thread)
+						thread = nil
+					end
+				end)
+
+				autoClicker:clean(inputService.InputEnded:Connect(function(input)
+					if isAttack(input) and thread then
+						task.cancel(thread)
+						thread = nil
+					end
+				end))
+
+				if inputService.TouchEnabled then
+					local hooked = {}
+					local watchers = {}
+					autoClicker:clean(function()
+						for connection in watchers do connection:Disconnect() end
+						table.clear(watchers)
+					end)
+					local hookButton = function(button)
+						if hooked[button] or not button:IsA('GuiButton') or not tonumber(button.Name) then return end
+						hooked[button] = true
+						autoClicker:clean(button.MouseButton1Down:Connect(autoClick))
+						autoClicker:clean(button.InputBegan:Connect(function(input)
+							if input.UserInputType ~= Enum.UserInputType.Touch then return end
+							local watcher
+							watcher = input.Changed:Connect(function()
+								if input.UserInputState ~= Enum.UserInputState.End then return end
+								watcher:Disconnect()
+								watchers[watcher] = nil
+								if thread then
+									task.cancel(thread)
+									thread = nil
+								end
+							end)
+							watchers[watcher] = true
+						end))
+						autoClicker:clean(button.MouseButton1Up:Connect(function()
+							if thread then
+								task.cancel(thread)
+								thread = nil
+							end
+						end))
+					end
+
+					autoClicker:clean(task.spawn(function()
+						local mobileUI = lplr.PlayerGui:WaitForChild('MobileUI', 20)
+						if not mobileUI or not autoClicker.enabled then return end
+
+						for _, v in mobileUI:GetChildren() do
+							hookButton(v)
+						end
+						autoClicker:clean(mobileUI.ChildAdded:Connect(hookButton))
+					end))
+				end
+			end
+		end,
+		about = 'Clicks for you while you hold the attack button.\nCan also place blocks for you at a separate speed.'
+	})
+	cps = autoClicker:range('CPS', {
+		label = 'Target CPS',
+		min = 1,
+		max = 20,
+		defaultMin = 7,
+		defaultMax = 7
+	})
+	autoClicker:divider('Extras')
+	placeBlocks = autoClicker:toggle('Place Blocks', {
+		default = true,
+		changed = function(callback)
+			if blockCPS.row then
+				blockCPS.row.Visible = callback
+			end
+
+			if wool and wool.row then
+				wool.row.Visible = callback
+			end
+		end
+	})
+	wool = autoClicker:toggle('Wool only', {about = 'Only places while you\'re holding wool.', sub = true})
+	blockCPS = autoClicker:range('Block CPS', {
+		min = 1,
+		max = 20,
+		defaultMin = 12,
+		defaultMax = 12,
+		sub = true
+	})
+end)
+
+--[[ InfiniteJump
+Lets you jump again without touching the ground. Can keep jumping for you while you hold jump. ]]
+run(function()
+	local infiniteJump
+	local infiniteJumpHold
+
+	infiniteJump = slinky.categories.Blatant:module('InfiniteJump', {
+		toggled = function(on)
+			if on then
+				local held = false
+				local doJump = function()
+					if entitylib.isAlive then
+						if infiniteJumpHold.enabled then
+							repeat
+								entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+								task.wait()
+							until not held or not infiniteJump.enabled or not infiniteJumpHold.enabled or inputService:GetFocusedTextBox()
+						else
+							entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+						end
+					end
+				end
+				infiniteJump:clean(inputService.InputBegan:Connect(function(input)
+					if input.KeyCode == Enum.KeyCode.Space and not inputService:GetFocusedTextBox() then
+						held = true
+						doJump()
+					end
+				end))
+				infiniteJump:clean(inputService.InputEnded:Connect(function(input)
+					if input.KeyCode == Enum.KeyCode.Space and not inputService:GetFocusedTextBox() then
+						held = false
+					end
+				end))
+				if inputService.TouchEnabled then
+					pcall(function()
+						local jumpButton = lplr.PlayerGui.TouchGui.TouchControlFrame.JumpButton
+						local lastPressed = jumpButton.ImageRectOffset.X == 146
+						infiniteJump:clean(runService.Heartbeat:Connect(function()
+							if not infiniteJump.enabled or not entitylib.isAlive or inputService:GetFocusedTextBox() then
+								lastPressed = jumpButton.ImageRectOffset.X == 146
+								return
+							end
+							local pressed = jumpButton.ImageRectOffset.X == 146
+							if pressed and (infiniteJumpHold.enabled or not lastPressed) then
+								entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+							end
+							lastPressed = pressed
+						end))
+					end)
+				end
+			end
+		end,
+		about = 'Lets you jump again without touching the ground.\nCan keep jumping for you while you hold jump.'
+	})
+	infiniteJumpHold = infiniteJump:toggle('Hold')
+end)
+
+--[[ SkinChanger
+Puts the item skins you pick on the items you hold, plus the Kaida claw. Client side only: nothing
+goes to the server, and the reskin shows on your screen alone.
+
+Every group and option is derived from item-skin-meta at runtime, so a dropdown only offers skins
+that item has. Tiers of one weapon are one group (wood/stone/iron/diamond/emerald_sword) and a pick
+resolves per tier; any trailing _<number> is stripped too, since the game numbers some ladders
+(jade_hammer_1/2/3, tinker_weapon_1..5), and _left/_right fold together so spirit_dagger's two
+halves share a pick. Only held items are listed: item-meta gives armour an armor table and placed
+things a block table. UNREACHABLE items never enter the inventory: Evelynn's spirit daggers come
+from SpiritAssassinController with the kit skin's spiritAssassin.dagger, and the Miner's pickaxe is
+a model MinerController clones by BedwarsKitSkinMeta[kitSkin].miner.pickaxeSkinName.
+
+Labels use the kit's display name from BedwarsKitMeta, since kit ids are engine names ('tinker' is
+Hephaestus, 'warlock' is Eldric). A group matches a kit id only whole or at a token boundary,
+longest id first. KIT_OWNED is checked before that rule ('frosty_hammer' would match the kit
+'frosty'), KIT_ITEMS names kit-exclusive items whose names give no hint, the kitItems fallback
+covers the rest, and PLAIN holds items every player buys. Labels are cached per group and sorted
+shortest first with alphabetical ties, since table.sort is not stable.
+
+The swing sound is read off the tool: SwordController takes HandItem:GetAttribute('ItemSkin') and
+plays getItemSkinMeta(skin).sword.swingSounds, else the item's own, and the same attribute drives
+skinned launch sounds. Only tools stamped here are written back, because armour keeps real owned
+skins in that attribute. The game's inventory store is never written: after every block placed the
+server sends a slot snapshot, the game rebuilds the hand with itemSkin '' where a rewrite had nil,
+reads it as a new skin and redraws, which cuts the place animation.
+
+The first-person item gets the pick from a hook on InventoryViewmodelController.handleStore, the
+game's one renderer for the held item: a copy of the state carries the skin, and
+ItemUtil.createItemInstance clones Items[skin] (the skin id is the model name), scales and welds it
+in one pass. Every render ends the held item's animations, so a redraw is asked for only when the
+pick for the item in hand changes. Paths that call setHeldItem without handleStore (the end of an
+emote, Hannah's execute, the luxury chair, the spirit assassin's master emote) arrive without the
+ItemSkin attribute, and only those get their Handle swapped. The lobby has no Camera.Viewmodel, and
+modules are switched on there, so watchViewmodel is retried from applySkins. The tool on your
+character is the server's, built with the skin you own, so its Handle is swapped for the skin
+model's, once per skin, since each swap rebuilds the grip weld and shakes the item. setHeldItem
+scales items by ItemMeta[name].firstPerson.scale (0.8 on swords) and query-ignores their parts, and
+a swapped Handle gets the same. WeldConstraints do not follow under Camera.Viewmodel and are rebuilt
+as Welds.
+
+The Kaida claw has no item skin: summoner-claw-controller clones
+BedwarsKitSkinMeta[yourKitSkin].kaida.dragon_claw when it is set, so that field is written on the
+entry for the kit skin you wear (the KitSkin attribute, or DEFAULT). The claw changes when it is
+next built, and another Kaida on the same kit skin shows your pick too, on your screen. Prismatic
+Kaida is not offered: it is the base claw recoloured by applyClawRGB.
+
+KitSkinChanger wears any kit skin on your screen, also client side only. Its list is read from
+BedwarsKitSkinMeta at runtime (every entry with a kit and a name, so DEFAULT is left out), labelled
+'<kit>: <skin>', with the variant name added for ranked variants, which share one skin name; new kit
+skins show up with no change here. On knitless executors (Solara, Xeno) the list is the bundled data
+snapshot. The pick is written to the KitSkin attribute of the player and of the character, which the
+game's kit controllers read for kit effects, the Kaida claw, the Miner's pickaxe, Evelynn's daggers
+and projectile skins. The server owns both attributes and rewrites them on every respawn, so the
+pick is written again after each server write, and the value the server last wrote comes back when
+the module is turned off or set to None. Placed blocks, traps and crops take their skins from the
+server at placement, so block skins are left out, apart from Davey's cannon (below).
+UsingKitSkinModel is never set, since the Skeleton kit hides armor for that attribute.
+
+Items follow the game's own rule for a kit skin (KitPreviewController.getKitSkinItemSkin): an item
+takes the worn kit skin's item skin for its type, or none. So while a kit skin is picked, an item
+that the kit skin you own skins and the pick does not (an owned Lassy skin's lasso under a Davey
+pick) is drawn plain: the item skin is '' in the hand state, the tool's ItemSkin attribute is
+removed, and the held model is Items[itemType], as ItemUtil.getItemInstance does for ''. The thrown
+lasso, its rope and sounds come from the kit skin alone (item skins only override launch sounds),
+so a SkinChanger skin on a throwable kit item (one with a projectileSource) that the worn kit skin
+does not give it puts the kit skin that owns that item skin and has projectile skins on the
+KitSkin attribute instead (lasso_mummy -> cowgirl_mummy), the lowest item type first when there
+are several. That happens with SkinChanger alone too, and over the pick when SkinChanger's skin is
+the one held (Override SkinChanger off).
+
+Lassy's thrown lasso follows the attribute: ProjectileUtil.createProjectile builds your lasso on
+your client from the character's KitSkin (the skin's projectile model, with its own rope colour),
+and the lasso controllers read it for the rope's beamColor and beamTexture and the swing, throw and
+hit sounds. The wrap on a player your lasso hooks does not: LassoEffectController clones
+ReplicatedStorage.Assets.Misc.LassoWrap[LassoHookedSkin] onto anything tagged LassoHooked, and the
+server sets LassoHookedSkin from the skin you own. So while your character's ActiveLassoCount is
+above 0, a newly hooked player whose LassoHookedSkin is the skin the server gave you gets the wrap
+of the kit skin on your KitSkin attribute (or default), cloned and welded to the UpperTorso the way
+the game does it, and
+the game's wrap is hidden the way it hides the held lasso during a throw (LocalTransparencyModifier
+1, emitters, beams and trails off). The check is tried again for half a second, since the tag and
+the count can arrive in either order. The copy goes when the tag does, and the game's wrap is shown
+again if the module is turned off or the skin is changed while the player is still hooked.
+
+Davey's cannon is a placed block whose skin the server picks from the kit skin you own
+(CannonBlockHandler.getPlayerBlockSkin), so your own cannons (tag cannon, named cannon, your
+PlacedByUserId) are redrawn with the cannon among the picked kit skin's itemSkins: its prefab,
+ReplicatedStorage.Assets.Blocks[skin].Root, is cloned, its tags are stripped so CannonController
+does not take it for a cannon, it is placed the way PrefabBlockHandler places a prefab (in a model
+whose PrimaryPart it is, moved to the block's CFrame) and parented in the block, and the block's own
+parts, decals and effects are hidden. CannonController reads the block's ItemSkin once, when the
+block arrives, for the barrel's turn (ghost 90 degrees, victorious and deep sea 0, any other -90)
+and tweens Base and Barrel toward the LookVector attribute; the copy's Base and Barrel follow that
+attribute the same way with the skin's turn, and its other pieces are welded to them. ItemSkin is
+also set on the block, which CannonFired reads for the fire sound.
+
+Outfit wears the kit-skin body and outfit (the 3DClothing folder). The server builds that only for
+a skin you own and sends the rig of another skin only to the lobby's locker preview
+(LockerKitSkinPreviewRequest, which a match server answers with false), so outfits come as files,
+pistonware/kitskins/<skin id>.json: downloaded from the kitskins folder of the GitHub repo the
+first time a skin is picked and again once the copy is a week old, or saved from another player in
+your match who wears a skin that has no file yet, checked every 5 seconds while Outfit is on (once
+their 3DClothing has settled, while they are alive and not made transparent: the 3DClothing, the
+R15 body parts, and accessories that are not armor, held items, backpacks or avatar accessories). A
+file holds every part as class, name, properties and children, with the body part (a) or part (ap,
+by id) it hangs on and its offset (o), MeshParts with their MeshSize (ms), and the body's
+transparency and colours; only classes listed in outfit.props are built from it. The parts are
+built into a PistonwareOutfit folder in your character, welded where the rig had them, massless and
+out of collisions, touches and queries, and your own body parts and their decals, your avatar's
+accessories (typed ones, not armor and not the game's), the kit's own Clothing folder and the
+3DClothing of the skin you really wear are hidden. Each value is put back when the outfit comes off
+unless the game changed it since. A new character's body parts can arrive or be swapped after it
+spawns, so the build waits up to 5 seconds for the body parts the outfit hangs on, and the outfit
+is built again when one it could not find shows up, when a weld lost its body part, or when a part
+or weld it made is gone. That is checked each second and when something is added to the character,
+and a build that fails is tried again after 2, 4, 8 and 16 seconds, then every 30. When you die the
+outfit stays on and is left to the game, like the 3DClothing of a skin you own: nothing is rebuilt,
+dressed or put back, so CharacterUtil.breakJoints destroys its welds with every other joint and the
+pieces fall, and kill effects hide, anchor, clone or move it with the rest of the character. The
+genie lamp, milo, soul leave and toilet kill effects find the skin's clothing by the name
+3DClothing, so at death the outfit folder takes that name and the real one is renamed
+Hidden3DClothing; the skin's parts are built before its body parts so that a name such as Head
+finds the clothing piece first. Effects that name a body part of the character itself still reach
+the real, hidden one. Nothing is built on a dead character, a newer file for the skin waits for the
+respawn, and the outfit is built again on the new character. store.outfitHidden(instance) gives
+Transparency the outfit's record (was, wrote) for an instance it holds hidden, so Transparency
+leaves it alone and, when it is switched off, can put its own starting value in was. A MeshId
+written at runtime leaves MeshSize at 0 and the mesh draws at the wrong size, so meshes come from
+AssetService:CreateMeshPartAsync, else InitialSize written through sethiddenproperty, else a Part
+with a SpecialMesh scaled by Size over MeshSize. A skin with no file in the repo and nobody wearing
+it is reported once.
+
+An item takes the first of the kit skin's itemSkins made for its item type, the rule the game's kit
+preview uses. Kit items stand in for normal ones (Lyla's Floral Crossbow is her crossbow, Dasher's
+daos are his swords), so an item the kit skin has no skin for takes the skin of one of the same
+kind: bows, crossbows and headhunters by the last word of the display name (a Floral Crossbow is a
+Crossbow), armor by slot, and swords by tier. A sword's tier is the first word of its id or display
+name (wood_dao, Iron Chainsaw), else its ladder number (noctium_blade_2, Noctium Blade IV). A sword
+takes the highest tier at or under its own, else the lowest; a held sword with no tier (a real
+Barbarian's Rageblade) takes the highest, and a skin with no tier (Rageblade, Ice Sword) is used
+when the kit skin has no tiered one. Only normal swords (Wood to Void Sword) and items some kit
+skin has a skin for take a sword skin this way, so daggers, scythes and the like keep theirs. Held
+items share SkinChanger's stamps, Handle swaps and render hook. SkinChanger's pick wins over the
+kit skin unless Override SkinChanger is on, and that row shows only while SkinChanger is on. Armor
+is redrawn the way InventoryEntity.equipArmorItem draws it: the worn armor tool gets the ItemSkin
+stamp, the folder in Assets.Armor is chosen as ArmorItemSkinUtil does (the skin id, then the skin's
+own item type with _skinTag, enchanted names first when HasArmorEnchant is set, then the item), and
+only that slot's pieces tagged 'armor' are replaced, so trims stay. A slot the game drew nothing
+for is left alone. The hooks and watchers are shared and stay while either module is on. With
+Override on, a kit skin that has its own Kaida claw keeps it over the Kaida Claw pick. ]]
+run(function()
+	local skinChanger
+	local kitChanger
+	local kitDropdown
+	local kitOverride
+	local kitOutfit
+	local kitSkinIds = {}
+	local dropdowns = {}
+
+	local TIERS = {'wooden_', 'wood_', 'stone_', 'iron_', 'diamond_', 'emerald_'}
+
+	local groupOf; groupOf = function(itemType)
+		local group = itemType
+		for _, tier in TIERS do
+			if group:sub(1, #tier) == tier then
+				group = group:sub(#tier + 1)
+				break
+			end
+		end
+
+		group = group:gsub('_left$', ''):gsub('_right$', '')
+
+		return (group:gsub('_%d+$', ''))
+	end
+
+	local shorterLabel; shorterLabel = function(left, right)
+		if #left ~= #right then
+			return #left < #right
+		end
+
+		return left < right
+	end
+
+	local prettify; prettify = function(text)
+		return (text:gsub('_', ' '):gsub('%a+', function(word)
+			return word:sub(1, 1):upper() .. word:sub(2)
+		end))
+	end
+
+	local UNREACHABLE = {
+		miner_pickaxe = true,
+		spirit_dagger = true,
+		spirit_dagger_left = true
+	}
+
+	local heldItem; heldItem = function(itemType)
+		if UNREACHABLE[itemType] then return false end
+
+		local meta = bedwars.ItemMeta and bedwars.ItemMeta[itemType]
+		if not meta then return true end
+		return meta.armor == nil and meta.block == nil
+	end
+
+	local kitOfGroup
+
+	local PLAIN = {
+		axe = true,
+		infernal_shield = true
+	}
+
+	local KIT_ITEMS = {
+		feather_bow = 'triple_shot',
+		flower_bow = 'flower_bee',
+		flower_crossbow = 'flower_bee',
+		flower_headhunter = 'flower_bee',
+		ice_sword = 'ice_queen',
+		life_bow = 'nazar',
+		life_crossbow = 'nazar',
+		life_headhunter = 'nazar',
+		light_sword = 'lumen'
+	}
+
+	local KIT_OWNED = {
+		frost_crystal = 'frost_hammer_kit',
+		frosty_hammer = 'frost_hammer_kit',
+		noctium_blade = 'void_knight'
+	}
+
+	local NOUN = {
+		tinker_weapon = 'chainsaw'
+	}
+
+	local labelOf; labelOf = function(group)
+		local meta = bedwars.BedwarsKitMeta
+
+		do
+			local kitId = KIT_OWNED[group]
+			local kit = kitId and meta and meta[kitId]
+			local name = kit and type(kit.name) == 'string' and kit.name
+
+			if name then
+				return (name:gsub('%s*%b()', '')) .. ' ' .. prettify(group)
+			end
+		end
+
+		local bestId, bestName
+
+		for id, kit in (meta or {}) do
+			if type(id) == 'string' and type(kit) == 'table' and type(kit.name) == 'string' then
+				if group == id or group:sub(1, #id + 1) == id .. '_' then
+					if not bestId or #id > #bestId then
+						bestId, bestName = id, kit.name
+					end
+				end
+			end
+		end
+
+		if not bestId then
+			local kitId = KIT_ITEMS[group]
+			local kit = kitId and meta and meta[kitId]
+			local name = kit and type(kit.name) == 'string' and kit.name
+
+			if name then
+				local rest = group:match('^[^_]+_(.+)$')
+				return (name:gsub('%s*%b()', '')) .. (rest and (' ' .. prettify(rest)) or '')
+			end
+		end
+
+		if not bestId and not PLAIN[group] then
+			local kitId = kitOfGroup(group)
+			local kit = kitId and meta and meta[kitId]
+			local name = kit and type(kit.name) == 'string' and kit.name
+
+			if name then
+				name = (name:gsub('%s*%b()', ''))
+				local pretty = prettify(group)
+				return pretty == name and name or (name .. ' ' .. pretty)
+			end
+		end
+
+		if not bestId then
+			return prettify(group)
+		end
+
+		bestName = (bestName:gsub('%s*%b()', ''))
+
+		local rest = group == bestId and group or group:sub(#bestId + 2)
+		local pretty = prettify(NOUN[group] or rest)
+
+		if pretty == bestName then
+			return bestName
+		end
+
+		return bestName .. ' ' .. pretty
+	end
+
+	local skinsByGroup = {}
+	local tagsByLabel = {}
+	local groupOrder = {}
+	local groupItems = {}
+
+	local kitByItem
+
+	local buildKitByItem; buildKitByItem = function()
+		kitByItem = {}
+		for id, kit in (bedwars.BedwarsKitMeta or {}) do
+			if type(id) == 'string' and type(kit) == 'table' and type(kit.kitItems) == 'table' then
+				for _, entry in kit.kitItems do
+					local itemType = type(entry) == 'table' and entry.itemType
+					if type(itemType) == 'string' and kitByItem[itemType] == nil then
+						kitByItem[itemType] = id
+					end
+				end
+			end
+		end
+	end
+
+	kitOfGroup = function(group)
+		if not kitByItem then buildKitByItem() end
+		for _, itemType in (groupItems[group] or {}) do
+			local id = kitByItem[itemType]
+			if id then return id end
+		end
+		return nil
+	end
+
+	local labelCache = {}
+	local cachedLabel; cachedLabel = function(group)
+		local label = labelCache[group]
+		if label == nil then
+			label = labelOf(group)
+			labelCache[group] = label
+		end
+		return label
+	end
+
+	local indexSkins; indexSkins = function()
+		local skinTypes = bedwars.ItemSkinType
+		local getMeta = bedwars.getItemSkinMeta
+		if not (skinTypes and getMeta) then return false end
+
+		for _, skinType in skinTypes do
+			local ok, meta = pcall(getMeta, skinType)
+			local itemType = ok and meta and meta.itemType
+
+			if itemType and meta.skinTag and heldItem(itemType) then
+				local group = groupOf(itemType)
+				local tag = tostring(meta.skinTag)
+
+				skinsByGroup[group] = skinsByGroup[group] or {}
+				skinsByGroup[group][tag] = skinsByGroup[group][tag] or {}
+				skinsByGroup[group][tag][itemType] = skinType
+
+				groupItems[group] = groupItems[group] or {}
+				if not table.find(groupItems[group], itemType) then
+					table.insert(groupItems[group], itemType)
+				end
+
+				tagsByLabel[group] = tagsByLabel[group] or {}
+				tagsByLabel[group][prettify(tag)] = tag
+			end
+		end
+
+		for group in skinsByGroup do
+			table.insert(groupOrder, group)
+			table.sort(groupItems[group])
+		end
+		table.sort(groupOrder, function(a, b)
+			return shorterLabel(cachedLabel(a), cachedLabel(b))
+		end)
+
+		return #groupOrder > 0
+	end
+
+	local anyOn; anyOn = function()
+		return skinChanger.enabled or (kitChanger ~= nil and kitChanger.enabled)
+	end
+
+	local pickedKitSkin; pickedKitSkin = function()
+		if not (kitChanger and kitChanger.enabled and kitDropdown) then return nil end
+		return kitSkinIds[kitDropdown.value]
+	end
+
+	local kitCache = {id = nil, skins = {}, list = {}, fallback = {}}
+
+	local kitItemSkins; kitItemSkins = function()
+		local id = pickedKitSkin()
+		if not id then return nil end
+
+		if kitCache.id ~= id then
+			local skins, ordered = {}, {}
+			local meta = bedwars.BedwarsKitSkinMeta
+			local entry = meta and meta[id]
+			local list = type(entry) == 'table' and entry.itemSkins
+			local getMeta = bedwars.getItemSkinMeta
+
+			if type(list) == 'table' and getMeta then
+				for _, skin in list do
+					local ok, skinMeta = pcall(getMeta, skin)
+					local itemType = ok and type(skinMeta) == 'table' and skinMeta.itemType
+					if type(itemType) == 'string' and skins[itemType] == nil then
+						skins[itemType] = skin
+						table.insert(ordered, {itemType = itemType, skin = skin})
+					end
+				end
+			end
+
+			kitCache.id, kitCache.skins, kitCache.list, kitCache.fallback = id, skins, ordered, {}
+		end
+
+		return kitCache.skins
+	end
+
+	local kitKinds = {
+		cache = {},
+		tiers = {wood = 1, stone = 2, iron = 3, diamond = 4, emerald = 5, void = 6},
+		roman = {I = 1, II = 2, III = 3, IV = 4, V = 5, VI = 6}
+	}
+
+	kitKinds.index = function()
+		if kitKinds.names then return true end
+
+		local itemMeta = bedwars.ItemMeta
+		local kitSkinMeta = bedwars.BedwarsKitSkinMeta
+		local getMeta = bedwars.getItemSkinMeta
+		if not (itemMeta and kitSkinMeta and getMeta) then return false end
+
+		local names, kitItems = {}, {}
+		for _, meta in itemMeta do
+			if type(meta) == 'table' and meta.projectileSource ~= nil and type(meta.displayName) == 'string' then
+				names[meta.displayName] = true
+			end
+		end
+
+		for _, entry in kitSkinMeta do
+			local list = type(entry) == 'table' and entry.itemSkins
+			if type(list) == 'table' then
+				for _, skin in list do
+					local ok, skinMeta = pcall(getMeta, skin)
+					if ok and type(skinMeta) == 'table' and type(skinMeta.itemType) == 'string' then
+						kitItems[skinMeta.itemType] = true
+					end
+				end
+			end
+		end
+
+		kitKinds.names, kitKinds.kitItems = names, kitItems
+		return true
+	end
+
+	kitKinds.of = function(itemType)
+		local cached = kitKinds.cache[itemType]
+		if cached ~= nil then return cached end
+		if not kitKinds.index() then return false end
+
+		local meta = bedwars.ItemMeta[itemType]
+		local kind = false
+		if type(meta) == 'table' then
+			local name = type(meta.displayName) == 'string' and meta.displayName or ''
+			if type(meta.armor) == 'table' and type(meta.armor.slot) == 'number' then
+				kind = {key = 'armor ' .. meta.armor.slot, takes = true}
+			elseif meta.sword ~= nil then
+				local tier = kitKinds.tiers[itemType:match('^(%a+)_') or '']
+					or kitKinds.tiers[(name:match('^(%a+)') or ''):lower()]
+				local normal = tier ~= nil and name:match('^%a+ Sword$') ~= nil
+				kind = {
+					key = 'sword',
+					rank = tier or tonumber(itemType:match('_(%d+)$')) or kitKinds.roman[name:match(' (%u+)$') or ''],
+					takes = normal or kitKinds.kitItems[itemType] == true
+				}
+			elseif meta.projectileSource ~= nil then
+				local word = name:match('(%S+)$')
+				if word and kitKinds.names[word] then
+					kind = {key = 'ranged ' .. word, takes = true}
+				end
+			end
+		end
+
+		kitKinds.cache[itemType] = kind
+		return kind
+	end
+
+	kitKinds.pick = function(itemType, list)
+		local held = kitKinds.of(itemType)
+		if not (held and held.takes) then return nil end
+
+		local best, bestScore, loose
+		for _, entry in list do
+			local kind = kitKinds.of(entry.itemType)
+			if kind and kind.key == held.key then
+				local rank = kind.rank
+				if rank == nil then
+					loose = loose or entry.skin
+				else
+					local score = (held.rank == nil or rank <= held.rank) and rank or -rank
+					if bestScore == nil or score > bestScore then
+						best, bestScore = entry.skin, score
+					end
+				end
+			end
+		end
+
+		return best or loose
+	end
+
+	local kitSkinFor; kitSkinFor = function(itemType)
+		local skins = kitItemSkins()
+		if not skins or type(itemType) ~= 'string' then return nil end
+		if skins[itemType] then return skins[itemType] end
+
+		local picked = kitCache.fallback[itemType]
+		if picked == nil then
+			if not kitKinds.index() then return nil end
+			picked = kitKinds.pick(itemType, kitCache.list) or false
+			kitCache.fallback[itemType] = picked
+		end
+
+		return picked or nil
+	end
+
+	local manualSkin; manualSkin = function(itemType)
+		if not skinChanger.enabled then return nil end
+
+		local group = groupOf(itemType)
+		local dropdown = dropdowns[group]
+		if not dropdown then return nil end
+
+		local labels = tagsByLabel[group]
+		local tag = labels and labels[dropdown.value]
+		if not tag then return nil end
+
+		local byTag = skinsByGroup[group]
+		byTag = byTag and byTag[tag]
+		return byTag and byTag[itemType]
+	end
+
+	local NO_SKIN = {}
+	local kitStamps = {}
+	local kitSkinData = {itemsBySkin = {}}
+
+	kitSkinData.real = function()
+		local character = lplr.Character
+		local entry = character and kitStamps[character] or kitStamps[lplr]
+		local value
+		if entry then
+			value = entry.was ~= NO_SKIN and entry.was or nil
+		else
+			value = character and character:GetAttribute('KitSkin') or lplr:GetAttribute('KitSkin')
+		end
+
+		local ids = bedwars.BedwarsKitSkin
+		return type(value) == 'string' and value ~= '' and value or (ids and ids.DEFAULT or 'default')
+	end
+
+	kitSkinData.items = function(id)
+		local cached = kitSkinData.itemsBySkin[id]
+		if cached then return cached end
+
+		local map = {}
+		local meta = bedwars.BedwarsKitSkinMeta
+		local entry = type(id) == 'string' and meta and meta[id]
+		local getMeta = bedwars.getItemSkinMeta
+		if type(entry) == 'table' and type(entry.itemSkins) == 'table' and getMeta then
+			for _, skin in entry.itemSkins do
+				local ok, skinMeta = pcall(getMeta, skin)
+				local itemType = ok and type(skinMeta) == 'table' and skinMeta.itemType
+				if type(itemType) == 'string' and map[itemType] == nil then
+					map[itemType] = skin
+				end
+			end
+		end
+
+		if meta then
+			kitSkinData.itemsBySkin[id] = map
+		end
+		return map
+	end
+
+	kitSkinData.owners = function()
+		if kitSkinData.ownerMap then return kitSkinData.ownerMap end
+
+		local meta = bedwars.BedwarsKitSkinMeta
+		if not meta then return {} end
+
+		local ids = {}
+		for id in meta do
+			if type(id) == 'string' then
+				table.insert(ids, id)
+			end
+		end
+		table.sort(ids)
+
+		local map = {}
+		for _, id in ids do
+			local entry = meta[id]
+			if type(entry) == 'table' and type(entry.itemSkins) == 'table'
+				and type(entry.projectileSkins) == 'table' and next(entry.projectileSkins) ~= nil then
+				for _, skin in entry.itemSkins do
+					if map[skin] == nil then
+						map[skin] = id
+					end
+				end
+			end
+		end
+
+		kitSkinData.ownerMap = map
+		return map
+	end
+
+	kitSkinData.plain = function(itemType)
+		local pick = pickedKitSkin()
+		if not pick or not heldItem(itemType) then return nil end
+
+		local real = kitSkinData.real()
+		if real == pick then return nil end
+
+		return kitSkinData.items(real)[itemType] and '' or nil
+	end
+
+	local selectedSkin; selectedSkin = function(itemType)
+		local manual = manualSkin(itemType)
+		local kit = kitSkinFor(itemType)
+		if kit and not heldItem(itemType) then
+			kit = nil
+		end
+
+		if manual and kit and kitOverride and kitOverride.enabled then
+			return kit
+		end
+		if manual or kit then
+			return manual or kit
+		end
+
+		return kitSkinData.plain(itemType)
+	end
+
+	kitSkinData.wanted = function()
+		local pick = pickedKitSkin()
+		local inventory = skinChanger.enabled and store.inventory and store.inventory.inventory
+		if not inventory then return pick end
+
+		local base = kitSkinData.items(pick or kitSkinData.real())
+		local owners = kitSkinData.owners()
+		local found
+		for _, item in (inventory.items or {}) do
+			local itemType = item.itemType
+			local meta = type(itemType) == 'string' and bedwars.ItemMeta and bedwars.ItemMeta[itemType]
+			if type(meta) == 'table' and meta.projectileSource ~= nil and (found == nil or itemType < found) then
+				local skin = manualSkin(itemType) and selectedSkin(itemType)
+				if skin and skin ~= '' and owners[skin] and base[itemType] ~= skin then
+					found = itemType
+				end
+			end
+		end
+
+		return found and owners[selectedSkin(found)] or pick
+	end
+
+	local stamped = setmetatable({}, {__mode = 'k'})
+
+	local stampToolNow; stampToolNow = function(tool, skin)
+		if skin then
+			local value = skin ~= '' and skin or nil
+			local current = tool:GetAttribute('ItemSkin')
+			if stamped[tool] == nil then
+				stamped[tool] = (current == nil or current == '') and NO_SKIN or current
+			end
+
+			if current ~= value then
+				tool:SetAttribute('ItemSkin', value)
+			end
+		elseif stamped[tool] ~= nil then
+			local was = stamped[tool]
+			tool:SetAttribute('ItemSkin', was ~= NO_SKIN and was or nil)
+			stamped[tool] = nil
+		end
+	end
+
+	local stampTool; stampTool = function(tool, skin)
+		if typeof(tool) ~= 'Instance' then return end
+
+		pcall(stampToolNow, tool, skin)
+	end
+
+	local restoreTools; restoreTools = function()
+		for tool, was in stamped do
+			pcall(function()
+				tool:SetAttribute('ItemSkin', was ~= NO_SKIN and was or nil)
+			end)
+			stamped[tool] = nil
+		end
+	end
+
+	local items = replicatedStorage:WaitForChild('Items')
+	local originals = {}
+	local modelConns = {}
+
+	local applied = setmetatable({}, {__mode = 'k'})
+
+	local findMatchingAttachment; findMatchingAttachment = function(root, name)
+		for _, child in root:GetChildren() do
+			if child:IsA('Attachment') and child.Name == name then
+				return child
+			end
+			if not child:IsA('Accoutrement') and not child:IsA('Tool') then
+				local found = findMatchingAttachment(child, name)
+				if found then return found end
+			end
+		end
+		return nil
+	end
+
+	local regripHandle; regripHandle = function(container, handle, temporary)
+		if not container then return end
+
+		for _, obj in container:GetDescendants() do
+			if obj:IsA('Weld') and obj.Name == 'AccessoryAttachment'
+				and (obj.Part0 == handle or obj.Part1 == handle) then
+				obj:Destroy()
+			end
+		end
+
+		for _, att in handle:GetChildren() do
+			if att:IsA('Attachment') then
+				local matching = findMatchingAttachment(container, att.Name)
+				if matching then
+					local weld = Instance.new('Weld')
+					weld.Name = 'AccessoryAttachment'
+					weld.Part0 = matching.Parent
+					weld.Part1 = att.Parent
+					weld.C0 = matching.CFrame
+					weld.C1 = att.CFrame
+					weld.Parent = temporary and handle or matching.Parent
+					break
+				end
+			end
+		end
+	end
+
+	local rigidifyHandle; rigidifyHandle = function(handle)
+		for _, obj in handle:GetDescendants() do
+			if obj:IsA('WeldConstraint') then
+				local part0, part1 = obj.Part0, obj.Part1
+				if part0 and part1 then
+					if part1 == handle then
+						part0, part1 = part1, part0
+					end
+					local weld = Instance.new('Weld')
+					weld.Name = obj.Name
+					weld.Part0 = part0
+					weld.Part1 = part1
+					weld.C0 = part0.CFrame:ToObjectSpace(part1.CFrame)
+					weld.Parent = part0
+				end
+				obj:Destroy()
+			end
+		end
+	end
+
+	local swapHandle; swapHandle = function(tool, skinHandle, container, skin, firstPerson)
+		if not (tool and tool.Parent and skinHandle) then return end
+
+		if applied[tool] == skin and tool:FindFirstChild('Handle') then return end
+
+		if not originals[tool] then
+			local current = tool:FindFirstChild('Handle')
+			if not current then return end
+			originals[tool] = {handle = current, container = container}
+			current.Parent = nil
+		else
+			local current = tool:FindFirstChild('Handle')
+			if current then current:Destroy() end
+		end
+
+		local newHandle = skinHandle:Clone()
+		newHandle.Name = 'Handle'
+
+		rigidifyHandle(newHandle)
+
+		if firstPerson and firstPerson ~= 1 then
+			-- A single mesh scales about its own center, including the local grip position.
+			if exec.Knitless and newHandle:IsA('MeshPart') and newHandle:FindFirstChild('RightGripAttachment')
+				and bedwars.ItemMeta[tool.Name] and bedwars.ItemMeta[tool.Name].sword
+				and not newHandle:FindFirstChildWhichIsA('BasePart', true) then
+				newHandle.Size *= firstPerson
+				for _, attachment in newHandle:GetChildren() do
+					if attachment:IsA('Attachment') then
+						attachment.Position *= firstPerson
+					end
+				end
+			else
+				local holder = Instance.new('Model')
+				newHandle.Parent = holder
+				holder.PrimaryPart = newHandle
+				pcall(holder.ScaleTo, holder, firstPerson)
+				newHandle.Parent = nil
+				holder:Destroy()
+			end
+		end
+
+		for _, part in newHandle:GetDescendants() do
+			if part:IsA('BasePart') then
+				part.CanCollide = false
+				if firstPerson then
+					pcall(bedwars.QueryUtil.setQueryIgnored, bedwars.QueryUtil, part, true)
+				end
+			end
+		end
+		newHandle.CanCollide = false
+		if firstPerson then
+			pcall(bedwars.QueryUtil.setQueryIgnored, bedwars.QueryUtil, newHandle, true)
+		end
+		newHandle.Parent = tool
+
+		regripHandle(container, newHandle, exec.Knitless and firstPerson)
+		applied[tool] = skin
+	end
+
+	local restoreModel; restoreModel = function(tool)
+		local snap = originals[tool]
+		applied[tool] = nil
+		if not snap then return end
+		originals[tool] = nil
+
+		if not tool.Parent then return end
+
+		local current = tool:FindFirstChild('Handle')
+		if current then current:Destroy() end
+
+		snap.handle.Parent = tool
+		regripHandle(snap.container, snap.handle)
+	end
+
+	local restoreModels; restoreModels = function()
+		local tools = {}
+		for tool in originals do table.insert(tools, tool) end
+		for _, tool in tools do pcall(restoreModel, tool) end
+	end
+
+	local skinCharacterTool; skinCharacterTool = function(tool)
+		if not (tool and tool.Parent) then return end
+		local skin = selectedSkin(tool.Name)
+
+		if not skin then
+			restoreModel(tool)
+			return
+		end
+
+		local model = items:FindFirstChild(skin ~= '' and skin or tool.Name)
+		local handle = model and model:FindFirstChild('Handle')
+		if not handle then return end
+
+		swapHandle(tool, handle, tool.Parent, skin)
+	end
+
+	local heldOnCharacter; heldOnCharacter = function(child)
+		if not (child:IsA('Accessory') or child:IsA('Tool')) then return false end
+		return dropdowns[groupOf(child.Name)] ~= nil or selectedSkin(child.Name) ~= nil
+	end
+
+	local skinCharacterTools; skinCharacterTools = function()
+		local character = lplr.Character
+		if not character then return end
+
+		for _, child in character:GetChildren() do
+			if originals[child] or heldOnCharacter(child) then
+				task.spawn(skinCharacterTool, child)
+			end
+		end
+	end
+
+	local SLOT_NAMES = {[0] = 'helmet', [1] = 'chestplate', [2] = 'boots'}
+	local builtArmor = setmetatable({}, {__mode = 'k'})
+	local accessoryUtil
+
+	local armorFolder; armorFolder = function(itemType, skin, slot)
+		local assets = replicatedStorage:FindFirstChild('Assets')
+		local folder = assets and assets:FindFirstChild('Armor')
+		if not folder then return nil end
+
+		local names = {}
+		if type(skin) == 'string' and skin ~= '' and bedwars.getItemSkinMeta then
+			local ok, meta = pcall(bedwars.getItemSkinMeta, skin)
+			if ok and type(meta) == 'table' and type(meta.itemType) == 'string' then
+				table.insert(names, skin)
+				table.insert(names, meta.itemType .. '_' .. tostring(meta.skinTag))
+			end
+		end
+
+		local metal = itemType:find('diamond') and 'diamond'
+			or itemType:find('emerald') and 'emerald'
+		local enchanted = metal and SLOT_NAMES[slot]
+			and lplr:GetAttribute('HasArmorEnchant') == true
+			and ('enchanted_' .. metal .. '_' .. SLOT_NAMES[slot])
+
+		local order = {}
+		if enchanted then
+			for _, name in names do
+				table.insert(order, 'enchanted_' .. name)
+			end
+			for _, name in names do
+				table.insert(order, name .. '_enchanted')
+			end
+		end
+		for _, name in names do
+			table.insert(order, name)
+		end
+		if enchanted then
+			table.insert(order, enchanted)
+		end
+		table.insert(order, itemType)
+
+		for _, name in order do
+			local found = folder:FindFirstChild(name)
+			if found then return found end
+		end
+		return nil
+	end
+
+	local sameNames; sameNames = function(pieces, folder)
+		local wanted = folder:GetChildren()
+		if #wanted ~= #pieces then return false end
+
+		local counts = {}
+		for _, piece in wanted do
+			counts[piece.Name] = (counts[piece.Name] or 0) + 1
+		end
+		for _, piece in pieces do
+			local count = counts[piece.Name]
+			if not count or count == 0 then return false end
+			counts[piece.Name] = count - 1
+		end
+		return true
+	end
+
+	local addArmorPiece; addArmorPiece = function(character, piece)
+		if accessoryUtil == nil then
+			local ok, util = pcall(function()
+				return require(replicatedStorage.TS.util['accessory-util']).AccessoryUtil
+			end)
+			local usable = ok and type(util) == 'table' and type(util.addAccessory) == 'function'
+			accessoryUtil = usable and util or false
+		end
+
+		if accessoryUtil then
+			pcall(accessoryUtil.addAccessory, accessoryUtil, character, piece)
+			if piece.Parent then return end
+		end
+
+		local humanoid = character:FindFirstChildOfClass('Humanoid')
+		if humanoid then
+			humanoid:AddAccessory(piece)
+		end
+	end
+
+	local drawnFrom; drawnFrom = function(pieces, folder)
+		local own = true
+		for _, piece in pieces do
+			if builtArmor[piece] ~= folder then
+				own = false
+				break
+			end
+		end
+		if own then return true end
+
+		for _, piece in pieces do
+			if builtArmor[piece] then return false end
+		end
+		return sameNames(pieces, folder)
+	end
+
+	local dressed = {}
+
+	local dressSlot; dressSlot = function(character, slot, worn)
+		local tool = worn.tool
+		local skin = typeof(tool) == 'Instance' and tool:GetAttribute('ItemSkin') or nil
+		local folder = armorFolder(worn.itemType, skin, slot)
+		if not folder then return end
+
+		local pieces = {}
+		for _, child in character:GetChildren() do
+			if child:GetAttribute('ArmorSlot') == slot and child:HasTag('armor') then
+				table.insert(pieces, child)
+			end
+		end
+		if #pieces == 0 then return end
+
+		local picked = typeof(tool) == 'Instance' and stamped[tool] ~= nil
+		local last = dressed[slot]
+		dressed[slot] = picked and folder or nil
+		if drawnFrom(pieces, folder) then return end
+		if not picked and not (last and drawnFrom(pieces, last)) then return end
+
+		for _, piece in pieces do
+			piece:Destroy()
+		end
+
+		for _, child in folder:GetChildren() do
+			local piece = child:Clone()
+			piece:SetAttribute('ArmorSlot', slot)
+			builtArmor[piece] = folder
+			addArmorPiece(character, piece)
+			piece:AddTag('armor')
+		end
+
+		pcall(function()
+			bedwars.WeldTable:weldCharacterAccessories(character)
+		end)
+	end
+
+	local applyArmor; applyArmor = function()
+		local character = lplr.Character
+		local inventory = store.inventory and store.inventory.inventory
+		if not (character and inventory) then return end
+
+		local itemMeta = bedwars.ItemMeta or {}
+		for _, worn in (inventory.armor or {}) do
+			local meta = type(worn) == 'table' and worn.itemType and itemMeta[worn.itemType]
+			local slot = meta and type(meta.armor) == 'table' and meta.armor.slot
+			if type(slot) == 'number' then
+				stampTool(worn.tool, kitSkinFor(worn.itemType))
+				pcall(dressSlot, character, slot, worn)
+			end
+		end
+	end
+
+	local armorQueued = false
+
+	local queueArmor; queueArmor = function()
+		if armorQueued then return end
+		armorQueued = true
+		task.defer(function()
+			armorQueued = false
+			pcall(applyArmor)
+		end)
+	end
+
+	local unwatchCharacter; unwatchCharacter = function()
+		for key, conn in modelConns do
+			if typeof(conn) == 'RBXScriptConnection' then conn:Disconnect() end
+			modelConns[key] = nil
+		end
+	end
+
+	local watchCharacter; watchCharacter = function(character)
+		unwatchCharacter()
+		if not character then return end
+
+		modelConns.added = character.ChildAdded:Connect(function(child)
+			if heldOnCharacter(child) then
+				task.defer(skinCharacterTool, child)
+			elseif kitChanger and kitChanger.enabled and child:IsA('Accessory')
+				and child:GetAttribute('ArmorSlot') ~= nil then
+				queueArmor()
+			end
+		end)
+
+		modelConns.removed = character.ChildRemoved:Connect(function(child)
+			originals[child] = nil
+			applied[child] = nil
+		end)
+	end
+
+	local viewConns = {}
+
+	local settleViewmodelItem; settleViewmodelItem = function(item)
+		if not (item and item.Parent and item.Parent == viewConns.model) then return end
+		local skin = selectedSkin(item.Name)
+		if exec.Knitless and applied[item] ~= nil then
+			if applied[item] == skin and item:FindFirstChild('Handle') then return end
+			if not skin or (item:GetAttribute('ItemSkin') or '') == skin then
+				restoreModel(item)
+				return
+			end
+		end
+		if not skin then return end
+
+		if item:GetAttribute('ItemSkin') ~= (skin ~= '' and skin or nil) then
+			local model = items:FindFirstChild(skin ~= '' and skin or item.Name)
+			local handle = model and model:FindFirstChild('Handle')
+			if handle then
+				local meta = bedwars.ItemMeta and bedwars.ItemMeta[item.Name]
+				local firstPerson = meta and meta.firstPerson
+				swapHandle(item, handle, item.Parent, skin, firstPerson and firstPerson.scale or 1)
+			end
+			return
+		end
+
+		local handle = item:FindFirstChild('Handle')
+		if handle then
+			rigidifyHandle(handle)
+		end
+	end
+
+	local unwatchViewmodel; unwatchViewmodel = function()
+		if exec.Knitless and viewConns.model then
+			for _, item in viewConns.model:GetChildren() do
+				if originals[item] then pcall(restoreModel, item) end
+			end
+		end
+		for key, conn in viewConns do
+			if typeof(conn) == 'RBXScriptConnection' then conn:Disconnect() end
+			viewConns[key] = nil
+		end
+	end
+
+	local function settleHeldItems(model)
+		for _, item in model:GetChildren() do
+			if item:IsA('Accessory') then
+				task.spawn(settleViewmodelItem, item)
+			end
+		end
+	end
+
+	local watchViewmodel; watchViewmodel = function()
+		local camera = workspace.CurrentCamera
+		local viewmodel = camera and camera:FindFirstChild('Viewmodel')
+		if viewConns.model == viewmodel then return end
+		unwatchViewmodel()
+		if not viewmodel then return end
+
+		viewConns.model = viewmodel
+		viewConns.added = viewmodel.ChildAdded:Connect(function(item)
+			if item:IsA('Accessory') then
+				task.defer(settleViewmodelItem, item)
+			end
+		end)
+		viewConns.removed = viewmodel.ChildRemoved:Connect(function(item)
+			originals[item] = nil
+			applied[item] = nil
+		end)
+		settleHeldItems(viewmodel)
+	end
+
+	local renderHook
+	local shown = {}
+
+	local withPick; withPick = function(state)
+		local inventory = state and state.Inventory
+		local observed = inventory and inventory.observedInventory
+		local inner = observed and observed.inventory
+		local hand = inner and inner.hand
+		local skin = hand and hand.itemType and selectedSkin(hand.itemType)
+		shown.key, shown.skin = hand and (hand.tool or hand.itemType), skin
+		if not skin or (hand.itemSkin or '') == skin then return state end
+
+		local newHand = table.clone(hand)
+		newHand.itemSkin = skin
+		local newInner = table.clone(inner)
+		newInner.hand = newHand
+		local newObserved = table.clone(observed)
+		newObserved.inventory = newInner
+		local newInventory = table.clone(inventory)
+		newInventory.observedInventory = newObserved
+		local newState = table.clone(state)
+		newState.Inventory = newInventory
+		return newState
+	end
+
+	local function hookRender()
+		if renderHook then return end
+		local controller = bedwars.InventoryViewmodelController
+		local render = controller and controller.handleStore
+		if type(render) ~= 'function' then return end
+
+		renderHook = {controller = controller, own = rawget(controller, 'handleStore')}
+		controller.handleStore = function(self, state, ...)
+			local ok, picked = pcall(withPick, state)
+			return render(self, ok and picked or state, ...)
+		end
+	end
+
+	local function unhookRender()
+		local hook = renderHook
+		renderHook = nil
+		if hook then
+			hook.controller.handleStore = hook.own
+		end
+	end
+
+	local rerender; rerender = function()
+		pcall(function()
+			bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
+		end)
+	end
+
+	local syncHand; syncHand = function()
+		-- Knitless has no inventory renderer to redraw a skin change on the same item.
+		if exec.Knitless then
+			if viewConns.model then settleHeldItems(viewConns.model) end
+			return
+		end
+		local inventory = store.inventory and store.inventory.inventory
+		local hand = inventory and inventory.hand
+		if not (hand and hand.itemType) then return end
+
+		local key = hand.tool or hand.itemType
+		local skin = selectedSkin(hand.itemType)
+		if shown.key == key and shown.skin == skin then return end
+		if shown.key ~= key and skin == nil then return end
+
+		rerender()
+		if not renderHook then
+			shown.key, shown.skin = key, nil
+		end
+	end
+
+	local clawDropdown
+	local clawModels = {}
+	local clawOrder = {}
+	local clawPatch
+
+	local kaidaAssets; kaidaAssets = function()
+		local assets = replicatedStorage:FindFirstChild('Assets')
+		local misc = assets and assets:FindFirstChild('Misc')
+		return misc and misc:FindFirstChild('Kaida')
+	end
+
+	local indexClaws; indexClaws = function()
+		local kaida = kaidaAssets()
+		local base = kaida and kaida:FindFirstChild('Summoner_DragonClaw')
+		if not base then return false end
+
+		clawModels['Default'] = base
+
+		for id, skin in (bedwars.BedwarsKitSkinMeta or {}) do
+			if type(skin) == 'table' and type(skin.kaida) == 'table' then
+				local model = skin.kaida.dragon_claw
+				local name = type(skin.name) == 'string' and skin.name or id
+
+				if typeof(model) == 'Instance' and clawModels[name] == nil then
+					clawModels[name] = model
+				end
+			end
+		end
+
+		for name in clawModels do
+			table.insert(clawOrder, name)
+		end
+		table.sort(clawOrder)
+
+		return #clawOrder > 1
+	end
+
+	local currentKitSkin; currentKitSkin = function()
+		local character = lplr.Character
+		local skin = character and character:GetAttribute('KitSkin')
+
+		if type(skin) == 'string' and skin ~= '' then
+			return skin
+		end
+
+		local ids = bedwars.BedwarsKitSkin
+		return ids and ids.DEFAULT
+	end
+
+	local restoreClaw; restoreClaw = function()
+		local patch = clawPatch
+		clawPatch = nil
+		if not patch then return end
+
+		if patch.hadTable then
+			patch.entry.kaida.dragon_claw = patch.was
+		else
+			patch.entry.kaida = nil
+		end
+	end
+
+	local applyClaw; applyClaw = function()
+		local model = skinChanger.enabled and clawDropdown and clawModels[clawDropdown.value]
+
+		restoreClaw()
+		if not model then return end
+
+		local meta = bedwars.BedwarsKitSkinMeta
+		local id = currentKitSkin()
+		local entry = id and meta and meta[id]
+		if type(entry) ~= 'table' then return end
+
+		local hadTable = type(entry.kaida) == 'table'
+		local kitClaw = hadTable and entry.kaida.dragon_claw ~= nil and id == pickedKitSkin()
+		if kitClaw and kitOverride and kitOverride.enabled then return end
+
+		clawPatch = {
+			entry = entry,
+			hadTable = hadTable,
+			was = hadTable and entry.kaida.dragon_claw or nil
+		}
+
+		if not hadTable then
+			entry.kaida = {}
+		end
+
+		entry.kaida.dragon_claw = model
+	end
+
+	local applySkins; applySkins = function()
+		local inventory = store.inventory and store.inventory.inventory
+		if not inventory then return end
+
+		for _, item in (inventory.items or {}) do
+			if item.itemType then
+				stampTool(item.tool, selectedSkin(item.itemType))
+			end
+		end
+
+		local hand = inventory.hand
+		if hand and hand.itemType then
+			stampTool(hand.tool, selectedSkin(hand.itemType))
+		end
+
+		if anyOn() then
+			pcall(watchViewmodel)
+		end
+		pcall(skinCharacterTools)
+		pcall(applyClaw)
+		pcall(applyArmor)
+		if kitSkinData.sync then
+			kitSkinData.sync()
+		end
+	end
+
+	local stampKitSkin
+
+	local unstampKitSkin; unstampKitSkin = function(target)
+		local entry = kitStamps[target]
+		if not entry then return end
+		kitStamps[target] = nil
+
+		entry.conn:Disconnect()
+		pcall(function()
+			target:SetAttribute('KitSkin', entry.was ~= NO_SKIN and entry.was or nil)
+		end)
+	end
+
+	local onKitSkinChanged; onKitSkinChanged = function(target)
+		local entry = kitStamps[target]
+		local pick = kitSkinData.wanted()
+		if not (entry and pick) then return end
+
+		local value = target:GetAttribute('KitSkin')
+		if value == pick then return end
+
+		entry.was = value == nil and NO_SKIN or value
+		task.defer(function()
+			pcall(stampKitSkin, target)
+			pcall(applyClaw)
+		end)
+	end
+
+	stampKitSkin = function(target)
+		local pick = kitSkinData.wanted()
+		if not pick then
+			unstampKitSkin(target)
+			return
+		end
+
+		if not kitStamps[target] then
+			local value = target:GetAttribute('KitSkin')
+			kitStamps[target] = {
+				was = value == nil and NO_SKIN or value,
+				conn = target:GetAttributeChangedSignal('KitSkin'):Connect(function()
+					onKitSkinChanged(target)
+				end)
+			}
+		end
+
+		if target:GetAttribute('KitSkin') ~= pick then
+			target:SetAttribute('KitSkin', pick)
+		end
+	end
+
+	local applyKitSkin; applyKitSkin = function()
+		local character = lplr.Character
+		for target in kitStamps do
+			if target ~= lplr and target ~= character then
+				unstampKitSkin(target)
+			end
+		end
+
+		pcall(stampKitSkin, lplr)
+		if character then
+			pcall(stampKitSkin, character)
+		end
+	end
+
+	local lassoWraps = {conns = {}, worn = {}, mine = {}}
+
+	lassoWraps.folder = function()
+		local assets = replicatedStorage:FindFirstChild('Assets')
+		local misc = assets and assets:FindFirstChild('Misc')
+		return misc and misc:FindFirstChild('LassoWrap')
+	end
+
+	lassoWraps.default = function()
+		local ids = bedwars.BedwarsKitSkin
+		return ids and ids.DEFAULT or 'default'
+	end
+
+	lassoWraps.ours = function(hooked)
+		local character = lplr.Character
+		if not character or hooked == character then return false end
+
+		local count = character:GetAttribute('ActiveLassoCount')
+		if type(count) ~= 'number' or count <= 0 then return false end
+
+		local skin = hooked:GetAttribute('LassoHookedSkin')
+		skin = type(skin) == 'string' and skin ~= '' and skin or lassoWraps.default()
+		return skin == kitSkinData.real()
+	end
+
+	lassoWraps.isWrap = function(child, folder)
+		return child:IsA('Accessory') and child:FindFirstChild('Rope') ~= nil and folder:FindFirstChild(child.Name) ~= nil
+	end
+
+	lassoWraps.hide = function(wrap, undo)
+		for _, part in wrap:GetDescendants() do
+			if part:IsA('BasePart') or part:IsA('Decal') then
+				table.insert(undo, {part, 'LocalTransparencyModifier', part.LocalTransparencyModifier})
+				part.LocalTransparencyModifier = 1
+			elseif part:IsA('ParticleEmitter') or part:IsA('Beam') or part:IsA('Trail') then
+				table.insert(undo, {part, 'Enabled', part.Enabled})
+				if part:IsA('ParticleEmitter') then
+					part:Clear()
+				end
+				part.Enabled = false
+			end
+		end
+	end
+
+	lassoWraps.dress = function(hooked)
+		if lassoWraps.worn[hooked] then return end
+		if not (hooked.Parent and collectionService:HasTag(hooked, 'LassoHooked')) then return end
+
+		local pick = kitSkinData.wanted()
+		local folder = pick and lassoWraps.folder()
+		if not folder then return end
+
+		local template = folder:FindFirstChild(pick) or folder:FindFirstChild('default')
+		local torso = hooked:FindFirstChild('UpperTorso')
+		if not (template and torso and torso:IsA('BasePart')) then return end
+
+		local gameWraps = {}
+		for _, child in hooked:GetChildren() do
+			if lassoWraps.isWrap(child, folder) then
+				if child.Name == template.Name then return end
+				table.insert(gameWraps, child)
+			end
+		end
+
+		local wrap = template:Clone()
+		local rope = wrap:FindFirstChild('Rope')
+		if not (rope and rope:IsA('BasePart')) then
+			wrap:Destroy()
+			return
+		end
+
+		rope.CFrame = torso.CFrame * CFrame.Angles(0, math.pi / 2, 0)
+		local weld = Instance.new('WeldConstraint')
+		weld.Name = torso.Name
+		weld.Part0 = rope
+		weld.Part1 = torso
+		weld.Parent = rope
+		wrap.Parent = hooked
+
+		local entry = {wrap = wrap, undo = {}}
+		lassoWraps.worn[hooked] = entry
+		for _, gameWrap in gameWraps do
+			lassoWraps.hide(gameWrap, entry.undo)
+		end
+		entry.conn = hooked.ChildAdded:Connect(function(child)
+			if child ~= wrap and lassoWraps.worn[hooked] == entry and lassoWraps.isWrap(child, folder) then
+				pcall(lassoWraps.hide, child, entry.undo)
+			end
+		end)
+	end
+
+	lassoWraps.undress = function(hooked, putBack)
+		local entry = lassoWraps.worn[hooked]
+		if not entry then return end
+		lassoWraps.worn[hooked] = nil
+
+		if entry.conn then
+			entry.conn:Disconnect()
+		end
+		pcall(function()
+			entry.wrap:Destroy()
+		end)
+		if not putBack then return end
+
+		for _, change in entry.undo do
+			pcall(function()
+				if change[1].Parent then
+					change[1][change[2]] = change[3]
+				end
+			end)
+		end
+	end
+
+	lassoWraps.check = function(hooked, tries)
+		if lassoWraps.mine[hooked] or not kitSkinData.wanted() then return end
+		if not (hooked.Parent and collectionService:HasTag(hooked, 'LassoHooked')) then return end
+
+		if lassoWraps.ours(hooked) then
+			lassoWraps.mine[hooked] = true
+			pcall(lassoWraps.dress, hooked)
+		elseif tries < 3 then
+			task.delay(0.15, lassoWraps.check, hooked, tries + 1)
+		end
+	end
+
+	lassoWraps.watch = function()
+		local wanted = kitSkinData.wanted()
+		local on = wanted ~= nil
+		if on and not lassoWraps.conns.added then
+			lassoWraps.conns.added = collectionService:GetInstanceAddedSignal('LassoHooked'):Connect(function(hooked)
+				task.defer(lassoWraps.check, hooked, 0)
+			end)
+			lassoWraps.conns.removed = collectionService:GetInstanceRemovedSignal('LassoHooked'):Connect(function(hooked)
+				lassoWraps.mine[hooked] = nil
+				lassoWraps.undress(hooked, false)
+			end)
+		elseif not on then
+			for key, conn in lassoWraps.conns do
+				conn:Disconnect()
+				lassoWraps.conns[key] = nil
+			end
+		end
+
+		if wanted == lassoWraps.wanted then return end
+		lassoWraps.wanted = wanted
+
+		for target in table.clone(lassoWraps.worn) do
+			lassoWraps.undress(target, true)
+		end
+		if not on then
+			table.clear(lassoWraps.mine)
+			return
+		end
+		for target in table.clone(lassoWraps.mine) do
+			if target.Parent and collectionService:HasTag(target, 'LassoHooked') then
+				pcall(lassoWraps.dress, target)
+			else
+				lassoWraps.mine[target] = nil
+			end
+		end
+	end
+
+	kitSkinData.sync = function()
+		pcall(applyKitSkin)
+		pcall(lassoWraps.watch)
+	end
+
+	local assetService = cloneref(game:GetService('AssetService'))
+	local outfit = {
+		folder = 'pistonware/kitskins',
+		pack = 'https://raw.githubusercontent.com/themagicpiston/pistonware/main/kitskins/',
+		version = 1,
+		staleAfter = 7 * 86400,
+		cache = {},
+		meshes = {},
+		undo = {},
+		conns = {},
+		made = {},
+		told = {},
+		asked = {},
+		tried = setmetatable({}, {__mode = 'k'}),
+		generation = 0,
+		props = {
+			{'BasePart', {'Size', 'Color', 'Material', 'Transparency', 'Reflectance', 'CastShadow'}},
+			{'MeshPart', {'MeshId', 'TextureID'}},
+			{'Part', {'Shape'}},
+			{'SpecialMesh', {'MeshType', 'MeshId', 'TextureId', 'Scale', 'Offset', 'VertexColor'}},
+			{'Decal', {'Texture', 'Face', 'Color3', 'Transparency', 'ZIndex'}},
+			{'Texture', {'StudsPerTileU', 'StudsPerTileV', 'OffsetStudsU', 'OffsetStudsV'}},
+			{'Attachment', {'CFrame'}},
+			{'SurfaceAppearance', {'ColorMap', 'NormalMap', 'RoughnessMap', 'MetalnessMap', 'AlphaMode', 'Color'}},
+			{'Light', {'Brightness', 'Color', 'Range', 'Shadows', 'Enabled'}},
+			{'SpotLight', {'Angle', 'Face'}},
+			{'SurfaceLight', {'Angle', 'Face'}},
+			{'ParticleEmitter', {'Acceleration', 'Brightness', 'Color', 'Drag', 'EmissionDirection', 'Enabled',
+				'FlipbookFramerate', 'FlipbookLayout', 'FlipbookMode', 'FlipbookStartRandom', 'Lifetime', 'LightEmission',
+				'LightInfluence', 'LockedToPart', 'Orientation', 'Rate', 'RotSpeed', 'Rotation', 'Shape', 'ShapeInOut',
+				'ShapePartial', 'ShapeStyle', 'Size', 'Speed', 'SpreadAngle', 'Squash', 'Texture', 'TimeScale',
+				'Transparency', 'VelocityInheritance', 'WindAffectsDrag', 'ZOffset'}}
+		}
+	}
+
+	outfit.enc = function(value)
+		local kind = typeof(value)
+		if kind == 'number' or kind == 'string' or kind == 'boolean' then
+			return value
+		elseif kind == 'Vector3' then
+			return {'V3', value.X, value.Y, value.Z}
+		elseif kind == 'Vector2' then
+			return {'V2', value.X, value.Y}
+		elseif kind == 'Color3' then
+			return {'C3', value.R, value.G, value.B}
+		elseif kind == 'CFrame' then
+			return {'CF', value:GetComponents()}
+		elseif kind == 'EnumItem' then
+			return {'E', tostring(value.EnumType), value.Name}
+		elseif kind == 'NumberRange' then
+			return {'NR', value.Min, value.Max}
+		elseif kind == 'NumberSequence' then
+			local out = {'NS'}
+			for _, key in value.Keypoints do
+				table.insert(out, key.Time)
+				table.insert(out, key.Value)
+				table.insert(out, key.Envelope)
+			end
+			return out
+		elseif kind == 'ColorSequence' then
+			local out = {'CS'}
+			for _, key in value.Keypoints do
+				table.insert(out, key.Time)
+				table.insert(out, key.Value.R)
+				table.insert(out, key.Value.G)
+				table.insert(out, key.Value.B)
+			end
+			return out
+		end
+		return nil
+	end
+
+	outfit.dec = function(value)
+		if type(value) ~= 'table' then
+			return value
+		end
+
+		local tag = value[1]
+		if tag == 'V3' then
+			return Vector3.new(value[2], value[3], value[4])
+		elseif tag == 'V2' then
+			return Vector2.new(value[2], value[3])
+		elseif tag == 'C3' then
+			return Color3.new(value[2], value[3], value[4])
+		elseif tag == 'CF' then
+			return CFrame.new(table.unpack(value, 2, 13))
+		elseif tag == 'E' then
+			local ok, item = pcall(function()
+				return Enum[tostring(value[2]):gsub('^Enum%.', '')][value[3]]
+			end)
+			return ok and item or nil
+		elseif tag == 'NR' then
+			return NumberRange.new(value[2], value[3])
+		elseif tag == 'NS' then
+			local keys = {}
+			for i = 2, #value, 3 do
+				table.insert(keys, NumberSequenceKeypoint.new(value[i], value[i + 1], value[i + 2]))
+			end
+			return NumberSequence.new(keys)
+		elseif tag == 'CS' then
+			local keys = {}
+			for i = 2, #value, 4 do
+				table.insert(keys, ColorSequenceKeypoint.new(value[i], Color3.new(value[i + 1], value[i + 2], value[i + 3])))
+			end
+			return ColorSequence.new(keys)
+		end
+		return nil
+	end
+
+	outfit.path = function(skin)
+		return outfit.folder .. '/' .. skin .. '.json'
+	end
+
+	outfit.load = function(skin)
+		local cached = outfit.cache[skin]
+		if cached ~= nil then
+			return cached or nil
+		end
+
+		local data = false
+		pcall(function()
+			if isfile(outfit.path(skin)) then
+				local decoded = httpService:JSONDecode(readfile(outfit.path(skin)))
+				if type(decoded) == 'table' and decoded.v == outfit.version and type(decoded.parts) == 'table' then
+					data = decoded
+				end
+			end
+		end)
+		outfit.cache[skin] = data
+
+		return data or nil
+	end
+
+	outfit.save = function(skin, data)
+		data.fetched = os.time()
+		local ok, encoded = pcall(function()
+			return httpService:JSONEncode(data)
+		end)
+		if not ok then
+			return false
+		end
+
+		local wrote = pcall(function()
+			if not isfolder(outfit.folder) then
+				makefolder(outfit.folder)
+			end
+			writefile(outfit.path(skin), encoded)
+		end)
+		if wrote then
+			outfit.cache[skin] = data
+		end
+
+		return wrote
+	end
+
+	outfit.serialize = function(rig, skin, live)
+		local clothing = rig:FindFirstChild('3DClothing')
+		local humanoid = live and rig:FindFirstChildOfClass('Humanoid')
+		local links = {}
+		local function isBody(part)
+			return part.Parent == rig
+		end
+		for _, joint in rig:GetDescendants() do
+			if joint:IsA('WeldConstraint') or joint:IsA('JointInstance') then
+				local a, b = joint.Part0, joint.Part1
+				if a and b and not (isBody(a) and isBody(b)) then
+					links[a] = links[a] or {}
+					links[b] = links[b] or {}
+					table.insert(links[a], b)
+					table.insert(links[b], a)
+				end
+			end
+		end
+
+		local anchor, queue = {}, {}
+		for _, part in rig:GetChildren() do
+			if part:IsA('BasePart') then
+				anchor[part] = part
+				table.insert(queue, part)
+			end
+		end
+		local index = 1
+		while queue[index] do
+			local from = queue[index]
+			index += 1
+			for _, other in links[from] or {} do
+				if anchor[other] == nil and other:IsDescendantOf(rig) then
+					anchor[other] = from
+					table.insert(queue, other)
+				end
+			end
+		end
+
+		local ids, count = {}, 0
+		local function node(inst, list, mode)
+			if inst:IsA('Folder') or inst:IsA('Model') or inst:IsA('Accessory') then
+				if inst.Name ~= 'Welding' and mode == nil then
+					for _, child in inst:GetChildren() do
+						node(child, list)
+					end
+				end
+				return
+			end
+			if inst:IsA('Texture') and inst.Name:find('entity-highlight', 1, true) then
+				return
+			end
+			if mode == 'bodyChild' and not (inst:IsA('Decal') or inst:IsA('SurfaceAppearance') or inst:IsA('SpecialMesh')) then
+				return
+			end
+
+			local entry = {c = inst.ClassName, n = inst.Name, p = {}, k = {}}
+			local known = false
+			for _, spec in outfit.props do
+				if inst:IsA(spec[1]) then
+					known = true
+					for _, prop in spec[2] do
+						local ok, value = pcall(function()
+							return inst[prop]
+						end)
+						if ok then
+							entry.p[prop] = outfit.enc(value)
+						end
+					end
+				end
+			end
+			if not known then
+				return
+			end
+
+			if inst:IsA('BasePart') then
+				count += 1
+				ids[inst] = count
+				entry.id = count
+				if inst:IsA('MeshPart') then
+					pcall(function()
+						entry.ms = outfit.enc(inst.MeshSize)
+					end)
+				end
+
+				local to = mode == 'body' and inst or anchor[inst]
+				if to == nil then
+					local up = inst.Parent
+					while up and up ~= rig and not up:IsA('BasePart') do
+						up = up.Parent
+					end
+					to = up and up ~= rig and up or rig:FindFirstChild('HumanoidRootPart')
+				end
+				if to then
+					if to.Parent == rig then
+						entry.a = to.Name
+					else
+						entry.ap = to
+					end
+					entry.o = outfit.enc(to.CFrame:ToObjectSpace(inst.CFrame))
+				end
+			end
+
+			for _, child in inst:GetChildren() do
+				node(child, entry.k, mode and 'bodyChild' or nil)
+			end
+			table.insert(list, entry)
+		end
+
+		local parts, bodyParts, body = {}, {}, {}
+		for _, child in (clothing and clothing:GetChildren() or {}) do
+			node(child, parts)
+		end
+		for _, child in rig:GetChildren() do
+			if child:IsA('Accessory') then
+				if outfit.skinAccessory(child, live) then
+					node(child, parts)
+				end
+			elseif child:IsA('BasePart') and child.Name ~= 'HumanoidRootPart'
+				and (not humanoid or humanoid:GetBodyPartR15(child) ~= Enum.BodyPartR15.Unknown) then
+				body[child.Name] = {t = child.Transparency, c = outfit.enc(child.Color)}
+				if child.Transparency < 1 then
+					node(child, bodyParts, 'body')
+				end
+			end
+		end
+
+		local function fix(list)
+			for _, entry in list do
+				if typeof(entry.ap) == 'Instance' then
+					entry.ap = ids[entry.ap]
+					if not entry.ap then
+						entry.o = nil
+					end
+				end
+				fix(entry.k)
+			end
+		end
+		fix(parts)
+
+		local head = rig:FindFirstChild('Head')
+		local shirt = rig:FindFirstChildOfClass('Shirt')
+		local pants = rig:FindFirstChildOfClass('Pants')
+
+		return {
+			v = outfit.version,
+			skin = skin,
+			saved = os.time(),
+			parts = parts,
+			bodyParts = bodyParts,
+			body = body,
+			face = head ~= nil and head:FindFirstChildOfClass('Decal') ~= nil,
+			shirt = shirt and shirt.ShirtTemplate or nil,
+			pants = pants and pants.PantsTemplate or nil
+		}
+	end
+
+	outfit.skinAccessory = function(child, live)
+		if not live then
+			return true
+		end
+		local itemMeta = bedwars.ItemMeta
+		return child:GetAttribute('ArmorSlot') == nil and child:GetAttribute('IsBackpack') == nil
+			and not (itemMeta and itemMeta[child.Name]) and not outfit.avatarAccessory(child)
+	end
+
+	function outfit.template(meshId, native)
+		local template = outfit.meshes[meshId]
+		if template ~= nil then
+			return template
+		end
+
+		local ok, made = pcall(function()
+			return assetService:CreateMeshPartAsync(meshId, {CollisionFidelity = Enum.CollisionFidelity.Box})
+		end)
+		if not (ok and typeof(made) == 'Instance' and made:IsA('MeshPart')) then
+			made = nil
+			if typeof(native) == 'Vector3' and type(sethiddenproperty) == 'function' then
+				local part = Instance.new('MeshPart')
+				pcall(function()
+					part.MeshId = meshId
+					sethiddenproperty(part, 'InitialSize', native)
+				end)
+				if part.MeshId == meshId and part.MeshSize.Magnitude > 0 then
+					made = part
+				else
+					part:Destroy()
+				end
+			end
+		end
+		outfit.meshes[meshId] = made or false
+
+		return made or false
+	end
+
+	outfit.prefetch = function(data)
+		local pending = {}
+		local function collect(list)
+			for _, entry in list do
+				local meshId = entry.c == 'MeshPart' and entry.p.MeshId
+				if type(meshId) == 'string' and meshId ~= '' and outfit.meshes[meshId] == nil and pending[meshId] == nil then
+					pending[meshId] = outfit.dec(entry.ms) or false
+				end
+				collect(entry.k or {})
+			end
+		end
+		collect(data.bodyParts or {})
+		collect(data.parts or {})
+
+		local left = 0
+		for meshId, native in pending do
+			left += 1
+			task.spawn(function()
+				pcall(outfit.template, meshId, native or nil)
+				left -= 1
+			end)
+		end
+		local deadline = os.clock() + 20
+		while left > 0 and os.clock() < deadline do
+			task.wait()
+		end
+	end
+
+	outfit.build = function(character, data)
+		local folder = Instance.new('Folder')
+		folder.Name = 'PistonwareOutfit'
+		local made, entries, missing = {}, {}, {}
+
+		local function build(entry, parent)
+			local inst
+			if entry.c == 'MeshPart' then
+				local template = type(entry.p.MeshId) == 'string' and outfit.meshes[entry.p.MeshId]
+				if template then
+					inst = template:Clone()
+				else
+					inst = Instance.new('Part')
+					local mesh = Instance.new('SpecialMesh')
+					mesh.MeshType = Enum.MeshType.FileMesh
+					mesh.MeshId = entry.p.MeshId or ''
+					mesh.TextureId = entry.p.TextureID or ''
+					local size, native = outfit.dec(entry.p.Size), outfit.dec(entry.ms)
+					if typeof(size) == 'Vector3' and typeof(native) == 'Vector3' and native.X > 0 and native.Y > 0 and native.Z > 0 then
+						mesh.Scale = size / native
+					end
+					mesh.Parent = inst
+				end
+			else
+				local ok, created = pcall(Instance.new, entry.c)
+				if not ok then
+					return
+				end
+				local known = false
+				for _, spec in outfit.props do
+					if created:IsA(spec[1]) then
+						known = true
+						break
+					end
+				end
+				if not known then
+					created:Destroy()
+					return
+				end
+				inst = created
+			end
+
+			inst.Name = entry.n
+			for prop, value in entry.p do
+				if prop ~= 'MeshId' or not inst:IsA('MeshPart') then
+					pcall(function()
+						inst[prop] = outfit.dec(value)
+					end)
+				end
+			end
+			if inst:IsA('BasePart') then
+				inst.Anchored = false
+				inst.CanCollide = false
+				inst.CanQuery = false
+				inst.CanTouch = false
+				inst.Massless = true
+				if entry.id then
+					made[entry.id] = inst
+					table.insert(entries, entry)
+				end
+			end
+
+			for _, sub in entry.k or {} do
+				build(sub, inst)
+			end
+			inst.Parent = parent
+		end
+
+		for _, entry in data.parts or {} do
+			build(entry, folder)
+		end
+		for _, entry in data.bodyParts or {} do
+			build(entry, folder)
+		end
+
+		local byId, placed = {}, {}
+		for _, entry in entries do
+			byId[entry.id] = entry
+		end
+		local function place(entry)
+			if placed[entry.id] ~= nil then
+				return placed[entry.id]
+			end
+			placed[entry.id] = false
+
+			local base
+			if entry.a then
+				base = character:FindFirstChild(entry.a)
+				if not base then
+					missing[entry.a] = true
+				end
+			elseif entry.ap and byId[entry.ap] and place(byId[entry.ap]) then
+				base = made[entry.ap]
+			end
+			local part = made[entry.id]
+			if not (base and base:IsA('BasePart') and part and entry.o) then
+				return false
+			end
+
+			local offset = outfit.dec(entry.o)
+			part.CFrame = base.CFrame * offset
+			local weld = Instance.new('Weld')
+			weld.Name = 'OutfitWeld'
+			weld.Part0 = base
+			weld.Part1 = part
+			weld.C0 = offset
+			weld.Parent = part
+			placed[entry.id] = true
+
+			return true
+		end
+		for _, entry in entries do
+			if not place(entry) then
+				made[entry.id]:Destroy()
+			end
+		end
+
+		return folder, missing
+	end
+
+	outfit.set = function(inst, prop, value, undo)
+		undo = undo or outfit.undo
+		local props = undo[inst]
+		local held = props and props[prop]
+		local ok, now = pcall(function()
+			return inst[prop]
+		end)
+		if not ok or (held and now == held.wrote) or (not held and now == value) then
+			return
+		end
+		if not pcall(function()
+			inst[prop] = value
+		end) then
+			return
+		end
+
+		props = props or {}
+		undo[inst] = props
+		props[prop] = {was = now, wrote = inst[prop]}
+	end
+
+	outfit.restore = function(undo)
+		undo = undo or outfit.undo
+		local list = table.clone(undo)
+		table.clear(undo)
+		for inst, props in list do
+			for prop, held in props do
+				pcall(function()
+					if inst[prop] == held.wrote then
+						inst[prop] = held.was
+					end
+				end)
+			end
+		end
+	end
+
+	store.outfitHidden = function(inst)
+		local props = outfit.undo[inst]
+		local held = props and props.Transparency
+		if held and inst.Transparency == held.wrote then
+			return held
+		end
+		return nil
+	end
+
+	outfit.avatarAccessory = function(child)
+		if child:GetAttribute('ArmorSlot') ~= nil or child.AccessoryType == Enum.AccessoryType.Unknown then
+			return false
+		end
+		if not outfit.assetNames then
+			local names = {}
+			local assets = replicatedStorage:FindFirstChild('Assets')
+			for _, item in (assets and assets:GetDescendants() or {}) do
+				if item:IsA('Accessory') then
+					names[item.Name] = true
+				end
+			end
+			outfit.assetNames = names
+		end
+
+		return not outfit.assetNames[child.Name]
+	end
+
+	outfit.clothe = function(character, class, prop, template)
+		local clothing = character:FindFirstChildOfClass(class)
+		if clothing then
+			outfit.set(clothing, prop, template or '')
+		elseif template then
+			local made = Instance.new(class)
+			made[prop] = template
+			made.Parent = character
+			table.insert(outfit.made, made)
+		end
+	end
+
+	outfit.dress = function(character, data)
+		local classic = data.shirt ~= nil or data.pants ~= nil
+		for name, look in data.body or {} do
+			local part = character:FindFirstChild(name)
+			if part and part:IsA('BasePart') then
+				outfit.set(part, 'Transparency', classic and look.t or 1)
+				if classic then
+					outfit.set(part, 'Color', outfit.dec(look.c))
+				end
+				for _, decal in part:GetChildren() do
+					if decal:IsA('Decal') and (not classic or (name == 'Head' and not data.face)) then
+						outfit.set(decal, 'Transparency', 1)
+					end
+				end
+			end
+		end
+		if classic then
+			outfit.clothe(character, 'Shirt', 'ShirtTemplate', data.shirt)
+			outfit.clothe(character, 'Pants', 'PantsTemplate', data.pants)
+		end
+
+		for _, child in character:GetChildren() do
+			local hide = child.Name == '3DClothing' or (child.Name == 'Clothing' and child:IsA('Folder'))
+				or (child:IsA('Accessory') and outfit.avatarAccessory(child))
+			for _, item in (hide and child:GetDescendants() or {}) do
+				if item:IsA('BasePart') or item:IsA('Decal') then
+					outfit.set(item, 'Transparency', 1)
+				elseif item:IsA('ParticleEmitter') or item:IsA('Light') or item:IsA('Beam') or item:IsA('Trail') then
+					outfit.set(item, 'Enabled', false)
+				end
+			end
+		end
+	end
+
+	outfit.remove = function()
+		outfit.generation += 1
+		outfit.target = nil
+		local current = outfit.current
+		outfit.current = nil
+		for _, conn in outfit.conns do
+			conn:Disconnect()
+		end
+		table.clear(outfit.conns)
+		for _, made in outfit.made do
+			pcall(function()
+				made:Destroy()
+			end)
+		end
+		table.clear(outfit.made)
+		if current then
+			pcall(function()
+				current.folder:Destroy()
+			end)
+		end
+		outfit.restore()
+	end
+
+	outfit.wear = function(character, data, skin)
+		outfit.remove()
+		local generation = outfit.generation
+		outfit.target = {character = character, skin = skin}
+
+		task.spawn(function()
+			local deadline = os.clock() + 10
+			while not lplr:HasAppearanceLoaded() and os.clock() < deadline do
+				task.wait(0.2)
+			end
+			pcall(outfit.prefetch, data)
+
+			local anchors = {}
+			local function collect(list)
+				for _, entry in list or {} do
+					if type(entry.a) == 'string' then
+						anchors[entry.a] = true
+					end
+					collect(entry.k)
+				end
+			end
+			collect(data.bodyParts)
+			collect(data.parts)
+			local waitUntil = os.clock() + 5
+			for name in anchors do
+				local left = waitUntil - os.clock()
+				if left <= 0 or generation ~= outfit.generation then
+					break
+				end
+				character:WaitForChild(name, left)
+			end
+
+			local folder, fit, dead
+			local function put()
+				if dead or generation ~= outfit.generation or not character.Parent
+					or not character:WaitForChild('HumanoidRootPart', 5) then
+					return false
+				end
+				local ok, built, missing = pcall(outfit.build, character, data)
+				if not ok or dead or generation ~= outfit.generation then
+					if ok and built then
+						built:Destroy()
+					end
+					return false
+				end
+				if folder then
+					folder:Destroy()
+				end
+				folder = built
+				folder.Parent = character
+				fit = {folder = folder, missing = missing or {}, count = outfit.pieces(folder)}
+				outfit.current = {character = character, folder = folder, skin = skin}
+				return true
+			end
+
+			local busy, failures, retryAt = false, 0, 0
+			local function refit()
+				local humanoid = character:FindFirstChildOfClass('Humanoid')
+				if busy or generation ~= outfit.generation or (humanoid and humanoid.Health <= 0)
+					or os.clock() < retryAt or not outfit.loose(fit, character) then
+					return
+				end
+				busy = true
+				local ok, placed = pcall(put)
+				busy = false
+				if ok and placed then
+					failures = 0
+				else
+					failures += 1
+					retryAt = os.clock() + math.min(2 ^ failures, 30)
+				end
+			end
+
+			local function die()
+				if dead then
+					return
+				end
+				dead = true
+				if not (folder and folder.Parent == character) then
+					return
+				end
+				for _, child in character:GetChildren() do
+					if child ~= folder and child.Name == '3DClothing' then
+						outfit.set(child, 'Name', 'Hidden3DClothing')
+					end
+				end
+				folder.Name = '3DClothing'
+			end
+
+			local watched
+			local function step()
+				if dead or generation ~= outfit.generation then
+					return
+				end
+				local humanoid = character:FindFirstChildOfClass('Humanoid')
+				if humanoid and humanoid.Health <= 0 then
+					die()
+					return
+				end
+				if humanoid and humanoid ~= watched then
+					watched = humanoid
+					table.insert(outfit.conns, humanoid.Died:Connect(function()
+						if generation == outfit.generation then
+							die()
+						end
+					end))
+				end
+				refit()
+				if fit and not dead and generation == outfit.generation then
+					pcall(outfit.dress, character, data)
+				end
+			end
+
+			step()
+			table.insert(outfit.conns, character.ChildAdded:Connect(function()
+				task.defer(step)
+			end))
+			while generation == outfit.generation and not dead and character.Parent do
+				task.wait(1)
+				step()
+			end
+		end)
+	end
+
+	outfit.pieces = function(folder)
+		local count = 0
+		for _, item in folder:GetDescendants() do
+			if item:IsA('BasePart') or item:IsA('JointInstance') then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	outfit.loose = function(fit, character)
+		local folder = fit and fit.folder
+		if not folder or folder.Parent ~= character or outfit.pieces(folder) < fit.count then
+			return true
+		end
+		for name in fit.missing do
+			if character:FindFirstChild(name) then
+				return true
+			end
+		end
+		for _, weld in folder:GetDescendants() do
+			if weld:IsA('Weld') and weld.Name == 'OutfitWeld'
+				and not (weld.Part0 and weld.Part0:IsDescendantOf(character)) then
+				return true
+			end
+		end
+		return false
+	end
+
+	function outfit.download(skin)
+		local ok, body = pcall(httpGet, outfit.pack .. skin .. '.json', true)
+		if not (ok and type(body) == 'string' and body:find('^%s*{')) then
+			return nil
+		end
+		local decoded, data = pcall(function()
+			return httpService:JSONDecode(body)
+		end)
+		if decoded and type(data) == 'table' and data.v == outfit.version and data.skin == skin
+			and type(data.parts) == 'table' then
+			return data
+		end
+		return nil
+	end
+
+	outfit.same = function(a, b)
+		local function key(data)
+			return httpService:JSONEncode({data.parts, data.bodyParts or {}, data.body or {}, data.face == true,
+				data.shirt or '', data.pants or ''})
+		end
+		local ok, same = pcall(function()
+			return key(a) == key(b)
+		end)
+		return ok and same
+	end
+
+	outfit.refresh = function(skin)
+		local humanoid = lplr.Character and lplr.Character:FindFirstChildOfClass('Humanoid')
+		if humanoid and humanoid.Health <= 0 then
+			return
+		end
+		if kitOutfit and kitOutfit.enabled and pickedKitSkin() == skin then
+			outfit.remove()
+			outfit.apply()
+		end
+	end
+
+	outfit.fetch = function(skin)
+		local last = outfit.asked[skin]
+		if last and os.clock() - last < 120 then
+			return
+		end
+		outfit.asked[skin] = os.clock()
+
+		task.spawn(function()
+			local old = outfit.load(skin)
+			local data = outfit.download(skin)
+			if data and outfit.save(skin, data) then
+				if not (old and outfit.same(old, data)) then
+					outfit.refresh(skin)
+				end
+			elseif not old and not outfit.told[skin] and pickedKitSkin() == skin then
+				outfit.told[skin] = true
+				notif('KitSkinChanger', "This skin's outfit is not available yet.", 5)
+			end
+		end)
+	end
+
+	outfit.capture = function(player)
+		local character = player.Character
+		if player == lplr or not character or outfit.tried[character] then
+			return
+		end
+		local skin = character:GetAttribute('KitSkin')
+		if type(skin) ~= 'string' then
+			skin = player:GetAttribute('KitSkin')
+		end
+		local meta = bedwars.BedwarsKitSkinMeta
+		local entry = type(skin) == 'string' and meta and meta[skin]
+		local clothing = character:FindFirstChild('3DClothing')
+		local humanoid = character:FindFirstChildOfClass('Humanoid')
+		if type(entry) ~= 'table' or entry.kit == nil or not clothing or not humanoid or humanoid.Health <= 0
+			or (character:GetAttribute('Transparency') or 0) ~= 0 or outfit.load(skin) then
+			return
+		end
+
+		outfit.tried[character] = true
+		local count = -1
+		for _ = 1, 10 do
+			local now = #character:GetDescendants()
+			if now == count then
+				break
+			end
+			count = now
+			task.wait(0.3)
+		end
+		if not (character.Parent and clothing.Parent == character and humanoid.Health > 0) or outfit.load(skin) then
+			outfit.tried[character] = nil
+			return
+		end
+
+		local ok, data = pcall(outfit.serialize, character, skin, true)
+		if ok and data and #data.parts > 0 and outfit.save(skin, data) then
+			outfit.refresh(skin)
+		end
+	end
+
+	outfit.watch = function()
+		if outfit.watching then
+			return
+		end
+		outfit.watching = true
+		outfit.watchThread = task.spawn(function()
+			while outfit.watching and kitOutfit and kitOutfit.enabled and pickedKitSkin() ~= nil do
+				for _, player in playersService:GetPlayers() do
+					task.spawn(pcall, outfit.capture, player)
+				end
+				task.wait(5)
+			end
+			outfit.watching = false
+			outfit.watchThread = nil
+		end)
+	end
+
+	outfit.apply = function()
+		local skin = kitOutfit and kitOutfit.enabled and pickedKitSkin()
+		local character = lplr.Character
+		if not (skin and character) then
+			outfit.remove()
+			return
+		end
+		outfit.watch()
+
+		local humanoid = character:FindFirstChildOfClass('Humanoid')
+		if humanoid and humanoid.Health <= 0 then
+			return
+		end
+
+		local target, current = outfit.target, outfit.current
+		if target and target.skin == skin and target.character == character
+			and (current == nil or current.folder.Parent == character) then
+			return
+		end
+
+		local data = outfit.load(skin)
+		if data then
+			outfit.wear(character, data, skin)
+			if os.time() - (tonumber(data.fetched) or 0) > outfit.staleAfter then
+				outfit.fetch(skin)
+			end
+			return
+		end
+
+		outfit.remove()
+		outfit.fetch(skin)
+	end
+
+	local cannons = {skins = {}, conns = {}}
+
+	cannons.angle = function(skin)
+		if skin == 'cannon_ghost' then
+			return 90
+		elseif skin == 'cannon_deepsea' or skin:match('^cannon_%a+_victorious$') then
+			return 0
+		end
+		return -90
+	end
+
+	cannons.ours = function(real)
+		return real:IsA('BasePart') and real.Name == 'cannon' and real.Parent ~= nil
+			and real:GetAttribute('PlacedByUserId') == lplr.UserId
+	end
+
+	cannons.aim = function(state, tween)
+		local lookVector = state.real:GetAttribute('LookVector')
+		if typeof(lookVector) ~= 'Vector3' then
+			return
+		end
+
+		local turn = CFrame.Angles(0, math.rad(cannons.angle(state.skin)), 0)
+		for name, scale in {Base = Vector3.new(5, 0, 5), Barrel = Vector3.new(5, 5, 5)} do
+			local part = state.root:FindFirstChild(name)
+			if part then
+				local goal = CFrame.new(part.Position, part.Position + lookVector * scale) * turn
+				if tween then
+					tweenService:Create(part, TweenInfo.new(0.2, Enum.EasingStyle.Linear), {CFrame = goal}):Play()
+				else
+					part.CFrame = goal
+				end
+			end
+		end
+	end
+
+	cannons.undress = function(real)
+		local state = cannons.skins[real]
+		if not state then
+			return
+		end
+
+		cannons.skins[real] = nil
+		state.conn:Disconnect()
+		pcall(function()
+			state.root:Destroy()
+		end)
+		outfit.restore(state.undo)
+		pcall(function()
+			if real:GetAttribute('ItemSkin') == state.skin then
+				real:SetAttribute('ItemSkin', state.was)
+			end
+		end)
+	end
+
+	cannons.dress = function(real, skin)
+		local state = cannons.skins[real]
+		if state and state.skin == skin and state.root.Parent == real then
+			return
+		end
+		cannons.undress(real)
+
+		local assets = replicatedStorage:FindFirstChild('Assets')
+		local blocks = assets and assets:FindFirstChild('Blocks')
+		local asset = blocks and blocks:FindFirstChild(skin)
+		asset = asset and asset:FindFirstChild('Root')
+		if not asset then
+			return
+		end
+
+		local root = asset:Clone()
+		root.Name = 'PistonwareCannonSkin'
+		local items = root:GetDescendants()
+		table.insert(items, root)
+		for _, item in items do
+			for _, tag in collectionService:GetTags(item) do
+				collectionService:RemoveTag(item, tag)
+			end
+			if item:IsA('BasePart') then
+				item.CanCollide = false
+				item.CanQuery = false
+				item.CanTouch = false
+			end
+		end
+		local model = Instance.new('Model')
+		root.Parent = model
+		model.PrimaryPart = root
+		model:SetPrimaryPartCFrame(real.CFrame)
+		root.Parent = real
+		model:Destroy()
+
+		state = {real = real, skin = skin, root = root, undo = {}, was = real:GetAttribute('ItemSkin')}
+		for _, item in real:GetDescendants() do
+			if item ~= root and not item:IsDescendantOf(root) then
+				if item:IsA('BasePart') or item:IsA('Decal') then
+					outfit.set(item, 'Transparency', 1, state.undo)
+				elseif item:IsA('ParticleEmitter') or item:IsA('Light') then
+					outfit.set(item, 'Enabled', false, state.undo)
+				end
+			end
+		end
+		real:SetAttribute('ItemSkin', skin)
+		state.conn = real:GetAttributeChangedSignal('LookVector'):Connect(function()
+			task.defer(function()
+				if cannons.skins[real] == state then
+					cannons.aim(state, true)
+				end
+			end)
+		end)
+		cannons.skins[real] = state
+		cannons.aim(state, false)
+	end
+
+	cannons.apply = function()
+		local kits = kitItemSkins()
+		local skin = kits and kits.cannon
+		for real, state in cannons.skins do
+			if state.skin ~= skin or not cannons.ours(real) then
+				cannons.undress(real)
+			end
+		end
+
+		if not skin then
+			for key, conn in cannons.conns do
+				conn:Disconnect()
+				cannons.conns[key] = nil
+			end
+			return
+		end
+
+		for _, real in collectionService:GetTagged('cannon') do
+			if cannons.ours(real) then
+				pcall(cannons.dress, real, skin)
+			end
+		end
+		if not cannons.conns.added then
+			cannons.conns.added = collectionService:GetInstanceAddedSignal('cannon'):Connect(function(real)
+				task.defer(function()
+					local now = kitItemSkins()
+					if now and now.cannon and cannons.ours(real) then
+						pcall(cannons.dress, real, now.cannon)
+					end
+				end)
+			end)
+			cannons.conns.removed = collectionService:GetInstanceRemovedSignal('cannon'):Connect(function(real)
+				task.defer(cannons.undress, real)
+			end)
+		end
+	end
+
+	local sharedConns = {}
+
+	local function watchSkinCamera()
+		if sharedConns.cameraAdded then sharedConns.cameraAdded:Disconnect() end
+		if sharedConns.cameraRemoved then sharedConns.cameraRemoved:Disconnect() end
+		local camera = workspace.CurrentCamera
+		if camera then
+			local function changed(child)
+				if child.Name == 'Viewmodel' and anyOn() then watchViewmodel() end
+			end
+			sharedConns.cameraAdded = camera.ChildAdded:Connect(changed)
+			sharedConns.cameraRemoved = camera.ChildRemoved:Connect(changed)
+		end
+		watchViewmodel()
+	end
+
+	local syncHooks; syncHooks = function()
+		if anyOn() then
+			if not exec.Knitless then hookRender() end
+			if not sharedConns.inventory then
+				if exec.Knitless then
+					sharedConns.camera = workspace:GetPropertyChangedSignal('CurrentCamera'):Connect(watchSkinCamera)
+					watchSkinCamera()
+				end
+				sharedConns.inventory = slinkyEvents.InventoryChanged.Event:Connect(applySkins)
+				sharedConns.character = lplr.CharacterAdded:Connect(function(character)
+					watchCharacter(character)
+					applyKitSkin()
+					applySkins()
+					task.defer(outfit.apply)
+				end)
+				watchCharacter(lplr.Character)
+			end
+			return
+		end
+
+		for key, conn in sharedConns do
+			conn:Disconnect()
+			sharedConns[key] = nil
+		end
+		unhookRender()
+		unwatchCharacter()
+		unwatchViewmodel()
+	end
+
+	local refresh; refresh = function()
+		if anyOn() then
+			applySkins()
+		else
+			restoreTools()
+			restoreModels()
+			restoreClaw()
+			pcall(applyArmor)
+		end
+		syncHand()
+		kitSkinData.sync()
+	end
+
+	local indexed = indexSkins()
+
+	skinChanger = slinky.categories.Render:module('SkinChanger', {
+		toggled = function(on)
+			if kitOverride and kitOverride.row then
+				kitOverride.row.Visible = on
+			end
+			syncHooks()
+			refresh()
+		end,
+		about = 'Puts the item skins you pick on the items you hold.\nOne choice per item type, plus the Kaida claw. Sounds included.'
+	})
+
+	local clawReady = indexClaws()
+	local menu = {}
+
+	if indexed then
+		for _, group in groupOrder do
+			table.insert(menu, {label = cachedLabel(group), group = group})
+		end
+	end
+
+	if clawReady then
+		table.insert(menu, {label = 'Kaida Claw', claw = true})
+	end
+
+	table.sort(menu, function(a, b)
+		return shorterLabel(a.label, b.label)
+	end)
+
+	for _, entry in menu do
+		if entry.claw then
+			table.insert(clawOrder, 1, 'None')
+
+			clawDropdown = skinChanger:dropdown(entry.label, {
+				choices = clawOrder,
+				default = 'None',
+				visible = not exec.skip('SkinChanger/Kaida Claw'),
+				changed = function()
+					applyClaw()
+				end
+			})
+		else
+			local list = {}
+			for label in tagsByLabel[entry.group] do
+				table.insert(list, label)
+			end
+			table.sort(list)
+			table.insert(list, 1, 'None')
+
+			dropdowns[entry.group] = skinChanger:dropdown(entry.label, {
+				choices = list,
+				default = 'None',
+				changed = function()
+					if skinChanger.enabled then
+						applySkins()
+						syncHand()
+					end
+				end
+			})
+		end
+	end
+
+	local indexKitSkins; indexKitSkins = function()
+		local kits = bedwars.BedwarsKitMeta or {}
+		local found = {}
+
+		for id, meta in (bedwars.BedwarsKitSkinMeta or {}) do
+			if type(id) == 'string' and type(meta) == 'table' and meta.kit ~= nil
+				and type(meta.name) == 'string' and meta.name ~= '' then
+				local kit = kits[meta.kit]
+				local kitName = type(kit) == 'table' and type(kit.name) == 'string' and kit.name
+					or prettify(tostring(meta.kit))
+				local label = (kitName:gsub('%s*%b()', '')) .. ': ' .. meta.name
+				local variantOf = meta.variantOfSkin
+				local variant = type(variantOf) == 'table' and variantOf.variantName
+				if type(variant) == 'string' and variant ~= '' then
+					label ..= ' (' .. variant .. ')'
+				end
+				table.insert(found, {label = label, id = id})
+			end
+		end
+
+		table.sort(found, function(a, b)
+			if a.label ~= b.label then
+				return a.label < b.label
+			end
+			return a.id < b.id
+		end)
+
+		local labels = {}
+		for _, entry in found do
+			local label = entry.label
+			if kitSkinIds[label] then
+				label ..= ' [' .. entry.id .. ']'
+			end
+			if not kitSkinIds[label] then
+				kitSkinIds[label] = entry.id
+				table.insert(labels, label)
+			end
+		end
+		table.sort(labels)
+		table.insert(labels, 1, 'None')
+
+		return labels
+	end
+
+	kitChanger = slinky.categories.Render:module('KitSkinChanger', {
+		toggled = function()
+			if kitChanger.enabled then
+				kitChanger:clean(function()
+					local worker = outfit.watchThread
+					outfit.watchThread = nil
+					outfit.watching = false
+					if worker and coroutine.status(worker) == "suspended" then task.cancel(worker) end
+				end)
+			end
+			syncHooks()
+			applyKitSkin()
+			refresh()
+			outfit.apply()
+			cannons.apply()
+			pcall(lassoWraps.watch)
+		end,
+		about = "Shows any kit skin's effects, item skins and outfit on your screen."
+	})
+
+	kitDropdown = kitChanger:dropdown('Skin', {
+		choices = indexKitSkins(),
+		default = 'None',
+		changed = function()
+			if kitChanger.enabled then
+				applyKitSkin()
+				refresh()
+				outfit.apply()
+				cannons.apply()
+				pcall(lassoWraps.watch)
+			end
+		end,
+		about = 'Kit skin to use.'
+	})
+
+	kitOutfit = kitChanger:toggle('Outfit', {
+		default = true,
+		changed = function()
+			outfit.apply()
+		end,
+		about = "Wears the skin's outfit."
+	})
+
+	kitOverride = kitChanger:toggle('Override SkinChanger', {
+		sub = true,
+		visible = false,
+		default = true,
+		changed = function()
+			if kitChanger.enabled then
+				refresh()
+			end
+		end,
+		about = "Uses the kit skin's items over your SkinChanger picks."
+	})
+	kitOverride.row.Visible = skinChanger.enabled
+
+	slinky:clean(function()
+		outfit.watching = false
+		store.outfitHidden = nil
+		outfit.remove()
+		for real in cannons.skins do
+			cannons.undress(real)
+		end
+		for _, conn in cannons.conns do
+			conn:Disconnect()
+		end
+		table.clear(cannons.conns)
+		for _, conn in lassoWraps.conns do
+			conn:Disconnect()
+		end
+		table.clear(lassoWraps.conns)
+		for hooked in table.clone(lassoWraps.worn) do
+			lassoWraps.undress(hooked, true)
+		end
+		table.clear(lassoWraps.mine)
+		lassoWraps.wanted = nil
+		for _, template in outfit.meshes do
+			if template then
+				pcall(function()
+					template:Destroy()
+				end)
+			end
+		end
+		table.clear(outfit.meshes)
+	end)
+end)
+
+--[[ KitDisplay
+Shows each enemy's kit on their draft card before the match, and with Show Previous Kits the kits
+each other player used in their last PREVIOUS_KIT_COUNT matches, newest first.
+
+PlayingAsKits is a comma-separated list, since a player can be on more than one kit: the first
+non-empty entry is shown, the same kit KitController:getPrimaryActiveKit picks, and PlayingAsKit is
+the fallback. A card is identified by the user id in its avatar thumbnail (rbxthumb id=) and by its
+PlayerName label. NameHider rewrites both and publishes the pre-spoof values, so those are read
+first. When the thumbnail holds an id it alone decides, and the id is never matched as a substring
+(123 would match 1234). A card that changes hands gets its new name at once but its avatar only
+after a fetch, so the avatar is trusted only while the name agrees. Teammates are the cards under
+Team1Column on both draft pages; the Team attribute decides only when both sides have one.
+Teammates' kits are public in the draft, and the game shows an enemy's kit itself once the server
+reveals it, so neither gets an icon.
+
+The icon is named PistonwareKitImage because the card builds its own KitImage child on friendly
+cards. The draft list keys its rows by index, so Roact feeds a reused card the next player's data:
+each card's attribute listeners are rebound to its current player on every pass, and a card is read
+again 0.1 s after its name, avatar or KitImage changes. Cards are found by name anywhere under
+MatchDraftApp and read 0.2 s after they appear, once Roact has filled them in.
+
+Squads drafts (queues whose drafting mode is MULTI_TEAM, such as Ranked S18 (Squads)) use the
+multi-team page: your team is the usual cards under Team1Column, and each other team is a
+MatchDraftTeamCard of MatchDraftTeamPlayerIcons, which hold only the avatar (BWPlayerRender's
+PlayerRender ImageLabel, thumbnail id = user id) and a rank image, no name and no kit. So every
+PlayerRender outside a MatchDraftPlayerCard and outside Team1Column gets a kit badge the avatar's
+size just left of it, in the team card's gap between the ban box and the avatar column (squads ban
+once, so the card holds one centred ban box). The first badge was 0.6 of the avatar on its corner,
+about 18 px, and read as no kit at all. It is parented inside the avatar because the icon's own
+frame lays its children out in a list, and bound to the player's kit like a card (read again 0.1 s
+after the avatar changes). Teammates and you get none. The icons have no room for a previous-kits
+strip, so with Show Previous Kits the strip opens beside the badge while the mouse is over it, or
+while a finger holds it on a phone, and closes when it leaves; it is also closed when the icon is
+handed to another player. Its boxes are the badge's height and it draws at ZIndex 20 and up, above
+the kit grid it overlaps, since the draft's own UI stops at 10. The history is asked for when the
+badge is made, enemies first, so it is usually there before the first hover.
+
+Previous kits come from RequestMatchHistory (MatchHistoryController:requestMatchHistory, the call
+Match Lookup's window and the moderators' panel make), asked by player name, and from
+RequestProfileData, the call the game makes when you open a profile, only when the history brings
+nothing or the request fails; both answer matches whose players carry playerInfo.userId and
+bedwars.kit. 'none' marks a match without a kit. One request per player per
+server, a failed one asked again, sent one at a time PROFILE_GAP apart with enemies first. The
+strip's boxes are sized from the card's height and width, and again on resize: sized off the height
+alone it outgrew the card on screens narrower than about 16:10. The newest kit's border and the
+order numbers are in the GUI accent and follow it while the module is on. Icons and strips hide
+while Pistonware's menu is open, from a deferred pass, since the handler runs inside the menu's
+own Visible write. Only the PlayerGui goes through cloneref: a cloned lplr would stop comparing
+equal to the plain one elsewhere. ]]
+run(function()
+	local kitDisplay
+	local showPreviousKits
+
+	local primaryKit = function(player)
+		local kits = player and player:GetAttribute('PlayingAsKits')
+
+		if type(kits) == 'string' and kits ~= '' then
+			for _, name in string.split(kits, ',') do
+				if name ~= '' then return name end
+			end
+		end
+
+		return (player and player:GetAttribute('PlayingAsKit')) or 'none'
+	end
+
+	local getKitMeta = function(player)
+		return bedwars.BedwarsKitMeta[primaryKit(player)] or bedwars.BedwarsKitMeta.none
+	end
+
+	local realProperty = function(obj, map, prop)
+		if not obj then return '' end
+		local original = map and map[obj]
+		if original ~= nil then return original end
+		local ok, value = pcall(function() return obj[prop] end)
+		return (ok and value) or ''
+	end
+
+	local realImage = function(obj)
+		return realProperty(obj, genv.__realImage, 'Image')
+	end
+
+	local realText = function(obj)
+		return realProperty(obj, genv.__realText, 'Text')
+	end
+
+	local nameIsPlayer = function(player, name)
+		if player.Name == name or player.DisplayName == name or player:GetAttribute('DisguiseDisplayName') == name then
+			return true
+		end
+		local displayName
+		pcall(function()
+			displayName = bedwars.StreamerModeController:getDisplayName(player)
+		end)
+		return displayName == name
+	end
+
+	local getPlayerFromDraft = function(render, name)
+		local id = render and render:match('id=(%d+)')
+		if id then
+			return playersService:GetPlayerByUserId(tonumber(id))
+		end
+
+		if name and name ~= '' then
+			for _, v in playersService:GetPlayers() do
+				if nameIsPlayer(v, name) then
+					return v
+				end
+			end
+		end
+		return nil
+	end
+
+	local getPlayerName; getPlayerName = function(card)
+		local textbar = card and card:FindFirstChild('TextBackgroundBar')
+		local label = textbar and textbar:FindFirstChild('PlayerName') or card and card:FindFirstChild('PlayerName', true)
+		return realText(label)
+	end
+
+	local KIT_IMAGE_NAME = 'PistonwareKitImage'
+
+	local cardBindings = setmetatable({}, {__mode = 'k'})
+
+	local unbindCard = function(roact)
+		local binding = cardBindings[roact]
+		if not binding then
+			return
+		end
+		for _, connection in binding.connections do
+			connection:Disconnect()
+		end
+		cardBindings[roact] = nil
+	end
+
+	local guiObjects = {}
+	local function releaseGui(obj, destroy)
+		local entry = guiObjects[obj]
+		if not entry then return end
+		guiObjects[obj] = nil
+		for _, connection in entry.connections do connection:Disconnect() end
+		unbindCard(obj)
+		if destroy and entry.owned then obj:Destroy() end
+	end
+
+	local function watchGui(obj, connection, owned)
+		local entry = guiObjects[obj]
+		if not entry then
+			entry = {connections = {}}
+			guiObjects[obj] = entry
+			entry.connections[1] = obj.Destroying:Connect(function()
+				releaseGui(obj, false)
+			end)
+		end
+		if owned then entry.owned = true end
+		if connection then table.insert(entry.connections, connection) end
+	end
+
+	local function clearGui()
+		for obj in guiObjects do releaseGui(obj, true) end
+	end
+
+	local bindCard = function(roact, player)
+		local binding = cardBindings[roact]
+		if binding and binding.player == player then
+			return
+		end
+		unbindCard(roact)
+
+		local function update()
+			local binding = cardBindings[roact]
+			if not binding or binding.player ~= player then return end
+			roact.Image = getKitMeta(player).renderImage
+		end
+
+		local kitsConnection = player:GetAttributeChangedSignal('PlayingAsKits'):Connect(update)
+		local kitConnection = player:GetAttributeChangedSignal('PlayingAsKit'):Connect(update)
+		watchGui(roact)
+
+		cardBindings[roact] = {
+			player = player,
+			connections = {kitsConnection, kitConnection}
+		}
+	end
+
+	local PREVIOUS_KIT_COUNT = 8
+	local PREVIOUS_KITS_NAME = 'PistonwarePreviousKits'
+	local PANEL = Color3.fromRGB(10, 10, 10)
+	local BOX = Color3.fromRGB(18, 18, 18)
+	local BORDER = Color3.fromRGB(52, 52, 52)
+	local BOX_BORDER = Color3.fromRGB(60, 60, 60)
+
+	local PROFILE_GAP = 0.35
+	local kitHistory = {}
+	local profileQueue = {}
+	local queueRunning = false
+
+	local previousKits = function(history, userId)
+		if type(history) ~= 'table' then return nil end
+		local matches = {}
+		for _, match in history do
+			if type(match) == 'table' then table.insert(matches, match) end
+		end
+		table.sort(matches, function(a, b)
+			return (tonumber(a.matchStartTime) or 0) > (tonumber(b.matchStartTime) or 0)
+		end)
+		local list = {}
+		for i = 1, math.min(#matches, PREVIOUS_KIT_COUNT) do
+			local kit = 'none'
+			local players = matches[i].players
+			if type(players) == 'table' then
+				for _, entry in players do
+					local info = type(entry) == 'table' and entry.playerInfo
+					if type(info) == 'table' and info.userId == userId then
+						kit = type(entry.bedwars) == 'table' and entry.bedwars.kit or 'none'
+						break
+					end
+				end
+			end
+			list[i] = type(kit) == 'string' and kit or 'none'
+		end
+		return list
+	end
+
+
+	local function fetchKits(player)
+		local userId = player.UserId
+		local ok, kits = pcall(function()
+			local asked, record = pcall(function()
+				return bedwars.Client:Get('RequestMatchHistory'):CallServer(tostring(player.Name))
+			end)
+			local history = asked and type(record) == 'table' and record.matchHistory
+			if type(history) ~= 'table' then
+				local profile = bedwars.Client:Get('RequestProfileData'):CallServer(player)
+				history = type(profile) == 'table' and profile.matchHistory
+			end
+			return previousKits(history, userId)
+		end)
+		kitHistory[userId] = ok and kits or nil
+	end
+
+	local pumpQueue = function()
+		if queueRunning then return end
+		queueRunning = true
+		task.spawn(function()
+			while #profileQueue > 0 do
+				if not kitDisplay.enabled then
+					for _, player in profileQueue do
+						if kitHistory[player.UserId] == false then kitHistory[player.UserId] = nil end
+					end
+					table.clear(profileQueue)
+					break
+				end
+				fetchKits(table.remove(profileQueue, 1))
+				task.wait(PROFILE_GAP)
+			end
+			queueRunning = false
+		end)
+	end
+
+	local getPreviousKits = function(player, first)
+		local userId = player.UserId
+		local known = kitHistory[userId]
+		if type(known) == 'table' then return known end
+		if known == nil then
+			kitHistory[userId] = false
+			table.insert(profileQueue, first and 1 or #profileQueue + 1, player)
+			pumpQueue()
+		end
+		local waited = 0
+		while kitHistory[userId] == false and waited < 15 do
+			waited += task.wait(0.1)
+		end
+		known = kitHistory[userId]
+		return type(known) == 'table' and known or nil
+	end
+
+	local previousStrips = setmetatable({}, {__mode = 'k'})
+	local stripOwner = setmetatable({}, {__mode = 'k'})
+	local stripToken = setmetatable({}, {__mode = 'k'})
+
+	local STRIP_PAD, STRIP_GAP = 3, 3
+	local setBoxes = function(strip, count, box)
+		strip.Size = UDim2.fromOffset(box * count + STRIP_GAP * (count - 1) + STRIP_PAD * 2, box + STRIP_PAD * 2)
+		for _, slot in strip:GetChildren() do
+			if slot:IsA('Frame') then slot.Size = UDim2.fromOffset(box, box) end
+		end
+	end
+
+	local sizeStrip = function(card, strip, count)
+		local size = card.AbsoluteSize
+		local box = math.floor(math.min(size.Y * 0.24 - STRIP_PAD * 2, (size.X * 0.94 - STRIP_PAD * 2 - STRIP_GAP * (count - 1)) / count))
+		box = math.max(box, 6)
+		setBoxes(strip, count, box)
+	end
+
+	local makeStrip = function(kits, z)
+		local strip = Instance.new('Frame')
+		strip.Name = PREVIOUS_KITS_NAME
+		strip.BackgroundColor3 = PANEL
+		strip.BackgroundTransparency = 0.25
+		strip.BorderSizePixel = 0
+		strip.ZIndex = z
+		strip.Visible = not clickGuiOpen()
+
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0, 4)
+		corner.Parent = strip
+		local stroke = Instance.new('UIStroke')
+		stroke.Color = BORDER
+		stroke.Thickness = 1
+		stroke.Parent = strip
+		local padding = Instance.new('UIPadding')
+		padding.PaddingTop = UDim.new(0, STRIP_PAD)
+		padding.PaddingBottom = UDim.new(0, STRIP_PAD)
+		padding.PaddingLeft = UDim.new(0, STRIP_PAD)
+		padding.PaddingRight = UDim.new(0, STRIP_PAD)
+		padding.Parent = strip
+		local layout = Instance.new('UIListLayout')
+		layout.FillDirection = Enum.FillDirection.Horizontal
+		layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		layout.VerticalAlignment = Enum.VerticalAlignment.Center
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Padding = UDim.new(0, STRIP_GAP)
+		layout.Parent = strip
+
+		local accent = guiAccent.now()
+		for i, kit in kits do
+			local meta = bedwars.BedwarsKitMeta[kit] or bedwars.BedwarsKitMeta.none
+			local slot = Instance.new('Frame')
+			slot.Name = 'Kit' .. i
+			slot.LayoutOrder = i
+			slot.BackgroundColor3 = BOX
+			slot.BackgroundTransparency = 0.1
+			slot.BorderSizePixel = 0
+			slot.ZIndex = z + 1
+			slot.Parent = strip
+			local slotCorner = Instance.new('UICorner')
+			slotCorner.CornerRadius = UDim.new(0, 3)
+			slotCorner.Parent = slot
+			local slotStroke = Instance.new('UIStroke')
+			slotStroke.Color = i == 1 and accent or BOX_BORDER
+			slotStroke.Thickness = 1
+			slotStroke.Parent = slot
+
+			local image = Instance.new('ImageLabel')
+			image.Name = 'Kit'
+			image.AnchorPoint = Vector2.new(0.5, 0.5)
+			image.Position = UDim2.fromScale(0.5, 0.5)
+			image.Size = UDim2.fromScale(0.86, 0.86)
+			image.BackgroundTransparency = 1
+			image.Image = meta and meta.renderImage or ''
+			image.ImageTransparency = kit == 'none' and 0.6 or 0
+			image.ScaleType = Enum.ScaleType.Fit
+			image.ZIndex = z + 2
+			image.Parent = slot
+
+			local order = Instance.new('TextLabel')
+			order.Name = 'Order'
+			order.Position = UDim2.fromOffset(1, 1)
+			order.Size = UDim2.fromScale(0.42, 0.42)
+			order.BackgroundColor3 = PANEL
+			order.BackgroundTransparency = 0.15
+			order.BorderSizePixel = 0
+			order.Font = Enum.Font.Code
+			order.Text = tostring(i)
+			order.TextColor3 = accent
+			order.TextScaled = true
+			order.ZIndex = z + 3
+			order.Parent = slot
+			local orderCorner = Instance.new('UICorner')
+			orderCorner.CornerRadius = UDim.new(0, 2)
+			orderCorner.Parent = order
+		end
+		return strip
+	end
+
+	local buildStrip = function(card, kits)
+		local strip = makeStrip(kits, 3)
+		strip.AnchorPoint = Vector2.new(0.5, 1)
+		strip.Position = UDim2.new(0.5, 0, 0.8, -2)
+		sizeStrip(card, strip, #kits)
+		strip.Parent = card
+		previousStrips[strip] = true
+		local resized = card:GetPropertyChangedSignal('AbsoluteSize'):Connect(function()
+			if strip.Parent then sizeStrip(card, strip, #kits) end
+		end)
+		watchGui(strip, resized, true)
+		return strip
+	end
+
+	local updatePreviousKits = function(card, player, enemy)
+		local strip = card:FindFirstChild(PREVIOUS_KITS_NAME)
+		if not (showPreviousKits and showPreviousKits.enabled) or not player or player == lplr then
+			if strip then strip:Destroy() end
+			stripOwner[card], stripToken[card] = nil, nil
+			return
+		end
+		if stripOwner[card] == player.UserId then return end
+		if strip then strip:Destroy() end
+		stripOwner[card] = player.UserId
+		local token = {}
+		stripToken[card] = token
+		task.spawn(function()
+			local kits = getPreviousKits(player, enemy)
+			if stripToken[card] ~= token then return end
+			if not kits then
+				stripOwner[card], stripToken[card] = nil, nil
+				return
+			end
+			if #kits == 0 or not (kitDisplay.enabled and showPreviousKits.enabled and card.Parent) then return end
+			if slinky.threadFix then setthreadidentity(8) end
+			local old = card:FindFirstChild(PREVIOUS_KITS_NAME)
+			if old then old:Destroy() end
+			buildStrip(card, kits)
+		end)
+	end
+
+	local callback5v5 = function(v, plr, mine)
+		if not v then
+			return
+		end
+		local render = v:FindFirstChild('PlayerRender', true)
+		local name = getPlayerName(v)
+		local player = plr or getPlayerFromDraft(realImage(render), name)
+		if not plr and player and name ~= '' and not nameIsPlayer(player, name) then
+			player = getPlayerFromDraft(nil, name)
+		end
+		local roact = v:FindFirstChild(KIT_IMAGE_NAME)
+
+		local teammate = mine
+		if teammate == nil then
+			local myTeam = lplr:GetAttribute('Team')
+			teammate = player ~= nil and myTeam ~= nil and player:GetAttribute('Team') == myTeam
+		end
+
+		updatePreviousKits(v, player, not teammate)
+
+		if not player or teammate or v:FindFirstChild('KitImage') then
+			if roact then
+				unbindCard(roact)
+				roact:Destroy()
+			end
+			return
+		end
+
+		local kitImage = getKitMeta(player)
+
+		if not roact then
+			roact = Instance.new('ImageLabel', v)
+			roact.BackgroundTransparency = 1
+			roact.AnchorPoint = Vector2.new(1, 0.5)
+			roact.Position = UDim2.fromScale(1.05, 0.5)
+			roact.Name = KIT_IMAGE_NAME
+			roact.Size = UDim2.fromScale(1.5, 1.5)
+			roact.ZIndex = 1
+			roact.ImageTransparency = 0.4
+			roact.SliceCenter = Rect.new(0, 0, 0, 0)
+			roact.SliceScale = 1
+			roact.ScaleType = Enum.ScaleType.Crop
+			roact.Visible = not clickGuiOpen()
+
+			watchGui(roact, nil, true)
+
+			local ratio = Instance.new('UIAspectRatioConstraint', roact)
+			ratio.Name = '1'
+			ratio.AspectRatio = 1
+			ratio.AspectType = Enum.AspectType.FitWithinMaxSize
+			ratio.DominantAxis = Enum.DominantAxis.Width
+		end
+
+		local image = kitImage.renderImage
+		if roact.Image ~= image then
+			roact.Image = image
+			roact.Position = UDim2.fromScale(1.05, 0.1)
+			tweenService:Create(roact, TweenInfo.new(0.2, Enum.EasingStyle.Cubic, Enum.EasingDirection.Out), {Position = UDim2.fromScale(1.05, 0.5)}):Play()
+		end
+
+		bindCard(roact, player)
+	end
+
+	local watchedCards = setmetatable({}, {__mode = 'k'})
+	local pendingCards = setmetatable({}, {__mode = 'k'})
+	local hookedApps = setmetatable({}, {__mode = 'k'})
+	local watchCard
+
+	local refreshCard = function(card)
+		if not (kitDisplay.enabled and card.Parent) then return end
+		if slinky.threadFix then setthreadidentity(8) end
+		watchCard(card)
+		callback5v5(card, nil, card:FindFirstAncestor('Team1Column') ~= nil)
+	end
+
+	local refreshSoon = function(card)
+		if pendingCards[card] then return end
+		pendingCards[card] = true
+		task.delay(0.1, function()
+			pendingCards[card] = nil
+			refreshCard(card)
+		end)
+	end
+
+	watchCard = function(card)
+		if watchedCards[card] then return end
+		watchedCards[card] = true
+		local again = function() refreshSoon(card) end
+		local label = card:FindFirstChild('PlayerName', true)
+		if label then
+			watchGui(label, label:GetPropertyChangedSignal('Text'):Connect(again))
+		end
+		local render = card:FindFirstChild('PlayerRender', true)
+		if render and (render:IsA('ImageLabel') or render:IsA('ImageButton')) then
+			watchGui(render, render:GetPropertyChangedSignal('Image'):Connect(again))
+		end
+		watchGui(card, card.ChildAdded:Connect(function(child)
+			if child.Name == 'KitImage' then again() end
+		end))
+		watchGui(card, card.ChildRemoved:Connect(function(child)
+			if child.Name == 'KitImage' then again() end
+		end))
+	end
+
+	local watchedIcons = setmetatable({}, {__mode = 'k'})
+	local pendingIcons = setmetatable({}, {__mode = 'k'})
+	local POPUP_NAME = 'PistonwarePreviousKitsPopup'
+	local popupToken = setmetatable({}, {__mode = 'k'})
+
+	local hidePopup = function(badge)
+		popupToken[badge] = nil
+		local popup = badge:FindFirstChild(POPUP_NAME)
+		if popup then popup:Destroy() end
+	end
+
+	local showPopup = function(badge)
+		local binding = cardBindings[badge]
+		local player = binding and binding.player
+		if not (player and kitDisplay.enabled and showPreviousKits and showPreviousKits.enabled) or clickGuiOpen() then return end
+		local token = {}
+		popupToken[badge] = token
+		task.spawn(function()
+			local kits = getPreviousKits(player, true)
+			if popupToken[badge] ~= token or not kits or #kits == 0 then return end
+			local current = cardBindings[badge]
+			if not (kitDisplay.enabled and badge.Parent and current and current.player == player) then return end
+			if slinky.threadFix then setthreadidentity(8) end
+			local old = badge:FindFirstChild(POPUP_NAME)
+			if old then old:Destroy() end
+			local popup = makeStrip(kits, 20)
+			popup.Name = POPUP_NAME
+			popup.AnchorPoint = Vector2.new(1, 0.5)
+			popup.Position = UDim2.new(0, -6, 0.5, 0)
+			setBoxes(popup, #kits, math.max(math.floor(badge.AbsoluteSize.Y), 18))
+			popup.Parent = badge
+			previousStrips[popup] = true
+		end)
+	end
+
+	local iconBadge = function(render)
+		local badge = render:FindFirstChild(KIT_IMAGE_NAME)
+		if badge then return badge end
+		badge = Instance.new('ImageLabel')
+		badge.Name = KIT_IMAGE_NAME
+		badge.AnchorPoint = Vector2.new(1, 0.5)
+		badge.Position = UDim2.fromScale(-0.12, 0.5)
+		badge.Size = UDim2.fromScale(1, 1)
+		badge.BackgroundColor3 = PANEL
+		badge.BackgroundTransparency = 0.15
+		badge.BorderSizePixel = 0
+		badge.ScaleType = Enum.ScaleType.Fit
+		badge.ZIndex = render.ZIndex + 2
+		badge.Visible = not clickGuiOpen()
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0.2, 0)
+		corner.Parent = badge
+		local stroke = Instance.new('UIStroke')
+		stroke.Color = BORDER
+		stroke.Thickness = 1
+		stroke.Parent = badge
+		badge.MouseEnter:Connect(function() showPopup(badge) end)
+		badge.MouseLeave:Connect(function() hidePopup(badge) end)
+		badge.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch then showPopup(badge) end
+		end)
+		badge.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch then hidePopup(badge) end
+		end)
+		badge.Parent = render
+		watchGui(badge, nil, true)
+		return badge
+	end
+
+	local refreshIcon
+	refreshIcon = function(render)
+		if not (kitDisplay.enabled and render.Parent) then return end
+		if render:FindFirstAncestor('MatchDraftPlayerCard') then return end
+		if slinky.threadFix then setthreadidentity(8) end
+		if not watchedIcons[render] then
+			watchedIcons[render] = true
+			watchGui(render, render:GetPropertyChangedSignal('Image'):Connect(function()
+				if pendingIcons[render] then return end
+				pendingIcons[render] = true
+				task.delay(0.1, function()
+					pendingIcons[render] = nil
+					refreshIcon(render)
+				end)
+			end))
+		end
+		local player = getPlayerFromDraft(realImage(render), nil)
+		local myTeam = lplr:GetAttribute('Team')
+		local teammate = render:FindFirstAncestor('Team1Column') ~= nil
+			or (player ~= nil and myTeam ~= nil and player:GetAttribute('Team') == myTeam)
+		local badge = render:FindFirstChild(KIT_IMAGE_NAME)
+		if not player or player == lplr or teammate then
+			if badge then
+				unbindCard(badge)
+				badge:Destroy()
+			end
+			return
+		end
+		badge = iconBadge(render)
+		local bound = cardBindings[badge]
+		if bound and bound.player ~= player then hidePopup(badge) end
+		badge.Image = getKitMeta(player).renderImage
+		bindCard(badge, player)
+		if showPreviousKits and showPreviousKits.enabled and kitHistory[player.UserId] == nil then
+			task.spawn(getPreviousKits, player, true)
+		end
+	end
+
+	local hookDraftApp = function(app)
+		if hookedApps[app] then return end
+		hookedApps[app] = true
+		local function consider(obj)
+			if obj.Name == 'MatchDraftPlayerCard' and obj:IsA('GuiObject') then
+				task.delay(0.2, refreshCard, obj)
+			elseif obj.Name == 'PlayerRender' and obj:IsA('ImageLabel') then
+				task.delay(0.2, refreshIcon, obj)
+			end
+		end
+		watchGui(app, app.DescendantAdded:Connect(consider))
+		for _, obj in app:GetDescendants() do
+			consider(obj)
+		end
+	end
+
+	kitDisplay = slinky.categories.Render:module('KitDisplay', {
+		toggled = function(call)
+			if not call then
+				table.clear(watchedCards)
+				table.clear(watchedIcons)
+				table.clear(hookedApps)
+				table.clear(stripOwner)
+				table.clear(stripToken)
+				table.clear(previousStrips)
+				table.clear(popupToken)
+				table.clear(pendingCards)
+				table.clear(pendingIcons)
+				return
+			end
+
+			kitDisplay:clean(clearGui)
+			local activation = kitDisplay.startToken
+			if slinky.threadFix then setthreadidentity(8) end
+			local scaledGui = slinky.gui:FindFirstChild('ScaledGui')
+			local clickGui = scaledGui and scaledGui:FindFirstChild('ClickGui')
+			if clickGui then
+				local menuQueued = false
+				kitDisplay:clean(clickGui:GetPropertyChangedSignal('Visible'):Connect(function()
+					if menuQueued then return end
+					menuQueued = true
+					task.defer(function()
+						menuQueued = false
+						if slinky.threadFix then setthreadidentity(8) end
+						if not kitDisplay.enabled then return end
+						local show = not clickGui.Visible
+						for label in cardBindings do
+							if label.Parent then label.Visible = show end
+						end
+						for strip in previousStrips do
+							if strip.Parent then strip.Visible = show end
+						end
+					end)
+				end))
+			end
+
+			kitDisplay:clean(guiAccent.follow(function(accent)
+				for strip in previousStrips do
+					if not strip.Parent then continue end
+					for _, slot in strip:GetChildren() do
+						local order = slot:FindFirstChild('Order')
+						if order then order.TextColor3 = accent end
+						local stroke = slot.Name == 'Kit1' and slot:FindFirstChildOfClass('UIStroke')
+						if stroke then stroke.Color = accent end
+					end
+				end
+			end))
+
+			local playerGui = cloneref(lplr:WaitForChild('PlayerGui'))
+			if not kitDisplay.enabled or activation ~= kitDisplay.startToken then return end
+			kitDisplay:clean(playerGui.ChildAdded:Connect(function(child)
+				if child.Name == 'MatchDraftApp' then
+					hookDraftApp(child)
+				end
+			end))
+			local draftApp = playerGui:FindFirstChild('MatchDraftApp')
+			if draftApp then
+				hookDraftApp(draftApp)
+			end
+		end,
+		about = 'Shows which kit everyone picked before the match.'
+	})
+
+	showPreviousKits = kitDisplay:toggle('Show Previous Kits', {
+		default = true,
+		changed = function()
+			if not kitDisplay.enabled then return end
+			for card in watchedCards do
+				if card.Parent then task.spawn(refreshCard, card) end
+			end
+		end,
+		about = 'Shows the kits each player used in their last 8 matches, newest first.'
+	})
+end)
+
+--[[ NoFall
+Prevents fall damage. During a match, outside Fly and LongJump, every frame of a fall that can hurt
+is slowed right after the physics step and the humanoid put in Landed (which sends GroundHit), and the
+fall speed comes back on the next PreRender. A fall can hurt once it is fast and either CUSHION_DROP under
+the highest point since you last stood on something or faster than FAST_FALL; from then until you stand again
+every frame is handled, so a floor reading for a frame mid-fall changes nothing. A bunny hop is left alone.
+The highest point starts at your height plus the rise your fall speed has already undone, so a fall under way
+when the module comes on still counts. Only Y is touched, so sideways speed survives. After a respawn it
+switches itself off and on again. ]]
+run(function()
+    local noFall
+    local CUSHION_DROP = 6
+    local FAST_FALL = 60
+    local fallState = {peak = -math.huge, engaged = false}
+
+    local startPeak = function(root)
+        local vy = math.min(root.AssemblyLinearVelocity.Y, 0)
+        fallState.peak = root.Position.Y + vy * vy / (2 * workspace.Gravity)
+        fallState.engaged = false
+    end
+
+    noFall = slinky.categories.Blatant:module('NoFall', {
+        toggled = function(on)
+            if on then
+				fallState.peak, fallState.engaged = -math.huge, false
+				local live = entitylib.isAlive and entitylib.character
+				if live and live.RootPart then
+					startPeak(live.RootPart)
+				end
+				noFall:clean(runService.Heartbeat:Connect(function()
+					if not entitylib.isAlive then return end
+					local character = entitylib.character
+					local root, humanoid = character.RootPart, character.Humanoid
+					local y = root.Position.Y
+					local v = root.Velocity
+					if humanoid.FloorMaterial ~= Enum.Material.Air and v.Y > -35 then
+						fallState.peak, fallState.engaged = y, false
+					elseif y > fallState.peak then
+						fallState.peak = y
+					end
+					if bedwars.Knit.Controllers.MatchController:getMatchState() ~= 1 then return end
+
+					local flying = slinky.modules.Fly and slinky.modules.Fly.enabled
+					if v.Y < -35 and not flying and not genv.IsLongJumping
+						and (fallState.engaged or v.Y < -FAST_FALL or fallState.peak - y >= CUSHION_DROP) then
+						fallState.engaged = true
+						root.Velocity = Vector3.new(v.X, 2.5, v.Z)
+						humanoid:ChangeState(Enum.HumanoidStateType.Landed)
+						task.spawn(function()
+							runService.PreRender:Wait()
+							local current = root.Velocity
+							root.Velocity = Vector3.new(current.X, v.Y, current.Z)
+						end)
+					end
+				end))
+
+                noFall:clean(entitylib.Events.LocalAdded:Connect(function(char)
+                    local animator = char.Humanoid:WaitForChild('Animator', 1)
+                    if animator and noFall.enabled and not (slinky.modules.Fly and slinky.modules.Fly.enabled) then
+                        task.wait(.5)
+                        noFall:flip(nil, true)
+                        noFall:flip(nil, true)
+                    end
+                end))
+            end
+        end,
+        about = 'Prevents you from taking fall damage.'
+    })
+end)
+
+--[[ Scaffold
+Places blocks under you as you move so you can bridge, with Tower, Downwards, Diagonal, Expand and
+an on-screen block count. A step with nothing under or beside it places against the nearest block
+corner within 21 studs, under 60 studs away. blockProximity walks outward from your cell and stops
+once a whole row or slab is farther off than the best corner found, since a corner lies inside its
+cell's 6-stud box; on a tie the cell first in x, then y, then z wins.
+
+AutoTrap's reserved traps (store.trapReserved) are not blocks to Scaffold: not placed, counted or
+shown. Knitless the selected block comes from store.selectedHand, since store.hand there follows
+Killaura's sword swaps. Block icons come from games/tarmac.lua, read from the workspace or
+downloaded and cached; snap_trap has no tarmac entry and uses its own asset id.
+
+Each enable bumps scaffoldLoop, so a loop left asleep by a quick off-and-on stops instead of running
+beside the new one. Auto Disable turns it off with no blocks left, only while it is on of its own
+accord: never from another module's pulse (store.PistonwareScaffoldPulse) nor while AutoWin borrows
+it through store.AutoWinScaffoldBridge, which saves the options on Acquire and puts them back on
+Release. Tower reads the touch jump button by its ImageRectOffset, as InfiniteJump does.
+
+The block count is Slinky's notification capsule: #141414, 42 px tall, the block's icon and the count
+in a tag 26 px tall (Inter Medium 14 em, its colour at 1/7 over the capsule). The tag is in the GUI
+accent with Sync to GUI Color on, else in Color, saved as the border colour it was. Its width goes by
+the number of digits, so it holds still while you bridge. Health looks for ScaffoldCount to stay
+clear of it. ]]
+run(function()
+	local scaffold
+	local expand
+	local tower
+	local downwards
+	local diagonal
+	local limitItem
+	local mouse
+	local autoDisable
+	local count
+	local syncColor
+	local countColor
+	local adjacent, lastpos, label = {}, Vector3.zero
+	local stopTint = blankFunction
+	local countAccent = guiAccent.FALLBACK
+	local drawn = {}
+
+	local tarmac = {}
+	local ok, result = pcall(function()
+		local path = 'pistonware/games/tarmac.lua'
+		local source = (isfile and isfile(path)) and readfile(path) or nil
+		if not (source and source:gsub('%s', '') ~= '') then
+			source = httpGet('https://raw.githubusercontent.com/themagicpiston/pistonware/main/games/tarmac.lua', true)
+			if source and source ~= '' and source ~= '404: Not Found' then
+				pcall(writefile, path, source)
+			end
+		end
+		if type(source) ~= 'string' or source == '' then
+			bufferCall('error', 'tarmac.empty', 'tarmac returned an empty source')
+			return nil
+		end
+		local func, err = loadstring(source, 'tarmac')
+		if not func then
+			bufferCall('error', 'tarmac.compile', err, {bytes = #source})
+			return nil
+		end
+		return func()
+	end)
+	if not ok then bufferCall('error', 'tarmac.execute', result) end
+	if ok and type(result) == "table" then
+		tarmac = result
+	end
+
+	for x = -3, 3, 3 do
+		for y = -3, 3, 3 do
+			for z = -3, 3, 3 do
+				local vec = Vector3.new(x, y, z)
+				if vec ~= Vector3.zero then
+					table.insert(adjacent, vec)
+				end
+			end
+		end
+	end
+
+	local nearCorner = function(poscheck, pos)
+		local startpos = poscheck - Vector3.new(3, 3, 3)
+		local endpos = poscheck + Vector3.new(3, 3, 3)
+		local check = poscheck + (pos - poscheck).Unit * 100
+		return Vector3.new(
+			math.clamp(check.X, startpos.X, endpos.X),
+			math.clamp(check.Y, startpos.Y, endpos.Y),
+			math.clamp(check.Z, startpos.Z, endpos.Z)
+		)
+	end
+
+	local blockProximity = function(pos)
+		local s = bedwars.BlockController:getBlockPosition(pos - Vector3.new(21, 21, 21))
+		local e = bedwars.BlockController:getBlockPosition(pos + Vector3.new(21, 21, 21))
+		local blocks = bedwars.BlockController:getStore()
+		local px, py, pz = pos.X, pos.Y, pos.Z
+		local cx, cy, cz = math.round(px / 3), math.round(py / 3), math.round(pz / 3)
+		local mag, returned = 60, nil
+		local bestX, bestY, bestZ
+		local bound = (mag + 0.001) * (mag + 0.001)
+
+		local function gap(step)
+			return math.max(step * 3 - 4.51, 0)
+		end
+
+		for xStep = 0, math.max(cx - s.X, e.X - cx) do
+			local gx = gap(xStep)
+			if gx * gx > bound then break end
+			for xSide = 1, xStep == 0 and 1 or 2 do
+				local x = xSide == 1 and cx + xStep or cx - xStep
+				if x < s.X or x > e.X then continue end
+				local ax = math.max(math.abs(x * 3 - px) - 3, 0)
+				for yStep = 0, math.max(cy - s.Y, e.Y - cy) do
+					local gy = gap(yStep)
+					if ax * ax + gy * gy > bound then break end
+					for ySide = 1, yStep == 0 and 1 or 2 do
+						local y = ySide == 1 and cy + yStep or cy - yStep
+						if y < s.Y or y > e.Y then continue end
+						local ay = math.max(math.abs(y * 3 - py) - 3, 0)
+						local axy = ax * ax + ay * ay
+						for zStep = 0, math.max(cz - s.Z, e.Z - cz) do
+							local gz = gap(zStep)
+							if axy + gz * gz > bound then break end
+							for zSide = 1, zStep == 0 and 1 or 2 do
+								local z = zSide == 1 and cz + zStep or cz - zStep
+								if z < s.Z or z > e.Z then continue end
+								local cell = Vector3.new(x, y, z)
+								if not blocks:getBlockAt(cell) then continue end
+								local blockpos = nearCorner(cell * 3, pos)
+								local newmag = (pos - blockpos).Magnitude
+								local better = newmag < mag
+								if not better and newmag == mag and returned then
+									if x ~= bestX then
+										better = x < bestX
+									elseif y ~= bestY then
+										better = y < bestY
+									else
+										better = z < bestZ
+									end
+								end
+								if better then
+									mag, returned = newmag, blockpos
+									bestX, bestY, bestZ = x, y, z
+									bound = (mag + 0.001) * (mag + 0.001)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		return returned
+	end
+
+	local checkAdjacent = function(pos)
+		for _, v in adjacent do
+			if getPlacedBlock(pos + v) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local reservedTrap = function(itemType)
+		return store.trapReserved ~= nil and store.trapReserved(itemType)
+	end
+
+	local getScaffoldBlock = function()
+		local hand = (store.selectedHand and store.selectedHand()) or store.hand
+		if hand.toolType == 'block' and not reservedTrap(hand.tool.Name) then
+			return hand.tool.Name, hand.amount
+		elseif not limitItem.enabled then
+			local wool, amount = getWool()
+			if wool then
+				return wool, amount
+			else
+				for _, item in store.inventory.inventory.items do
+					local meta = bedwars.ItemMeta[item.itemType]
+					if meta and meta.block and not reservedTrap(item.itemType) then
+						return item.itemType, item.amount
+					end
+				end
+			end
+		end
+		return nil, 0
+	end
+
+	local getTotalBlockCount = function()
+		local total = 0
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.block and not reservedTrap(item.itemType) then
+				total += item.amount
+			end
+		end
+		return total
+	end
+
+	local getDisplayBlockName = function()
+		local hand = (store.selectedHand and store.selectedHand()) or store.hand
+		if hand.toolType == 'block' and not reservedTrap(hand.tool.Name) then
+			return hand.tool.Name
+		end
+		return nil
+	end
+
+	local CAPSULE = Color3.fromRGB(20, 20, 20)
+
+	local paintCount = function(widget)
+		if not (widget and syncColor and countColor) then return end
+		local color = syncColor.enabled and countAccent
+			or Color3.fromHSV(countColor.hue, countColor.sat, countColor.value)
+		if drawn.Color == color then return end
+		drawn.Color = color
+		widget.Count.TextColor3 = color
+		widget.Count.BackgroundColor3 = CAPSULE:Lerp(color, 1 / 7)
+	end
+
+	local createCount = function()
+		drawn = {}
+		local card = Instance.new('Frame')
+		card.Name = 'ScaffoldCount'
+		card.AnchorPoint = Vector2.new(0.5, 0)
+		card.BackgroundColor3 = CAPSULE
+		card.BorderSizePixel = 0
+		card.Position = UDim2.new(0.5, 0, 0.5, 30)
+		card.Size = UDim2.fromOffset(46, 42)
+		card.ZIndex = 10
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = card
+
+		local icon = Instance.new('ImageLabel')
+		icon.Name = 'Icon'
+		icon.BackgroundTransparency = 1
+		icon.Position = UDim2.fromOffset(11, 8)
+		icon.ScaleType = Enum.ScaleType.Fit
+		icon.Size = UDim2.fromOffset(26, 26)
+		icon.ZIndex = 11
+		icon.Parent = card
+
+		local tag = Instance.new('TextLabel')
+		tag.Name = 'Count'
+		tag.BorderSizePixel = 0
+		tag.Text = '0'
+		tag.TextSize = 17
+		tag.ZIndex = 11
+		slinky.libraries.fonts.track(tag, 'Medium')
+		local tagCorner = Instance.new('UICorner')
+		tagCorner.CornerRadius = UDim.new(0, 10)
+		tagCorner.Parent = tag
+		tag.Parent = card
+
+		card.Parent = slinky.gui
+		return card, guiAccent.follow(function(accent)
+			countAccent = accent
+			paintCount(card)
+		end)
+	end
+
+	local updateLabel = function(widget, blockName, amount)
+		if not widget then return end
+		local text = tostring(amount or 0)
+		local entry = blockName and tarmac[blockName]
+		local image = blockName == 'snap_trap' and 'rbxassetid://7805515071' or entry and entry.icon or ''
+		if drawn.Text == text and drawn.Image == image then return end
+		drawn.Text, drawn.Image = text, image
+		local left = image ~= '' and 45 or 8
+		local width = 22 + #text * 9
+		width += (left + width) % 2
+		widget.Icon.Image = image
+		widget.Count.Text = text
+		widget.Count.Position = UDim2.fromOffset(left, 8)
+		widget.Count.Size = UDim2.fromOffset(width, 26)
+		widget.Size = UDim2.fromOffset(left + width + 8, 42)
+	end
+
+	local scaffoldLoop = 0
+
+	local scaffoldStep = function()
+		if label then
+			local show = scaffold.enabled and not clickGuiOpen()
+			if label.Visible ~= show then label.Visible = show end
+			paintCount(label)
+		end
+		if not entitylib.isAlive then
+			return
+		end
+
+		local wool, amount = getScaffoldBlock()
+		if mouse.enabled and not store.primaryDown() then
+			wool = nil
+		end
+
+		local total = getTotalBlockCount()
+		if label then
+			updateLabel(label, getDisplayBlockName() or wool, total)
+		end
+		if total == 0 and autoDisable and autoDisable.enabled and scaffold.enabled then
+			local bridge = store.AutoWinScaffoldBridge
+			if not (bridge and bridge:IsBorrowed()) then
+				scaffold:flip()
+				return
+			end
+		end
+		if not wool then
+			return
+		end
+
+		local root = entitylib.character.RootPart
+		local towerHeld = inputService:IsKeyDown(Enum.KeyCode.Space)
+		if not towerHeld and tower.enabled and inputService.TouchEnabled then
+			pcall(function()
+				towerHeld = lplr.PlayerGui.TouchGui.TouchControlFrame.JumpButton.ImageRectOffset.X == 146
+			end)
+		end
+		if tower.enabled
+			and towerHeld
+			and not inputService:GetFocusedTextBox() then
+			root.Velocity = Vector3.new(root.Velocity.X, 38, root.Velocity.Z)
+		end
+
+		for i = expand.value, 1, -1 do
+			local currentpos = roundPos(
+				root.Position
+				- Vector3.new(
+					0,
+					entitylib.character.HipHeight
+						+ (downwards.enabled
+							and inputService:IsKeyDown(Enum.KeyCode.LeftShift)
+							and 4.5 or 1.5),
+					0
+				)
+				+ entitylib.character.Humanoid.MoveDirection * (i * 3)
+			)
+			if diagonal.enabled then
+				if math.abs(
+					math.round(math.deg(math.atan2(
+						-entitylib.character.Humanoid.MoveDirection.X,
+						-entitylib.character.Humanoid.MoveDirection.Z
+					)) / 45) * 45
+				) % 90 == 45 then
+					local dt = lastpos - currentpos
+					if ((dt.X == 0 and dt.Z ~= 0) or (dt.X ~= 0 and dt.Z == 0))
+						and ((lastpos - root.Position) * Vector3.new(1, 0, 1)).Magnitude < 2.5 then
+						currentpos = lastpos
+					end
+				end
+			end
+
+			local block, blockpos = getPlacedBlock(currentpos)
+			if not block then
+				blockpos = checkAdjacent(blockpos * 3) and blockpos * 3
+					or blockProximity(currentpos)
+				if blockpos then
+					task.spawn(bedwars.placeBlock, blockpos, wool, false)
+				end
+			end
+			lastpos = currentpos
+		end
+	end
+
+	store.PistonwareScaffoldPulse = scaffoldStep
+
+	scaffold = slinky.categories.Utility:module('Scaffold', {
+		tab = 'Block',
+		toggled = function(callback)
+			if label then
+				label.Visible = callback and not clickGuiOpen()
+			end
+
+			if callback then
+				scaffoldLoop += 1
+				local myLoop = scaffoldLoop
+				repeat
+					scaffoldStep()
+					task.wait(0.05)
+				until not scaffold.enabled or scaffoldLoop ~= myLoop
+			end
+		end,
+		about = 'Places blocks under you so you can bridge.\nCan also tower up, go down, widen the path and show blocks left.'
+	})
+
+	expand = scaffold:slider('Expand', { min = 1, max = 6, suffix = 'blocks' })
+	tower    = scaffold:toggle('Tower', { default = true })
+	downwards = scaffold:toggle('Downwards', { default = true })
+	diagonal  = scaffold:toggle('Diagonal', { default = true })
+	limitItem = scaffold:toggle('Limit to Items')
+	mouse     = scaffold:toggle('Require mouse down')
+	autoDisable = scaffold:toggle('Auto Disable', {
+		about = 'Turns Scaffold off once you have no blocks left.'
+	})
+
+	do
+		local ownerSerial = 0
+		local activeToken
+
+		local setToggle = function(option, wanted)
+			if not option then return end
+			wanted = wanted == true
+
+			if option.enabled ~= wanted then
+				option:flip()
+			end
+		end
+
+		local setSlider = function(option, value)
+			if not option then return end
+
+			if option.value ~= value then
+				option:set(value)
+			end
+		end
+
+		local bridge = {}
+
+		bridge.Acquire = function(self, config)
+			config = config or {}
+			ownerSerial += 1
+			local token = activeToken and table.clone(activeToken) or {
+				Id = ownerSerial,
+
+				ScaffoldWasEnabled = scaffold.enabled,
+
+				Expand = expand.value,
+				Tower = tower.enabled,
+				Downwards = downwards.enabled,
+				Diagonal = diagonal.enabled,
+				LimitItem = limitItem.enabled,
+				Mouse = mouse.enabled
+			}
+			token.Id = ownerSerial
+
+			activeToken = token
+
+			setSlider(expand, config.Expand or 1)
+			setToggle(diagonal, config.Diagonal ~= false)
+			setToggle(mouse, config.Mouse == true)
+			setToggle(limitItem, config.LimitItem == true)
+			setToggle(downwards, config.Downwards == true)
+			setToggle(tower, config.Tower == true)
+
+			if not scaffold.enabled then
+				scaffold:flip(nil, true)
+			end
+
+			return token
+		end
+
+		bridge.Release = function(self, token)
+			if not activeToken
+				or not token
+				or token ~= activeToken then
+
+				return
+			end
+
+			local saved = activeToken
+			activeToken = nil
+
+			setSlider(expand, saved.Expand)
+			setToggle(tower, saved.Tower)
+			setToggle(downwards, saved.Downwards)
+			setToggle(diagonal, saved.Diagonal)
+			setToggle(limitItem, saved.LimitItem)
+			setToggle(mouse, saved.Mouse)
+
+			if not saved.ScaffoldWasEnabled and scaffold.enabled then
+				scaffold:flip(nil, true)
+			elseif saved.ScaffoldWasEnabled and not scaffold.enabled then
+				scaffold:flip(nil, true)
+			end
+		end
+
+		bridge.IsBorrowed = function(self)
+			return activeToken ~= nil
+		end
+
+		store.AutoWinScaffoldBridge = bridge
+
+		slinky:clean(function()
+			bridge:Release(activeToken)
+			if store.AutoWinScaffoldBridge == bridge then
+				store.AutoWinScaffoldBridge = nil
+			end
+			if store.PistonwareScaffoldPulse == scaffoldStep then
+				store.PistonwareScaffoldPulse = nil
+			end
+		end)
+	end
+
+	local showOptions = function()
+		if not (syncColor and countColor) then return end
+		syncColor.row.Visible = count.enabled
+		countColor.row.Visible = count.enabled and not syncColor.enabled
+	end
+
+	count = scaffold:toggle('Block Count', {
+		changed = function(callback)
+			stopTint()
+			stopTint = blankFunction
+			if label then
+				label:Destroy()
+				label = nil
+			end
+			if callback then
+				label, stopTint = createCount()
+				updateLabel(label, nil, 0)
+				label.Visible = scaffold.enabled and not clickGuiOpen()
+				paintCount(label)
+			end
+			showOptions()
+		end
+	})
+
+	syncColor = scaffold:toggle('Sync to GUI Color', {
+		default = true,
+		sub = true,
+		changed = function()
+			showOptions()
+			paintCount(label)
+		end,
+		about = 'Draws the block count in your GUI color.'
+	})
+
+	countColor = scaffold:color('Border Color', {
+		label = 'Color',
+		hue = 0.0726,
+		sat = 0.8708,
+		value = 0.9412,
+		sub = true,
+		changed = function()
+			paintCount(label)
+		end
+	})
+	showOptions()
+end)
+
+--[[ AntiSuffocate
+Gets you out of blocks you end up in, and keeps you out of those Phase would let you walk into. Blocks tagged
+CanNoclip never suffocate. Nor do the ones you walk through anyway: flowers, bushes and snow piles, which
+the game marks canReplace and leaves out of its own player collisions, and crops, of which only the soil at
+the bottom is solid. Whether a block collides cannot tell, since Phase switches that off around you. Kits and
+mounts change your body, so it is measured before every step.
+
+wayOut is for a block in your own column: the nearest open column, plus the drop when you stand on something,
+since a spot over nothing is no rescue, less a little in the direction you walk. A block at your legs with
+room over it can be stepped onto; in the air it may also be just under what you are in. Behind a wall only
+when every side next to you is closed. Up is only for blocks put on you and dearer than any open side.
+
+With Phase on, hop takes you straight across a thin wall, never slanted, and waits before the next one. Between
+hops keepOut makes the blocks around you as solid as without Phase, before the step that would take you in.
+
+Go Around looks ahead while you rise fast: with a tower over you it moves you to a free column beside it and
+you keep rising. Under a roof there is none within reach and it stops you, as the blocks themselves do. While
+Spider climbs it stays out of it: you want the wall in front of you then. A rise Spider began stays its own
+until it is over (spiderRise): this runs before Spider, which stops you at the top of the wall.
+
+beforeSending takes out the speed that points into a block next to you, and keeps the root off a ceiling. It
+runs at the very end of a frame. A block that reaches further into you than BLOCK_IN was put there and is for
+wayOut. ]]
+run(function()
+	local antiSuffocate
+	local goAround
+
+	local CELL = 3
+	local HALF = CELL / 2
+	-- How far the middle of the body may be from the middle of its column: 1 stud of body, and a hair.
+	local ROOM = HALF - 1.05
+	-- What a spot behind a wall costs on top of the way there.
+	local CROSSING = 4
+	-- The share of the root's box that counts. The root alone is what suffocates.
+	local ROOT = 0.9
+	-- How tall you are, how far the head is above the root's box at least, and how far short of the feet to look:
+	-- a body pressed into the ground a little would take its floor for a block in the way.
+	local TALL, NECK, SHORT = 4.9, 0.9, 0.5
+	-- The share of its reach the root may be in a wall while Phase is off: walking along one brushes it.
+	local LOOSE = 0.1
+	local FAST_RISE = 60
+	local LOOK_AHEAD = 0.06
+	local SPIDER_REACH = 2.5
+	-- How far to look ahead, and how far a ceiling may reach into you to still be one.
+	local SENT_AHEAD, BLOCK_IN = 0.05, 0.8
+	-- A hop starts with this much room left to the wall, and this straight at it.
+	local GAP, STRAIGHT = 0.7, 0.6
+	local THICKEST = 2
+	local HOP_EVERY, AFTER_PULL = 1, 1.5
+	-- What counts as moving, and how much of it a hop needs first.
+	local SEND_EVERY, MOVED, SENT = 1 / 60, 0.02, 6
+	-- Standing still at the wall you go back and forth a little for it, up to BACK_MOST from it.
+	local BACK_OFF, BACK_MOST = 3, 0.35
+	-- Room kept to a wall that would let you in, and how much longer than planned the next step may be.
+	local SPARE, LONGER = 0.2, 1.15
+
+	local nextHop, retreat, backwards = 0, 0, true
+	local expected
+	local spiderRise = false
+	local sent, sentFrom, sentAgo = 0, nil, 0
+
+	-- From the root down to the floor, down to the feet, up to the head and to the edge of the root itself.
+	-- Kits and mounts change them: Hephaestus is lower, on foot and in the mech, and his root half as high.
+	local stand, toFeet, toHead, toEdge = 3, 2.5, 1.9, 0.9
+	local measure = function(root, humanoid)
+		local half = root.Size.Y / 2
+		stand = humanoid.HipHeight + half
+		toFeet, toHead, toEdge = stand - SHORT, math.max(TALL - stand, half + NECK), half * ROOT
+	end
+
+	local SIDES = {}
+	for x = -2, 2 do
+		for z = -2, 2 do
+			if x ~= 0 or z ~= 0 then
+				table.insert(SIDES, Vector3.new(x, 0, z))
+			end
+		end
+	end
+	table.sort(SIDES, function(a, b)
+		return a.Magnitude < b.Magnitude
+	end)
+
+	local index = function(value)
+		return math.floor(value / CELL + 0.5)
+	end
+
+	local walkThrough = {carrot = true, melon = true, pumpkin = true, chicken_egg_block = true}
+	local wallAt = function(x, y, z)
+		local block = getPlacedBlock(Vector3.new(x, y, z) * CELL)
+		if not block then return nil end
+		local open = walkThrough[block.Name]
+		if open == nil then
+			local items = bedwars.ItemMeta
+			local meta = items and items[block.Name]
+			open = meta ~= nil and meta.block ~= nil and meta.block.canReplace == true
+			if items then walkThrough[block.Name] = open end
+		end
+		return not open and not collectionService:HasTag(block, 'CanNoclip') and block or nil
+	end
+
+	local filled = function(x, y, z)
+		return wallAt(x, y, z) ~= nil
+	end
+
+	local blockedBetween = function(x, z, low, high)
+		for y = index(low), index(high) do
+			if filled(x, y, z) then return true end
+		end
+		return false
+	end
+
+	-- Whether a column would suffocate you at this height, then whether your whole body has room in it.
+	local walled = function(x, z, height)
+		return blockedBetween(x, z, height - toEdge, height + toEdge)
+	end
+
+	local fits = function(x, z, height)
+		return not blockedBetween(x, z, height - toFeet, height + toHead)
+	end
+
+	-- How far the root's box reaches along x and z, turned as it is.
+	local reach = function(root)
+		local cframe, half = root.CFrame, root.Size / 2
+		local right, up, look = cframe.RightVector, cframe.UpVector, cframe.LookVector
+		return math.abs(right.X) * half.X + math.abs(up.X) * half.Y + math.abs(look.X) * half.Z,
+			math.abs(right.Z) * half.X + math.abs(up.Z) * half.Y + math.abs(look.Z) * half.Z
+	end
+
+	-- The nearest point of a column to where you are, with room for the body.
+	local inColumn = function(pos, x, z, height)
+		return Vector3.new(
+			math.clamp(pos.X, x * CELL - ROOM, x * CELL + ROOM),
+			height or pos.Y,
+			math.clamp(pos.Z, z * CELL - ROOM, z * CELL + ROOM)
+		)
+	end
+
+	-- What a drop costs, in studs to move: little for a step down, more than any side for the void.
+	local dropCost = function(x, z, height)
+		local feet = index(height - toFeet)
+		for down = 1, 12 do
+			if filled(x, feet - down, z) then
+				return down == 1 and 0 or down <= 3 and down or 8
+			end
+		end
+		return 20
+	end
+
+	-- How many filled columns lie between here and there, the one you are in left out.
+	local crossed = function(pos, spot)
+		local fromX, fromZ = index(pos.X), index(pos.Z)
+		local toX, toZ = index(spot.X), index(spot.Z)
+		local steps = math.ceil((spot - pos).Magnitude / 0.75)
+		local count, lastX, lastZ = 0, fromX, fromZ
+		for i = 1, steps do
+			local point = pos:Lerp(spot, i / steps)
+			local x, z = index(point.X), index(point.Z)
+			if x ~= lastX or z ~= lastZ then
+				lastX, lastZ = x, z
+				if not (x == fromX and z == fromZ) and not (x == toX and z == toZ) and not fits(x, z, pos.Y) then
+					count += 1
+				end
+			end
+		end
+		return count
+	end
+
+	-- Shift, asked for once a step at most: step forgets the answer.
+	local shift
+	local shiftHeld = function()
+		if shift == nil then
+			shift = inputService:IsKeyDown(Enum.KeyCode.LeftShift)
+		end
+		return shift
+	end
+
+	-- Whether Phase means to take you through blocks right now. It holds off while AutoWin runs, and while
+	-- Spider wants the wall, that is without Shift.
+	local phasing = function()
+		local phase, spider, autoWin = slinky.modules.Phase, slinky.modules.Spider, slinky.modules.AutoWin
+		return phase ~= nil and phase.enabled and not (autoWin and autoWin.enabled)
+			and not (spider and spider.enabled and not shiftHeld())
+	end
+
+	-- Whether Spider is taking you up a wall. It feels for one SPIDER_REACH ahead, at your feet.
+	local climbing = function(pos, walking)
+		local phase, spider = slinky.modules.Phase, slinky.modules.Spider
+		if not (spider and spider.enabled) or walking.Magnitude < 0.1
+			or phase and phase.enabled and shiftHeld() then
+			return false
+		end
+		local feet = index(pos.Y - toFeet)
+		for part = 1, 4 do
+			local ahead = pos + walking * SPIDER_REACH * part / 4
+			if filled(index(ahead.X), feet, index(ahead.Z)) then return true end
+		end
+		return false
+	end
+
+	-- Where a hop would take you, nil when there is no wall to cross where you are walking.
+	local hop = function(pos, walking, x, z, reachX, reachZ)
+		if walking.Magnitude < 0.1 then return end
+		local along = math.abs(walking.X) > math.abs(walking.Z)
+		local way = along and Vector3.new(math.sign(walking.X), 0, 0) or Vector3.new(0, 0, math.sign(walking.Z))
+		if walking.Unit:Dot(way) < STRAIGHT then return end
+		local offset = (pos - Vector3.new(x * CELL, pos.Y, z * CELL)):Dot(way)
+		if HALF - offset - (along and reachX or reachZ) > GAP or not walled(x + way.X, z + way.Z, pos.Y) then return end
+		for far = 2, THICKEST + 1 do
+			local toX, toZ = x + way.X * far, z + way.Z * far
+			if fits(toX, toZ, pos.Y) then
+				return pos + way * (far * CELL - ROOM - offset)
+			end
+		end
+	end
+
+	-- Whether a wall would let you in although Phase holds off: with Shift up again, the blocks near you stay
+	-- passable until you have been away from them.
+	local passable = function(x, z, height)
+		local phase = slinky.modules.Phase
+		if not (phase and phase.enabled) then return false end
+		for y = index(height - toEdge), index(height + toEdge) do
+			local block = wallAt(x, y, z)
+			if block and block:IsA('BasePart') and not block.CanCollide then return true end
+		end
+		return false
+	end
+
+	--[[ How far to move you back out of a column beside yours: inside is how deep the root's box is in it,
+	below zero while short of it, and walk what the next step adds, or takes off when you walk away from
+	it. A wall that lets you in counts by where that step ends: SPARE
+	in front of it. A solid one only counts when you are LOOSE inside. ]]
+	local excess = function(inside, walk, reached, x, z, height, through)
+		local ahead = inside + walk + SPARE + retreat
+		if ahead <= 0 and inside <= 0 or not walled(x, z, height) then return 0 end
+		if through or passable(x, z, height) then return math.max(ahead, 0) end
+		return inside > reached * LOOSE and inside or 0
+	end
+
+	--[[ Keeps the root's box out of the columns around yours. The game brings you back to walking speed
+	within a step, so what counts is not your speed but walking, the studs that step will take you. The
+	part of your speed that goes into the wall is taken, so you slide along it. ]]
+	local keepOut = function(pos, velocity, x, z, reachX, reachZ, through, walking)
+		local speedX, speedZ = velocity.X, velocity.Z
+		local overX, overZ = pos.X - x * CELL, pos.Z - z * CELL
+		local moveX, moveZ = 0, 0
+
+		for side = -1, 1, 2 do
+			local out = excess(overX * side + reachX - HALF, walking.X * side, reachX, x + side, z, pos.Y, through)
+			if out > 0 then
+				moveX = -out * side
+				if speedX * side > 0 then speedX = 0 end
+			end
+			out = excess(overZ * side + reachZ - HALF, walking.Z * side, reachZ, x, z + side, pos.Y, through)
+			if out > 0 then
+				moveZ = -out * side
+				if speedZ * side > 0 then speedZ = 0 end
+			end
+		end
+
+		for sideX = -1, 1, 2 do
+			for sideZ = -1, 1, 2 do
+				local cornerX, cornerZ = x + sideX, z + sideZ
+				local outX = excess((overX + moveX) * sideX + reachX - HALF, walking.X * sideX, reachX, cornerX, cornerZ, pos.Y, through)
+				local outZ = excess((overZ + moveZ) * sideZ + reachZ - HALF, walking.Z * sideZ, reachZ, cornerX, cornerZ, pos.Y, through)
+				if outX > 0 and outZ > 0 then
+					if outX < outZ then
+						moveX -= outX * sideX
+						if speedX * sideX > 0 then speedX = 0 end
+					else
+						moveZ -= outZ * sideZ
+						if speedZ * sideZ > 0 then speedZ = 0 end
+					end
+				end
+			end
+		end
+
+		if moveX == 0 and moveZ == 0 then return end
+		return pos + Vector3.new(moveX, 0, moveZ), Vector3.new(speedX, velocity.Y, speedZ)
+	end
+
+	local wayOut = function(humanoid, pos, x, z)
+		local standing = humanoid.FloorMaterial ~= Enum.Material.Air or filled(x, index(pos.Y - toFeet) - 1, z)
+		local walking = humanoid.MoveDirection
+		local best, bestCost
+
+		local function offer(spot, cost)
+			if not bestCost or cost < bestCost then
+				best, bestCost = spot, cost
+			end
+		end
+
+		for _, side in SIDES do
+			local toX, toZ = x + side.X, z + side.Z
+			local spot = inColumn(pos, toX, toZ)
+			local move = spot - pos
+			local cost = move.Magnitude
+			if cost > 0.01 then
+				cost -= move.Unit:Dot(walking)
+			end
+			if fits(toX, toZ, pos.Y) then
+				local walls = crossed(pos, spot)
+				if walls < 2 then
+					offer(spot, cost + walls * CROSSING + (standing and dropCost(toX, toZ, pos.Y) or 0))
+				end
+			elseif crossed(pos, spot) == 0 then
+				local onto = index(pos.Y - toFeet) * CELL + HALF + stand
+				if filled(toX, index(pos.Y - toFeet), toZ) and fits(toX, toZ, onto) then
+					offer(Vector3.new(spot.X, onto, spot.Z), cost + onto - pos.Y + 0.5)
+				end
+			end
+		end
+
+		local feet, head = index(pos.Y - toFeet), index(pos.Y + toHead)
+		if not standing then
+			for y = feet, head do
+				if filled(x, y, z) then
+					local under = y * CELL - HALF - toHead - 0.05
+					if fits(x, z, under) then
+						offer(Vector3.new(pos.X, under, pos.Z), pos.Y - under + 0.25)
+					end
+					break
+				end
+			end
+		end
+		for up = 1, 2 do
+			local onto = (feet + up - 1) * CELL + HALF + stand
+			if filled(x, feet + up - 1, z) and fits(x, z, onto) then
+				offer(Vector3.new(pos.X, onto, pos.Z), onto - pos.Y + 2)
+				break
+			end
+		end
+		if not best then
+			for up = 1, 4 do
+				if fits(x, z, pos.Y + up * CELL) then
+					return pos + Vector3.new(0, up * CELL, 0)
+				end
+			end
+		end
+		return best
+	end
+
+	-- A free column beside a tower that is about to stop a fast rise.
+	local besideTower = function(pos, rise, reachX, reachZ)
+		local from, to = index(pos.Y + toHead), index(pos.Y + toHead + rise * LOOK_AHEAD + 1)
+		local blocked
+		for x = index(pos.X - reachX * ROOT), index(pos.X + reachX * ROOT) do
+			for z = index(pos.Z - reachZ * ROOT), index(pos.Z + reachZ * ROOT) do
+				for y = from, to do
+					if filled(x, y, z) then blocked = y break end
+				end
+			end
+		end
+		if not blocked then return end
+
+		for _, side in SIDES do
+			local x, z = index(pos.X) + side.X, index(pos.Z) + side.Z
+			local free = true
+			for y = index(pos.Y - toFeet), blocked + 2 do
+				if filled(x, y, z) then free = false break end
+			end
+			if free then
+				return inColumn(pos, x, z)
+			end
+		end
+	end
+
+	-- Above 240 fps some frames have no physics step. One that left you and your speed as they were needs no second look.
+	local LOOK_AGAIN = 1 / 80
+	local lookedAt, lookedFrom, lookedSpeed = 0, nil, nil
+
+	local beforeSending = function()
+		if not entitylib.isAlive then return end
+		local root = entitylib.character.RootPart
+		if not root or not isnetworkowner(root) then return end
+		local pos, velocity = root.Position, root.AssemblyLinearVelocity
+		local now = os.clock()
+		if pos == lookedFrom and velocity == lookedSpeed and now >= lookedAt and now - lookedAt < LOOK_AGAIN then return end
+		lookedAt, lookedFrom, lookedSpeed = now, pos, velocity
+		local reachX, reachZ = reach(root)
+		local x, z, own = index(pos.X), index(pos.Z), index(pos.Y)
+
+		local ceiling = math.huge
+		local top = pos.Y + root.Size.Y / 2 + SPARE
+		local last = index(top + math.max(velocity.Y, 0) * SENT_AHEAD)
+		if last > own then
+			for overX = index(pos.X - reachX * ROOT), index(pos.X + reachX * ROOT) do
+				for overZ = index(pos.Z - reachZ * ROOT), index(pos.Z + reachZ * ROOT) do
+					if not filled(overX, own, overZ) then
+						for y = own + 1, last do
+							local block = getPlacedBlock(Vector3.new(overX, y, overZ) * CELL)
+							if block and block:IsA('BasePart') and block.CanCollide then
+								ceiling = math.min(ceiling, y * CELL - HALF)
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+
+		local speedX, speedY, speedZ = velocity.X, velocity.Y, velocity.Z
+		local room = ceiling - top
+		if room > -BLOCK_IN then
+			if room < 0 then
+				root.CFrame += Vector3.new(0, room, 0)
+				lookedFrom = nil
+			end
+			speedY = math.min(speedY, math.max(room, 0) / SENT_AHEAD)
+		end
+		if not walled(x, z, pos.Y) then
+			local side = math.sign(speedX)
+			local most = math.max(HALF - (pos.X - x * CELL) * side - reachX, 0) / SENT_AHEAD
+			if math.abs(speedX) > most and walled(x + side, z, pos.Y) then
+				speedX = most * side
+			end
+			side = math.sign(speedZ)
+			most = math.max(HALF - (pos.Z - z * CELL) * side - reachZ, 0) / SENT_AHEAD
+			if math.abs(speedZ) > most and walled(x, z + side, pos.Y) then
+				speedZ = most * side
+			end
+		end
+		if speedX ~= velocity.X or speedY ~= velocity.Y or speedZ ~= velocity.Z then
+			root.AssemblyLinearVelocity = Vector3.new(speedX, speedY, speedZ)
+			lookedFrom = nil
+		end
+	end
+
+	local step = function(dt)
+		shift = nil
+		if not entitylib.isAlive then
+			expected, sentFrom = nil, nil
+			return
+		end
+		local root, humanoid = entitylib.character.RootPart, entitylib.character.Humanoid
+		if not (root and humanoid) or not isnetworkowner(root) then
+			expected, sentFrom = nil, nil
+			return
+		end
+
+		measure(root, humanoid)
+		local pos, velocity = root.Position, root.AssemblyLinearVelocity
+		local now, direction = os.clock(), humanoid.MoveDirection
+		if expected and (pos - expected).Magnitude > 3 + velocity.Magnitude * dt * 2 then
+			nextHop = math.max(nextHop, now + AFTER_PULL)
+		end
+		expected = pos
+		spiderRise = climbing(pos, direction) or spiderRise and velocity.Y > FAST_RISE
+		sentAgo += dt
+		if sentAgo >= SEND_EVERY then
+			sentAgo = math.min(sentAgo - SEND_EVERY, SEND_EVERY)
+			sent = sentFrom and (pos - sentFrom).Magnitude > MOVED and sent + 1 or 0
+			sentFrom = pos
+		end
+
+		local x, z = index(pos.X), index(pos.Z)
+		local reachX, reachZ = reach(root)
+		local spot, slowed
+		if walled(x, z, pos.Y) then
+			spot = wayOut(humanoid, pos, x, z)
+		else
+			local through = phasing()
+			local over = through and now >= nextHop and hop(pos, direction, x, z, reachX, reachZ)
+			if over and sent >= SENT then
+				nextHop, retreat = now + HOP_EVERY, 0
+				spot = keepOut(over, velocity, index(over.X), index(over.Z), reachX, reachZ, true, Vector3.zero) or over
+			else
+				if over then
+					local back = BACK_OFF * dt
+					if backwards and retreat + back > BACK_MOST or not backwards and retreat < back then
+						backwards = not backwards
+					end
+					retreat = math.clamp(retreat + (backwards and back or -back), 0, BACK_MOST)
+				else
+					retreat, backwards = 0, true
+				end
+				local pace = math.max(humanoid.WalkSpeed, Vector3.new(velocity.X, 0, velocity.Z).Magnitude)
+				local walking = direction * pace * dt * LONGER
+				spot, slowed = keepOut(pos, velocity, x, z, reachX, reachZ, through, walking)
+				if not spot and goAround.enabled and velocity.Y > FAST_RISE and not spiderRise then
+					spot = besideTower(pos, velocity.Y, reachX, reachZ)
+				end
+			end
+		end
+		if not spot then return end
+
+		local move = spot - pos
+		if move.Magnitude > 0.001 then
+			root.CFrame += move
+		end
+		if slowed then
+			velocity = slowed
+		elseif move.Magnitude > 0.01 then
+			local back = velocity:Dot(move.Unit)
+			if back < 0 then
+				velocity -= move.Unit * back
+			end
+			if move.Y > 0 then
+				velocity = Vector3.new(velocity.X, 0, velocity.Z)
+			end
+		end
+		root.AssemblyLinearVelocity = velocity
+		expected = spot
+	end
+
+	antiSuffocate = slinky.categories.Utility:module('AntiSuffocate', {
+		tab = 'Move',
+		toggled = function(callback)
+			if callback then
+				nextHop, retreat, expected, sentFrom, spiderRise = 0, 0, nil, nil, false
+				antiSuffocate:clean(runService.PreSimulation:Connect(step))
+				antiSuffocate:clean(runService.Heartbeat:Connect(beforeSending))
+			end
+		end,
+		about = 'Moves you out of blocks before you suffocate.\nWith Phase on, walls more than 2 blocks thick stop you.'
+	})
+	goAround = antiSuffocate:toggle('Go Around', {
+		default = true,
+		about = 'Slides you around a tower above you when you fly up fast.'
+	})
+end)
+
+--[[ Nuker
+Breaks beds and the other blocks its lists choose around you, tried in the order of the Break
+toggles (bed, Winter Crown, Custom list, tesla, beehive, crops, lucky block, ore), and never anything
+in your own bed's zone. The Winter Crown's cage is ordinary blocks (winter_crown_ice, tagged
+WINTER_CROWN_CAGE_BLOCK) that the game lets anyone hit; the cage's health is kept on its anchor.
+
+The zone is a box round every cell of your bed: four cells out each way across, corners included,
+four up and one down, so the defence round it and the floor under it stay. Your bed is one isOwnBed
+claims or one whose TeamId is your Team; the last bed found stays known, and until your Team is
+known every bed counts as yours. It is worked out every 2 s (0.25 s while no bed has loaded), since
+asking the game cell by cell is the costly part. An iron ore in the zone is let through unless it
+touches the bed: no player can place one. Without bedwars.breakBlockAllowHit (an older
+6872274481.lua, cached apart from this file) breakBlock cannot ask mayStrike before each hit, and
+its dig spot, eye-line walk or pin can move a hit up to 30 studs, so nothing is broken while you
+stand within 11 cells of the zone. Whether a bed is yours is settled by isOwnBed's footprint test,
+not by the per-cell isBlockBreakable, which reads a bed half carrying a hive as breakable.
+
+Break mode ranks the blocks of a list: Health by fewest hits with the tool in hand, Distance by
+distance across the ground from a stud under the root, height left out so the floor under you does
+not beat the wall in front; a bounded hits term only breaks ties. A tie goes to the block broken
+last pass, so equal blocks are not both chipped. Closest break ranks by the angle off the crosshair
+instead, the block it rests on first, and the current block keeps the pick until another is 3
+degrees nearer. Its ray, cast from the camera, is lengthened by the camera's distance from the root.
+A block that gave nothing to hit sits out 0.5 s. Limit to Items is skipped while AutoTool is on,
+because only breakBlock's swap would put a tool in hand.
+
+Mode took the Block Check toggle's place: a saved block_check loads as Legit when it was on and
+Blatant when off. Legit hands breakBlock its blockcheck, so the first block on the cheapest line
+from your eyes to the target is what gets hit: the block in your way, the one under you when you
+stand on top, the target itself as soon as any of it is in view. Blatant leaves the dig spot to
+calculatePath, which takes any air beside the target for a way in, a pocket inside the cover
+included, so a bed with a gap is hit through its cover. Closest break only picks which listed block
+is next; it used to switch the eye-line check off as well, and a player blocked in on a defense then
+broke the bed, or a block at its side, with the block under them untouched. Saves still write
+block_check, to match Mode: a profile keeps keys it does not know and leaves a Mode at its first
+choice out of the file, so one holding block_check = false came back as Blatant after Legit was
+picked, and a build from before the change reads the same choice. The pin breakBlock keeps on the
+block being dug, and the last block picked, are dropped when Nuker is switched on: left from an
+earlier run, the pin sent the first hits from a new spot at the old block.
+
+Legit digs for a bed only. For any other target breakBlock is handed strikeTarget, which turns down
+every block but the target itself, so an ore, a lucky block or a listed block is hit once it can be
+struck from where you stand and nothing in its way is broken for it; breakBlock is then also told
+firstOnly, which ends each eye line at its first block, as nothing past it is struck. It used to dig
+for all of them: a player caged beside a bed had the cage opened for an ore as soon as the bed was
+gone. Aim Mode, shown in Legit only, picks where its lines start (breakBlock's aim): Head, Torso or
+both; with neither on the head is used. aim.bodies keeps Legit from mining through players, Hephaestus
+mechs, mobs and TNT, which stop the game's own mouse as well, unless Piercing has it pass through them;
+it is off for a bed AutoWin borrows Nuker for.
+
+AutoWin borrows Nuker through store.AutoWinNukerBridge: Acquire turns it on and points it at one
+bed, broken by health at 30 studs; Release puts it back as it was. While AutoWin is on Nuker never
+swaps the held item: the pickaxe only does more to stone, and with no axe the swap took it out for
+beds (wood) and wool, where it hits no harder than the sword it put away. The custom
+healthbar keeps its own state and never touches the game's BlockBreaker, whose maid holds your own
+break inputs and the mobile break button; its box is tinted with the GUI accent and follows it
+while it shows. Tag names come from ItemMeta collectionServiceTags ('tesla-trap'). Lucky blocks are
+found by name instead: only some kinds carry the LuckyBlock tag (food, purple, huge, glitched,
+forge, halloween, new years and magical hero lucky blocks do not), so a placed block counts when
+its ItemMeta block has a luckyBlock entry, the tag only when ItemMeta is missing. The Lucky Block
+Trap and the growing Halloween block have none and are left alone. A teammate's crop, a laid egg
+included, is left alone as well: the game lets only its planter and the other teams break it and
+turns every other hit down. The ore and lucky block lists
+take parts only: a Model carrying a tag has no Position and would throw in canBreak, ending the
+loop while Nuker still shows as on. The highlight and bar hide while the menu is open; that sync is
+deferred because the Visible handler runs inside the menu's own write. ]]
+run(function()
+	local HORIZONTAL = {Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis}
+
+	-- The grid cells a tagged bed part occupies, read out of the block store rather
+	-- than inferred from the part's Size. scanSide in BedPlates establishes that the
+	-- store returns the bed part itself when you query the cell next to it (`block ==
+	-- self` is its stop condition), so probing the four horizontal neighbours finds
+	-- the far half whether the bed is one part registered across two cells or two
+	-- separately tagged parts. Deriving it from Size instead assumed the part's
+	-- bounding box matched its cell footprint, which is what left one half unclaimed.
+	local getBedFootprint = function(part)
+		local blockStore = bedwars.BlockController:getStore()
+		local origin = bedwars.BlockController:getBlockPosition(part.Position)
+		local cells = {origin}
+
+		for _, dir in HORIZONTAL do
+			local cell = origin + dir
+			local blockAt = blockStore:getBlockAt(cell)
+			if blockAt and (blockAt == part or collectionService:HasTag(blockAt, 'bed')) then
+				table.insert(cells, cell)
+			end
+		end
+		return cells
+	end
+
+	-- Ownership by attribute first. The isBlockBreakable test (as used by AutoRagnar
+	-- and Breaker) is the fallback and is run over the whole footprint rather than one
+	-- cell: once a half carries a hive that cell reads as breakable, so testing a
+	-- single point makes the whole bed look like an enemy's. Any one unbreakable cell
+	-- is enough to call the bed ours.
+	local isOwnBed = function(v)
+		if v:GetAttribute('Team'..(lplr:GetAttribute('Team') or -1)..'NoBreak') ~= nil then
+			return true
+		end
+
+		for _, cell in getBedFootprint(v) do
+			local suc, breakable = pcall(function()
+				return bedwars.BlockController:isBlockBreakable({blockPosition = cell}, lplr)
+			end)
+			if suc and not breakable then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Every grid cell of your own bed, deduped so overlapping footprints from two
+	-- tagged halves don't fire the remote at the same cell twice.
+	local getOwnBedCells = function()
+		local cells, seen = {}, {}
+		for _, v in collectionService:GetTagged('bed') do
+			if isOwnBed(v) then
+				for _, cell in getBedFootprint(v) do
+					local key = tostring(cell)
+					if not seen[key] then
+						seen[key] = true
+						table.insert(cells, cell)
+					end
+				end
+			end
+		end
+		return cells
+	end
+
+	local breaker
+	local mode
+	local range
+	local breakSpeed
+	local updateRate
+	local customList
+	local bed
+	local winterCrown
+	local luckyBlock
+	local ironOre
+	local teslaTrap
+	local beehive
+	local cropsToggle
+	local effect
+	local customHealth = {}
+	local animation
+	local selfBreak
+	local limitItem
+	local hitMode
+	local aimMode
+	local aimFrom = {head = true, torso = true}
+	local autoTool
+	local closestBreak
+	local highlightOverride
+	local highlightColor
+	local customlist = {}
+	local marker = {}
+
+	marker.color = function()
+		local option = highlightOverride and highlightOverride.enabled and highlightColor or slinky.accent
+		return Color3.fromHSV(option.hue, option.sat, option.value)
+	end
+
+	marker.resolve = function(block)
+		local node = block
+		while node and node ~= workspace do
+			if collectionService:HasTag(node, 'bed') then
+				return node
+			end
+			node = node.Parent
+		end
+		return block
+	end
+
+	marker.show = function(position)
+		local highlight = marker.Highlight
+		if not highlight then return end
+		local block = position and getPlacedBlock(position)
+		local adornee = block and marker.resolve(block) or nil
+		if highlight.Adornee ~= adornee then
+			highlight.Adornee = adornee
+		end
+		marker.recolor()
+	end
+
+	marker.recolor = function()
+		local highlight = marker.Highlight
+		if not highlight then return end
+		local color = marker.color()
+		if highlight.FillColor ~= color then
+			highlight.FillColor = color
+			highlight.OutlineColor = color
+		end
+	end
+
+	local ownBed = {cells = {}, stamp = 0}
+	local GUARD_ACROSS, GUARD_BELOW, GUARD_ABOVE = 4, 1, 4
+
+	local inBedZone = function(cell, bedCells, margin)
+		margin = margin or 0
+		for _, bedCell in bedCells do
+			local offset = cell - bedCell
+			if math.abs(offset.X) <= GUARD_ACROSS + margin and math.abs(offset.Z) <= GUARD_ACROSS + margin
+				and offset.Y >= -GUARD_BELOW - margin and offset.Y <= GUARD_ABOVE + margin then
+				return true
+			end
+		end
+		return false
+	end
+
+	local ownBedCells = function()
+		if os.clock() < ownBed.stamp then return ownBed.cells end
+		ownBed.stamp = os.clock() + 2
+		local team = lplr:GetAttribute('Team')
+		team = (team ~= nil and team ~= '') and tostring(team) or nil
+		local own, every = getOwnBedCells(), {}
+		for _, bed in collectionService:GetTagged('bed') do
+			if not bed:IsA('BasePart') then continue end
+			local owner = team and bed:GetAttribute('TeamId')
+			for _, cell in getBedFootprint(bed) do
+				table.insert(every, cell)
+				if owner ~= nil and tostring(owner) == team then table.insert(own, cell) end
+			end
+		end
+		if team ~= nil and #own > 0 then ownBed.known = own end
+		ownBed.cells = ownBed.known or (team == nil and every) or own
+		if #ownBed.cells == 0 then ownBed.stamp = os.clock() + 0.25 end
+		return ownBed.cells
+	end
+
+	local isOwnBedZone = function(cell, block, margin)
+		local bedCells = ownBedCells()
+		if not inBedZone(cell, bedCells, margin) then return false end
+		if block and (block.Name == 'iron_ore_mesh_block' or collectionService:HasTag(block, 'iron_ore_mesh_block')) then
+			for _, bedCell in bedCells do
+				local offset = cell - bedCell
+				if math.abs(offset.X) + math.abs(offset.Y) + math.abs(offset.Z) <= 1 then return true end
+			end
+			return false
+		end
+		return true
+	end
+
+	local healthbar = {cleanups = {}}
+	healthbar.colour = function(percent)
+		local theme = slinky.libraries.theme
+		if percent > 0.5 then
+			return theme.Green
+		elseif percent >= 0.2 then
+			return theme.Yellow
+		end
+		return theme.Red
+	end
+	local cleanHealthbar = function()
+		local cleanups = healthbar.cleanups
+		healthbar.cleanups = {}
+		for _, cleanup in cleanups do
+			pcall(cleanup)
+		end
+	end
+
+	local ORE_KINDS = {
+		{Attribute = 'EmeraldCount', Name = 'Emerald Ore', Color = Color3.fromRGB(1, 255, 158)},
+		{Attribute = 'DiamondCount', Name = 'Diamond Ore', Color = Color3.fromRGB(105, 237, 250)},
+		{Attribute = 'IronCount', Name = 'Iron Ore', Color = Color3.fromRGB(163, 162, 165)}
+	}
+
+	local oreName = function(block)
+		if not (block.Name == 'iron_ore_mesh_block' or collectionService:HasTag(block, 'iron_ore_mesh_block')) then
+			return nil
+		end
+
+		local carriesCounts = false
+		for _, kind in ORE_KINDS do
+			local count = tonumber(block:GetAttribute(kind.Attribute))
+			if count then
+				carriesCounts = true
+				if count > 0 then return kind.Name end
+			end
+		end
+		if carriesCounts then return nil end
+
+		local best
+		for _, part in block:GetDescendants() do
+			if part.Name == 'Nugget' and part:IsA('BasePart') then
+				local colour = part.Color
+				for index, kind in ORE_KINDS do
+					local want = kind.Color
+					if (not best or index < best) and math.abs(colour.R - want.R) < 0.02
+						and math.abs(colour.G - want.G) < 0.02 and math.abs(colour.B - want.B) < 0.02 then
+						best = index
+					end
+				end
+			end
+		end
+		return best and ORE_KINDS[best].Name or nil
+	end
+
+	local customHealthbar = function(self, blockRef, health, maxHealth, changeHealth, block)
+		xpcall(function()
+			maxHealth = (maxHealth and maxHealth > 0) and maxHealth or (block:GetAttribute('MaxHealth') or block:GetAttribute('Health') or health or 1)
+			if block:GetAttribute('NoHealthbar') then return end
+			if not healthbar.part or not healthbar.blockRef or healthbar.blockRef.blockPosition ~= blockRef.blockPosition then
+				cleanHealthbar()
+				healthbar.blockRef = blockRef
+				healthbar.progress = bedwars.Roact.createRef()
+				local create = bedwars.Roact.createElement
+				local percent = math.clamp(health / maxHealth, 0, 1)
+				local cleanCheck = true
+				local part = Instance.new('Part')
+				part.Size = Vector3.one
+				part.CFrame = CFrame.new(bedwars.BlockController:getWorldPosition(blockRef.blockPosition))
+				part.Transparency = 1
+				part.Anchored = true
+				part.CanCollide = false
+				part.Parent = workspace
+				healthbar.part = part
+				bedwars.QueryUtil:setQueryIgnored(part, true)
+
+				local blockMeta = bedwars.ItemMeta[block.Name]
+				local blockName = oreName(block) or blockMeta and blockMeta.displayName or block.Name
+				healthbar.title = bedwars.Roact.createRef()
+				healthbar.percent = bedwars.Roact.createRef()
+				local cardRef, borderRef = bedwars.Roact.createRef(), bedwars.Roact.createRef()
+				local accent = guiAccent.now()
+
+				local mounted = bedwars.Roact.mount(create('BillboardGui', {
+					Size = UDim2.fromOffset(172, 48),
+					StudsOffset = Vector3.new(0, 2.5, 0),
+					Adornee = part,
+					MaxDistance = 40,
+					AlwaysOnTop = true,
+					Enabled = not clickGuiOpen()
+				}, {
+					create('Frame', {
+						[bedwars.Roact.Ref] = cardRef,
+						Size = UDim2.fromOffset(170, 46),
+						Position = UDim2.fromOffset(1, 1),
+						BackgroundColor3 = Color3.fromRGB(10, 10, 10):Lerp(accent, 0.1),
+						BackgroundTransparency = 0.3,
+						BorderSizePixel = 0
+					}, {
+						create('UICorner', {CornerRadius = UDim.new(0, 8)}),
+						create('UIStroke', {
+							[bedwars.Roact.Ref] = borderRef,
+							ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+							Color = accent,
+							Thickness = 1,
+							Transparency = 0.55
+						}),
+						create('TextLabel', {
+							[bedwars.Roact.Ref] = healthbar.title,
+							Size = UDim2.new(1, -72, 0, 16),
+							Position = UDim2.fromOffset(12, 8),
+							BackgroundTransparency = 1,
+							Text = blockName,
+							TextSize = 13,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							TextColor3 = Color3.fromRGB(230, 230, 230),
+							FontFace = slinky.libraries.fonts.face('SemiBold')
+						}),
+						create('TextLabel', {
+							[bedwars.Roact.Ref] = healthbar.percent,
+							AnchorPoint = Vector2.new(1, 0),
+							Size = UDim2.fromOffset(44, 16),
+							Position = UDim2.new(1, -12, 0, 8),
+							BackgroundTransparency = 1,
+							Text = math.floor(percent * 100 + 0.5)..'%',
+							TextSize = 12,
+							TextXAlignment = Enum.TextXAlignment.Right,
+							TextColor3 = Color3.fromRGB(163, 161, 157),
+							FontFace = slinky.libraries.fonts.face('Medium')
+						}),
+						create('Frame', {
+							Size = UDim2.new(1, -24, 0, 6),
+							Position = UDim2.fromOffset(12, 30),
+							BackgroundColor3 = Color3.fromRGB(64, 64, 64),
+							BackgroundTransparency = 0.2,
+							BorderSizePixel = 0
+						}, {
+							create('UICorner', {CornerRadius = UDim.new(1, 0)}),
+							create('Frame', {
+								[bedwars.Roact.Ref] = healthbar.progress,
+								Size = UDim2.fromScale(percent, 1),
+								BackgroundColor3 = healthbar.colour(percent),
+								BorderSizePixel = 0
+							}, {create('UICorner', {CornerRadius = UDim.new(1, 0)})})
+						})
+					})
+				}), part)
+				local titleLabel, percentLabel = healthbar.title:getValue(), healthbar.percent:getValue()
+				if titleLabel then slinky.libraries.fonts.track(titleLabel, 'SemiBold') end
+				if percentLabel then slinky.libraries.fonts.track(percentLabel, 'Medium') end
+				local card, border = cardRef:getValue(), borderRef:getValue()
+				local stopTint = guiAccent.follow(function(newAccent)
+					if card then card.BackgroundColor3 = Color3.fromRGB(10, 10, 10):Lerp(newAccent, 0.1) end
+					if border then border.Color = newAccent end
+				end)
+
+				table.insert(healthbar.cleanups, function()
+					stopTint()
+					cleanCheck = false
+					healthbar.blockRef = nil
+					bedwars.Roact.unmount(mounted)
+					if healthbar.part then
+						healthbar.part:Destroy()
+					end
+					healthbar.part = nil
+				end)
+
+				bedwars.RuntimeLib.Promise.delay(5):andThen(function()
+					if cleanCheck then
+						cleanHealthbar()
+					end
+				end)
+			end
+
+			local newpercent = math.clamp((health - changeHealth) / maxHealth, 0, 1)
+			local bar = healthbar.progress and healthbar.progress:getValue()
+			if bar then
+				tweenService:Create(bar, TweenInfo.new(0.3), {
+					Size = UDim2.fromScale(newpercent, 1),
+					BackgroundColor3 = healthbar.colour(newpercent)
+				}):Play()
+			end
+			local shown = healthbar.percent and healthbar.percent:getValue()
+			if shown then
+				shown.Text = math.floor(newpercent * 100 + 0.5)..'%'
+			end
+			local title = healthbar.title and healthbar.title:getValue()
+			local ore = title and oreName(block)
+			if ore and title.Text ~= ore then
+				title.Text = ore
+			end
+
+			if newpercent <= 0 then
+				cleanHealthbar()
+			end
+		end, blankFunction)
+	end
+
+	local blockHits = function(block)
+		if bedwars.getBlockHits then
+			local suc, hits = pcall(bedwars.getBlockHits, block, block.Position)
+			if suc and hits then return hits end
+		end
+		return block:GetAttribute('Health') or block:GetAttribute('MaxHealth') or math.huge
+	end
+
+	local blockDistance = function(block, localPosition)
+		local origin = localPosition - Vector3.new(0, 1, 0)
+		local position = block.Position
+		local hits = blockHits(block)
+		local tiebreak = hits < math.huge and math.min(hits * 0.01, 0.5) or 0.5
+		return (origin - Vector3.new(position.X, origin.Y, position.Z)).Magnitude + tiebreak
+	end
+
+	local cropMeta
+	local cropCache = {}
+	local isCrop = function(name)
+		if type(name) ~= 'string' then return false end
+		local cached = cropCache[name]
+		if cached ~= nil then return cached end
+		if cropMeta == nil then
+			local ok, res = pcall(function()
+				return require(replicatedStorage.TS.crop['crop-meta'])
+			end)
+			cropMeta = ok and res or false
+		end
+		local result
+		if cropMeta and cropMeta.getCropConfig then
+			local ok, config = pcall(cropMeta.getCropConfig, name)
+			result = ok and config ~= nil
+		else
+			result = name == 'pumpkin' or name == 'carrot' or name == 'melon'
+		end
+		cropCache[name] = result
+		return result
+	end
+
+	local isTeammatesCrop = function(block)
+		if not isCrop(block.Name) then return false end
+		local userId = block:GetAttribute('PlacedByUserId') or 0
+		if userId == 0 or userId == lplr.UserId then return false end
+		local placer = playersService:GetPlayerByUserId(userId)
+		local team = lplr:GetAttribute('Team')
+		return placer ~= nil and team ~= nil and placer:GetAttribute('Team') == team
+	end
+
+	local luckyCache = {}
+	local isLuckyBlock = function(block)
+		local items = bedwars.ItemMeta
+		if type(items) ~= 'table' then
+			return collectionService:HasTag(block, 'LuckyBlock')
+		end
+		local name = block.Name
+		local cached = luckyCache[name]
+		if cached == nil then
+			local meta = items[name]
+			local blockMeta = type(meta) == 'table' and meta.block
+			cached = type(blockMeta) == 'table' and blockMeta.luckyBlock ~= nil
+			luckyCache[name] = cached
+		end
+		return cached
+	end
+
+	local canBreak = function(v, localPosition, rangeOverride, autoToolOverride)
+		if (v.Position - localPosition).Magnitude >= (rangeOverride or range.value) then return false end
+		if collectionService:HasTag(v, 'bed') and isOwnBed(v) then return false end
+		if not bedwars.BlockController:isBlockBreakable({blockPosition = v.Position / 3}, lplr) then return false end
+		if isOwnBedZone(bedwars.BlockController:getBlockPosition(v.Position), v) then return false end
+		if not selfBreak.enabled and v:GetAttribute('PlacedByUserId') == lplr.UserId then return false end
+		if isTeammatesCrop(v) then return false end
+		if (v:GetAttribute('BedShieldEndTime') or 0) > workspace:GetServerTimeNow() then return false end
+
+		if limitItem.enabled and not (autoTool.enabled or autoToolOverride) then
+			local held = (store.selectedHand and store.selectedHand()) or store.hand
+			local handTool = held and held.tool
+			local handMeta = handTool and bedwars.ItemMeta[handTool.Name]
+			if not (handMeta and handMeta.breakBlock) then return false end
+		end
+
+		return true
+	end
+
+	local crosshairParams = RaycastParams.new()
+	crosshairParams.FilterType = Enum.RaycastFilterType.Include
+	local crosshairMap
+
+	local aim = {}
+
+	local takeAim = function()
+		aim.origin, aim.direction, aim.block = nil, nil, nil
+		local camera = gameCamera
+		if not camera then return end
+		local viewport = camera.ViewportSize
+		local ray = camera:ViewportPointToRay(viewport.X / 2, viewport.Y / 2)
+		aim.origin, aim.direction = ray.Origin, ray.Direction.Unit
+		local map = workspace:FindFirstChild('Map')
+		if not map then return end
+		if map ~= crosshairMap then
+			crosshairMap = map
+			crosshairParams.FilterDescendantsInstances = {map}
+		end
+		local root = entitylib.isAlive and entitylib.character.RootPart
+		local reach = range.value + (root and (ray.Origin - root.Position).Magnitude or 0)
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * reach, crosshairParams)
+		aim.block = hit and (getPlacedBlock(hit.Position - hit.Normal * 0.05)) or nil
+	end
+
+	local lastBlock
+
+	local pin = {}
+
+	local skipUntil = setmetatable({}, {__mode = 'k'})
+
+	local aimScore = function(block)
+		if block == aim.block then return -1 end
+		local offset = block.Position - aim.origin
+		local distance = offset.Magnitude
+		if distance < 0.001 then return 0 end
+		local angle = math.deg(math.acos(math.clamp(offset:Dot(aim.direction) / distance, -1, 1)))
+		if block == lastBlock then
+			angle = math.max(angle - 3, 0)
+		end
+		return angle
+	end
+
+	local mayStrike = function(block, cell)
+		return not isOwnBedZone(cell, block)
+	end
+
+	local soleTarget
+
+	local strikeTarget = function(block, cell)
+		return block == soleTarget and not isOwnBedZone(cell, block)
+	end
+
+	local attemptBreak = function(tab, localPosition, forcedBlock, autoWinBed)
+		if not tab and not forcedBlock then return end
+		if store.cannonBreaker.busy() then return false end
+		if not bedwars.breakBlockAllowHit
+			and isOwnBedZone(bedwars.BlockController:getBlockPosition(localPosition), nil, 11) then
+			return false
+		end
+
+		local bydistance = mode.value == 'Distance'
+		local closest = not forcedBlock and closestBreak.enabled
+		local aimed = closest and aim.origin ~= nil
+		for _ = 1, 3 do
+			local now = os.clock()
+			local block, blockscore
+			if forcedBlock then
+				if canBreak(forcedBlock, localPosition, autoWinBed and 30 or nil, autoWinBed) then
+					block = forcedBlock
+				end
+			else
+				for _, v in tab do
+					if (skipUntil[v] or 0) > now then continue end
+					if not canBreak(v, localPosition) then continue end
+
+					local score
+					if aimed then
+						score = aimScore(v)
+					else
+						score = bydistance and blockDistance(v, localPosition) or blockHits(v)
+					end
+					if not blockscore or score < blockscore or (score == blockscore and v == lastBlock) then
+						block, blockscore = v, score
+					end
+				end
+			end
+
+			if not block then return false end
+			lastBlock = block
+
+			local strike = mayStrike
+			if hitMode.value == 'Legit' and not collectionService:HasTag(block, 'bed') then
+				soleTarget, strike = block, strikeTarget
+			end
+
+			local autoWin = slinky.modules.AutoWin
+			local swapTool = autoWinBed or autoTool.enabled
+			if bedwars.breakBlockKeepsHand and (autoWinBed or autoWin and autoWin.enabled) then
+				swapTool = 'keep'
+			end
+			aimFrom.bodies = not autoWinBed
+			local target, path, endpos, hit = bedwars.breakBlock(
+				block, effect.enabled, animation.enabled,
+				customHealth.enabled and customHealthbar or nil,
+				hitMode.value == 'Legit',
+				autoWinBed and 'Health' or mode.value,
+				swapTool, pin, strike, aimFrom, strike == strikeTarget)
+			soleTarget = nil
+
+			if hit or not bedwars.breakBlockReportsHit then
+				marker.show(target)
+
+				task.wait(breakSpeed.value)
+
+				return true
+			end
+
+			if forcedBlock then return false end
+			skipUntil[block] = now + 0.5
+		end
+
+		return false
+	end
+
+	local nukerLease
+	local nukerRunSerial = 0
+	breaker = slinky.categories.Minigames:module('Nuker', {
+		info = function()
+			return range and tostring(range.value) or nil
+		end,
+		tab = 'Block',
+		toggled = function(callback)
+			if callback ~= breaker.enabled then return end
+			nukerRunSerial += 1
+			local runSerial = nukerRunSerial
+			if callback then
+				pin.block, pin.cell, pin.part = nil, nil, nil
+				lastBlock = nil
+				if marker.Highlight then
+					pcall(function() marker.Highlight:Destroy() end)
+					marker.Highlight = nil
+				end
+				local highlight = Instance.new('Highlight')
+				highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				highlight.FillTransparency = 0.65
+				highlight.OutlineTransparency = 0
+				highlight.FillColor = marker.color()
+				highlight.OutlineColor = highlight.FillColor
+				highlight.Parent = gameCamera
+				marker.Highlight = highlight
+				breaker:clean(highlight)
+				breaker:clean(cleanHealthbar)
+
+				if slinky.threadFix then setthreadidentity(8) end
+				local scaledGui = slinky.gui:FindFirstChild('ScaledGui')
+				local clickGui = scaledGui and scaledGui:FindFirstChild('ClickGui')
+				if clickGui then
+					local function syncVisuals()
+						if slinky.threadFix then setthreadidentity(8) end
+						local show = not clickGui.Visible
+						highlight.Enabled = show
+						local bar = healthbar.part and healthbar.part:FindFirstChildWhichIsA('BillboardGui')
+						if bar then bar.Enabled = show end
+					end
+					syncVisuals()
+					local visualsQueued = false
+					breaker:clean(clickGui:GetPropertyChangedSignal('Visible'):Connect(function()
+						if visualsQueued then return end
+						visualsQueued = true
+						task.defer(function()
+							visualsQueued = false
+							if breaker.enabled and runSerial == nukerRunSerial then
+								syncVisuals()
+							end
+						end)
+					end))
+				end
+
+				local beds       = collection('bed',        breaker)
+				local ironores   = collection('iron_ore_mesh_block',   breaker, function(objs, obj)
+					if obj:IsA('BasePart') then table.insert(objs, obj) end
+				end)
+				local crownIce   = collection('WINTER_CROWN_CAGE_BLOCK', breaker, function(objs, obj)
+					if obj:IsA('BasePart') then table.insert(objs, obj) end
+				end)
+				local teslatraps = collection('tesla-trap', breaker)
+				local beehives   = collection('beehive',    breaker)
+				local crops = {}
+				local custom = {}
+				local luckyblock = {}
+				customlist = custom
+				collection('block', breaker, function(_, obj)
+					local name = obj.Name
+					if isCrop(name) then
+						table.insert(crops, obj)
+					end
+					if table.find(customList.active, name) then
+						table.insert(custom, obj)
+					end
+					if obj:IsA('BasePart') and isLuckyBlock(obj) then
+						table.insert(luckyblock, obj)
+					end
+				end, function(_, obj)
+					local index = table.find(crops, obj)
+					if index then
+						table.remove(crops, index)
+					end
+					index = table.find(custom, obj)
+					if index then
+						table.remove(custom, index)
+					end
+					index = table.find(luckyblock, obj)
+					if index then
+						table.remove(luckyblock, index)
+					end
+				end)
+				breaker:clean(function()
+					table.clear(crops)
+					table.clear(custom)
+					table.clear(luckyblock)
+				end)
+
+				repeat
+					task.wait(1 / updateRate.value)
+					if not breaker.enabled or runSerial ~= nukerRunSerial then break end
+					if entitylib.isAlive then
+						local localPosition = entitylib.character.RootPart.Position
+
+						if nukerLease then
+							local bed = nukerLease.Bed
+							if bed and bed.Parent and attemptBreak(nil, localPosition, bed, true) then continue end
+							marker.show(nil)
+							continue
+						end
+
+						if closestBreak.enabled then
+							takeAim()
+						end
+						if attemptBreak(bed.enabled and beds,              localPosition) then continue end
+						if attemptBreak(winterCrown.enabled and crownIce,  localPosition) then continue end
+						if attemptBreak(customlist,                         localPosition) then continue end
+						if attemptBreak(teslaTrap.enabled and teslatraps,  localPosition) then continue end
+						if attemptBreak(beehive.enabled and beehives,      localPosition) then continue end
+						if attemptBreak(cropsToggle.enabled and crops,            localPosition) then continue end
+						if attemptBreak(luckyBlock.enabled and luckyblock, localPosition) then continue end
+						if attemptBreak(ironOre.enabled and ironores,      localPosition) then continue end
+
+						marker.show(nil)
+					end
+				until not breaker.enabled or runSerial ~= nukerRunSerial
+			else
+				if marker.Highlight then
+					marker.Highlight:Destroy()
+					marker.Highlight = nil
+				end
+			end
+		end,
+		about = 'Breaks beds and other chosen blocks around you, never your own bed or the blocks round it.\nCovers beds, the Winter Crown cage, teslas, beehives, crops, lucky blocks, ore and a custom list.'
+	})
+	range = breaker:slider('Break range', {min = 1, max = 30, default = 30, suffix = 'studs'})
+	breakSpeed = breaker:slider('Break speed', {min = 0, max = 0.3, default = 0.25, decimal = 100, suffix = 's'})
+	updateRate = breaker:slider('Update rate', {min = 1, max = 120, default = 60, suffix = 'Hz'})
+	customList = breaker:list('Custom', {
+		changed = function()
+			if not customlist then return end
+			table.clear(customlist)
+			for _, obj in store.blocks do
+				if table.find(customList.active, obj.Name) then table.insert(customlist, obj) end
+			end
+		end
+	})
+	mode = breaker:dropdown('Break mode', {
+		choices = {'Health', 'Distance'},
+		default = 'Health'
+	})
+	hitMode = breaker:dropdown('Mode', {
+		choices = {'Legit', 'Blatant'},
+		changed = function(value)
+			if aimMode then aimMode.row.Visible = value == 'Legit' end
+		end,
+		about = 'Legit - only hits what you could reach, never through players, mechs or TNT, and only digs to get to a bed.\nBlatant - hits the fastest way in, through cover.'
+	})
+	aimMode = breaker:chips('Aim Mode', {
+		choices = {'Head', 'Torso'},
+		sub = true,
+		changed = function(value)
+			aimFrom.head, aimFrom.torso = value.Head == true, value.Torso == true
+		end,
+		about = 'Where Legit looks from. Head only hits what your camera could see.'
+	})
+	aimFrom.head, aimFrom.torso = aimMode.value.Head == true, aimMode.value.Torso == true
+	aimMode.row.Visible = hitMode.value == 'Legit'
+	autoTool     = breaker:toggle('AutoTool', {about = 'Grabs the right tool out of your hotbar'})
+	bed          = breaker:toggle('Break Bed', {default = true})
+	winterCrown  = breaker:toggle('Break Winter Crown', {
+		default = true,
+		about = 'Also mines the ice cage around the Winter Crown.'
+	})
+	teslaTrap    = breaker:toggle('Break Tesla')
+	beehive      = breaker:toggle('Break Beehive')
+	cropsToggle        = breaker:toggle('Break Crops', {
+		about = 'Also breaks crops in range: pumpkins, carrots, melons and Taliyah eggs.'
+	})
+	luckyBlock   = breaker:toggle('Break Lucky Block', {default = true})
+	ironOre      = breaker:toggle('Break Ore', {default = true})
+	effect       = breaker:toggle('Show Healthbar & Effects', {
+		changed = function(callback)
+			if customHealth.row then customHealth.row.Visible = callback end
+		end,
+		default = true
+	})
+	customHealth = breaker:toggle('Custom Healthbar', {default = true, sub = true})
+	highlightOverride = breaker:toggle('Override GUI color', {
+		changed = function(callback)
+			if highlightColor then highlightColor.row.Visible = callback end
+			marker.recolor()
+		end,
+		about = 'The highlight on the block being broken follows the GUI colour unless this is on.'
+	})
+	highlightColor = breaker:color('Highlight Color', {
+		changed = function()
+			marker.recolor()
+		end,
+		sub = true,
+		visible = false
+	})
+	animation    = breaker:toggle('Animation')
+	selfBreak    = breaker:toggle('Self Break')
+	limitItem    = breaker:toggle('Limit to Items', {about = 'Only breaks while you\'re holding a tool.\nAutoTool ignores this since it equips one for you.'})
+	closestBreak = breaker:toggle('Closest break', {
+		default = false,
+		about = 'Goes for the target nearest your crosshair instead of the Break mode pick, and sees through players.\nStill only what the Break toggles and Custom list choose, beds first; nothing is hit just for being under the crosshair.'
+	})
+	slinky.modules.Breaker = breaker
+
+	local loadBreaker = breaker.load
+	breaker.load = function(self, data)
+		if type(data) == 'table' then
+			local key = slinky:optionKey(breaker, 'Mode')
+			if data[key] == nil and type(data.block_check) == 'boolean' then
+				data[key] = data.block_check and 'Legit' or 'Blatant'
+			end
+			data.block_check = nil
+		end
+		return loadBreaker(self, data)
+	end
+
+	local saveBreaker = breaker.save
+	breaker.save = function(self)
+		local entry = saveBreaker(self)
+		if type(entry) == 'table' then
+			entry.block_check = hitMode.value == 'Legit'
+		end
+		return entry
+	end
+
+	local nukerBridge = {}
+
+	nukerBridge.Acquire = function(self, bed)
+		if not bed or not bed.Parent then return nil end
+		local wasEnabled = breaker.enabled
+		if nukerLease then wasEnabled = nukerLease.WasEnabled end
+		local lease = {Bed = bed, WasEnabled = wasEnabled}
+		nukerLease = lease
+		if not breaker.enabled then breaker:flip() end
+		if not breaker.enabled then
+			if nukerLease == lease then nukerLease = nil end
+			return nil
+		end
+		return lease
+	end
+
+	nukerBridge.IsActive = function(self, lease)
+		return lease ~= nil and nukerLease == lease and breaker.enabled
+	end
+
+	nukerBridge.Release = function(self, lease)
+		if not lease or nukerLease ~= lease then return end
+		nukerLease = nil
+		if not lease.WasEnabled and breaker.enabled then breaker:flip() end
+	end
+
+	store.AutoWinNukerBridge = nukerBridge
+	store.ownBedZone = isOwnBedZone
+	slinky:clean(function()
+		nukerBridge:Release(nukerLease)
+		if store.AutoWinNukerBridge == nukerBridge then
+			store.AutoWinNukerBridge = nil
+		end
+		if store.ownBedZone == isOwnBedZone then
+			store.ownBedZone = nil
+		end
+	end)
+end)
+
+--[[ AutoFish
+Completes the fishing minigame by replacing FishingMinigameController.startMinigame: a blacklisted
+fish (by fishModel or any of its drops) is let go, optionally with a jump, and every other one is
+won. It can also cast the rod and buy rod upgrades and bait with fish coins.
+
+A win counts only some time after the bite, so Minigame delay starts there, which also lifts a lower one from a
+saved profile. Letting a blacklisted fish go needs no wait, that is done after LET_GO.
+
+Rods are fishing_rod and the tiers fishing_rod_1 to _3 (Beginner, Novice, Master). Auto Cast casts
+only where a ray 20 studs down from 6 studs out along the camera finds void or water; the ray passes
+through parts without collision, since a bobber can rest on a non-collidable sea such as the desert
+map's purple one. The rods fire once a second, counted from equipping too, and a press inside that
+cooldown is queued and dropped if the button is up when it ends, so a cast holds the button until
+FishingRodController.projectileHandler is set (at most 1.5 s) and the release throws the bobber. A
+cast is a click in the middle of the screen, so GUI Check also waits while the item shop or team
+upgrades are open.
+
+Purchases go out only within 7.5 studs of an item shop, the shopkeeper prompt's range, one at a
+time: the next waits until the coin count changes (at most 0.5 s), then its delay slider. The Master
+rod costs 35 coins; bait, sold once you have it, is 2 for 10. ]]
+run(function()
+    if exec.skip('AutoFish') then return end
+    local autoFish
+    local blacklist
+    local minigameDelay
+    local cast
+    local castDelay
+    local guiCheck
+    local jumpOnBlacklist
+    local upgradeRod
+    local rodDelay
+    local buyBait
+    local baitDelay
+
+    local oldStartMinigame
+    local waitingForGround = false
+
+    local ROD_TIERS = {'fishing_rod_1', 'fishing_rod_2', 'fishing_rod_3'}
+    local isRod = function(name)
+        return name == 'fishing_rod' or table.find(ROD_TIERS, name) ~= nil
+    end
+
+    local SHOP_RANGE = 7.5
+    local purchasing = false
+    local nextPurchaseAt = 0
+
+    local nearbyItemShop = function()
+        if not entitylib.isAlive then return nil end
+        local position = entitylib.character.RootPart.Position
+        for _, shop in store.shop do
+            if shop.Shop and shop.Id then
+                local ok, pivot = pcall(function() return shop.RootPart:GetPivot().Position end)
+                if ok and (pivot - position).Magnitude <= SHOP_RANGE then
+                    return shop.Id
+                end
+            end
+        end
+    end
+
+    local fishCoins = function()
+        local coin = getItem('fish_coin')
+        return coin and coin.amount or 0
+    end
+
+    local shopForFish
+
+    local buyWithCoins = function(itemType, shopId)
+        local purchased = bedwars.BedwarsShopController and bedwars.BedwarsShopController.alreadyPurchasedMap
+        if purchased and purchased[itemType] ~= nil then return false end
+        local ok, item = pcall(bedwars.Shop.getShopItem, itemType, lplr, {shopId = shopId})
+        if not (ok and type(item) == 'table') then return false end
+        local coins = fishCoins()
+        if item.currency ~= 'fish_coin' or coins < (item.price or math.huge) then return false end
+        purchasing = true
+        local delay = (itemType == 'fish_bait' and baitDelay or rodDelay).value
+        local function settled(success)
+            task.spawn(function()
+                if success then
+                    local deadline = os.clock() + 0.5
+                    repeat task.wait() until fishCoins() ~= coins or os.clock() > deadline
+                    nextPurchaseAt = os.clock() + delay
+                    if delay > 0 then task.wait(delay) end
+                end
+                purchasing = false
+                if success and autoFish.enabled then pcall(shopForFish) end
+            end)
+        end
+        local sent = pcall(function()
+            bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
+                itemType = item.itemType,
+                shopId = shopId
+            }):andThen(function(suc)
+                if suc then
+                    bedwars.SoundManager:playSound(bedwars.SoundList.BEDWARS_PURCHASE_ITEM)
+                    bedwars.Store:dispatch({
+                        type = 'BedwarsAddItemPurchased',
+                        itemType = itemType
+                    })
+                end
+                settled(suc == true)
+            end, function()
+                settled(false)
+            end)
+        end)
+        if not sent then purchasing = false end
+        return sent
+    end
+
+    shopForFish = function()
+        if not (upgradeRod.enabled or buyBait.enabled) or purchasing or os.clock() < nextPurchaseAt then return end
+        local shopId = nearbyItemShop()
+        if not shopId then return end
+        local tier = 0
+        for index, rod in ROD_TIERS do
+            if getItem(rod) then tier = index end
+        end
+        if upgradeRod.enabled and tier > 0 and tier < #ROD_TIERS then
+            if buyWithCoins(ROD_TIERS[tier + 1], shopId) then return end
+        end
+        if buyBait.enabled and tier == #ROD_TIERS then
+            buyWithCoins('fish_bait', shopId)
+        end
+    end
+
+    local getBait = function()
+        for _, v in workspace:GetChildren() do
+            if v.Name == 'fisherman_bobber' and v:GetAttribute('ProjectileShooter') == lplr.UserId then
+                return v
+            end
+        end
+        return
+    end
+
+    local isGUIOpen = function()
+        if clickGuiOpen() then return true end
+        local ok, open = pcall(function()
+            return bedwars.AppController:isAppOpen('BedwarsItemShopApp')
+                or bedwars.AppController:isAppOpen('TeamUpgradeApp')
+        end)
+        return ok and open == true
+    end
+
+    local castParams = RaycastParams.new()
+    castParams.FilterType = Enum.RaycastFilterType.Exclude
+    castParams.RespectCanCollide = true
+
+    local castTarget = function(head)
+        local ignore = {gameCamera}
+        if lplr.Character then
+            table.insert(ignore, lplr.Character)
+        end
+        for _, v in workspace:GetChildren() do
+            if v.Name == 'fisherman_bobber' then
+                table.insert(ignore, v)
+            end
+        end
+        castParams.FilterDescendantsInstances = ignore
+        local hit = workspace:Raycast(head.Position + gameCamera.CFrame.LookVector * 6, Vector3.new(0, -20, 0), castParams)
+        return hit == nil or hit.Material == Enum.Material.Water
+    end
+
+    local CAST_HOLD = 1.5
+    local WIN_AFTER, LET_GO = 3, 0.5
+
+    local castStarted = function()
+        local ok, handler = pcall(function()
+            return bedwars.FishingRodController.projectileHandler
+        end)
+        return ok and handler ~= nil
+    end
+
+    local TRACED_WAITS = {['in the air'] = true, ['menu open'] = true, ['no head'] = true, ['ground ahead'] = true}
+
+    local pollFishing = function()
+        local lastWait
+        repeat
+            local char = entitylib.character
+            local head = char and char.Head
+            local hand = store.hand
+            local tool = hand and hand.tool
+
+            local rodActive = false
+            pcall(function()
+                rodActive = bedwars.FishingRodController.activeFishing
+            end)
+
+            local waiting
+            if entitylib.isAlive and cast.enabled and tool and isRod(tool.Name) then
+                if waitingForGround then
+                    waiting = 'in the air'
+                elseif rodActive then
+                    waiting = 'line out'
+                elseif guiCheck.enabled and isGUIOpen() then
+                    waiting = 'menu open'
+                elseif getBait() then
+                    waiting = 'bobber out'
+                elseif not head then
+                    waiting = 'no head'
+                elseif not castTarget(head) then
+                    waiting = 'ground ahead'
+                else
+                    local position = workspace.CurrentCamera.ViewportSize / 2
+                    task.wait(math.max(castDelay.value or 0, 0.05))
+
+                    virtualInputManager:SendMouseButtonEvent(position.X, position.Y, 0, true, game, 1)
+                    local deadline = os.clock() + CAST_HOLD
+                    repeat
+                        task.wait()
+                    until castStarted() or os.clock() > deadline or not autoFish.enabled
+                    local started = castStarted()
+                    virtualInputManager:SendMouseButtonEvent(position.X, position.Y, 0, false, game, 1)
+                    if not started and shared.PistonwareDeveloper then
+                        bufferCall('print', 'autofish.cast', 'the rod did not take the press (a menu over the middle of the screen?)')
+                    end
+                    task.wait(0.5)
+                end
+            end
+            if waiting ~= lastWait then
+                lastWait = waiting
+                if waiting and TRACED_WAITS[waiting] and shared.PistonwareDeveloper then
+                    bufferCall('print', 'autofish.cast', 'waiting: ' .. waiting)
+                end
+            end
+            pcall(shopForFish)
+            task.wait(0.1)
+        until not autoFish.enabled
+    end
+
+
+    autoFish = slinky.categories.Minigames:module('AutoFish', {
+        toggled = function(call)
+            if call then
+                waitingForGround = false
+                oldStartMinigame = oldStartMinigame or bedwars.FishingMinigameController.startMinigame
+                autoFish:clean(function()
+                    if oldStartMinigame then
+                        bedwars.FishingMinigameController.startMinigame = oldStartMinigame
+                        oldStartMinigame = nil
+                    end
+                end)
+                bedwars.FishingMinigameController.startMinigame = function(...)
+                    local args = {...}
+                    local dropData = args[2]
+                    local complete = args[3]
+
+                    local isBlacklisted = false
+                    if dropData then
+                        local fishName = dropData.fishModel or ""
+                        if table.find(blacklist.active, fishName) then
+                            isBlacklisted = true
+                        else
+                            if dropData.drops then
+                                for _, v in dropData.drops do
+                                    if table.find(blacklist.active, v.itemType) then
+                                        isBlacklisted = true
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    local delay = isBlacklisted and LET_GO or math.max(minigameDelay.value or 0, WIN_AFTER)
+                    if delay > 0 then
+                        task.wait(delay)
+                    end
+
+                    if isBlacklisted then
+                        if jumpOnBlacklist.enabled then
+                            waitingForGround = true
+                            task.spawn(function()
+                                pcall(function()
+                                    local char = lplr.Character
+                                    if char then
+                                        local humanoid = char:FindFirstChildOfClass("Humanoid")
+                                        if humanoid then
+                                            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+                                            task.wait(0.1)
+                                            humanoid.Jump = true
+
+                                            local maxWait = 20
+                                            while humanoid.FloorMaterial ~= Enum.Material.Air and humanoid.Health > 0 and maxWait > 0 do
+                                                task.wait(0.05)
+                                                maxWait = maxWait - 1
+                                            end
+
+                                            while humanoid.FloorMaterial == Enum.Material.Air and humanoid.Health > 0 do
+                                                task.wait(0.05)
+                                            end
+                                        end
+                                    end
+                                end)
+                                waitingForGround = false
+                            end)
+                        end
+                        complete({win = false})
+                    else
+                        complete({win = true})
+                    end
+                end
+
+                pollFishing()
+            else
+                waitingForGround = false
+            end
+        end,
+        about = 'Catches fish for you, skipping blacklisted ones.\nCan also cast your rod, upgrade it and buy bait for you.',
+    })
+
+    blacklist = autoFish:list('Blacklist Fish', {
+        default = {'iron'}
+    })
+
+    minigameDelay = autoFish:slider('Minigame delay', {
+        min = 3,
+        max = 10,
+        decimal = 10,
+        default = 3,
+        sub = true,
+		suffix = 's'
+    })
+
+    cast = autoFish:toggle('Auto Cast Rod', {
+        changed = function(callback)
+            pcall(function()
+                castDelay.row.Visible = callback
+            end)
+        end
+    })
+
+    castDelay = autoFish:slider('Cast Delay', {
+        min = 0,
+        max = 3,
+        decimal = 10,
+        default = 0.5,
+        sub = true,
+        visible = false,
+		suffix = 's'
+    })
+
+    guiCheck = autoFish:toggle('GUI Check', {
+        about = 'Waits while a menu is open.'
+    })
+
+    jumpOnBlacklist = autoFish:toggle('Jump On Blacklisted Fish')
+
+    upgradeRod = autoFish:toggle('Auto Upgrade Rod', {
+        default = true,
+        changed = function(callback)
+            if rodDelay and rodDelay.row then rodDelay.row.Visible = callback end
+        end,
+        about = 'Buys the next rod at the item shop.'
+    })
+
+    rodDelay = autoFish:slider('Rod Purchase Delay', {
+        min = 0,
+        max = 3,
+        default = 0.3,
+        decimal = 10,
+        sub = true,
+        suffix = 's',
+        about = 'Wait between rod purchases.'
+    })
+
+    buyBait = autoFish:toggle('Auto Buy Bait', {
+        default = true,
+        changed = function(callback)
+            if baitDelay and baitDelay.row then baitDelay.row.Visible = callback end
+        end,
+        about = 'Buys bait at the item shop (needs the Master rod).'
+    })
+
+    baitDelay = autoFish:slider('Bait Purchase Delay', {
+        min = 0,
+        max = 3,
+        default = 0.3,
+        decimal = 10,
+        sub = true,
+        suffix = 's',
+        about = 'Wait between bait purchases.'
+    })
+    rodDelay.row.Visible = upgradeRod.enabled
+    baitDelay.row.Visible = buyBait.enabled
+end)
+
+--[[ BedAlarm
+Sounds the game's Bed Alarm team upgrade when an enemy comes within Range of your bed, without
+buying it. The real upgrade is the server's: it watches the bed within BedAlarmRadius (35 studs) and
+fires BedAlarmTriggered {teamId, bedPosition}. BedAlarmController then plays the looped alarm
+(volumeMultiplier 0.75; BED_ALARM at the bed when you are within 30 studs of it, else
+BED_ALARM_TRIGGERED_FAR), faded out after BedAlarmTriggeredDuration (5 s), sends the intruder chat
+message, spins the siren over the bed and outlines intruders the server tags IntruderPlayer for
+PlayerHighlightDuration (10 s) or until they die.
+
+Here the client watches and calls those same controller functions, so it looks and sounds the same;
+Volume scales the sound, 1 being the game's. It goes off again for each new intruder once the last
+alarm is over, and someone who stays does not set it off again. While your team's real upgrade is
+armed or going off, it is left to do the work, so the two never sound or outline together. Without
+the controller (Solara, Xeno) the sound and outline are made by hand and the message is a Pistonware
+notification.
+
+Pearl Detection follows enemy telepearls, the only pearl that moves its thrower: the model the game
+parents to Workspace under the projectile type and marks with the shooter's UserId
+(ProjectileShooter). The game flies it by physics with a BodyForce that leaves its own gravity (70
+for telepearl when ProjectileMeta cannot be read), so its landing is stepped from its velocity every
+0.05 s for up to 3 s and worked out again every 0.2 s. The first landing within Range sets the alarm
+off and outlines the thrower. ]]
+run(function()
+	local bedAlarm
+	local range
+	local volume
+	local highlightIntruders
+	local pearlDetection
+	local RADIUS, ALARM_TIME, HIGHLIGHT_TIME, NEAR_BED = 35, 5, 10, 30
+	local PEARL, PEARL_GRAVITY = 'telepearl', 70
+	local loopId = 0
+	local alarmUntil = 0
+	local currentBed
+	local inside, near = {}, {}
+	local sounds = {}
+	local highlights = {}
+	local pearls = {}
+	local ownTrigger
+
+	local controllerOf = function()
+		local ok, controller = pcall(function() return bedwars.BedAlarmController end)
+		if ok and type(controller) == 'table' and type(controller.triggerBedAlarmModel) == 'function' then
+			return controller
+		end
+		return nil
+	end
+
+	local teamIdOf = function()
+		local ok, team = pcall(function() return bedwars.TeamController:getPlayerTeam(lplr) end)
+		if ok and type(team) == 'table' and team.id ~= nil then return team.id end
+		return lplr:GetAttribute('Team')
+	end
+
+	local ownBed = function()
+		local team = lplr:GetAttribute('Team')
+		if team == nil then return nil end
+		for _, bed in collectionService:GetTagged('bed') do
+			if bed:IsA('BasePart') and bed:IsDescendantOf(workspace)
+				and (bed:GetAttribute('Team'..tostring(team)..'NoBreak') ~= nil or tostring(bed:GetAttribute('TeamId')) == tostring(team)) then
+				return bed
+			end
+		end
+		return nil
+	end
+
+	local isEnemy = function(player)
+		if player == lplr then return false end
+		local team = player:GetAttribute('Team')
+		return team ~= nil and tostring(team) ~= tostring(lplr:GetAttribute('Team'))
+	end
+
+	local gameAlarm = function(controller, teamId)
+		if not controller then return nil end
+		local models, triggers = controller.bedAlarmModelMap, controller.bedAlarmTriggerMaidMap
+		local trigger = type(triggers) == 'table' and triggers[teamId] or nil
+		if trigger ~= nil then
+			if ownTrigger and ownTrigger.Maid == trigger then return nil end
+			return 'going'
+		end
+		if type(models) == 'table' and models[teamId] ~= nil then
+			return 'armed'
+		end
+		return nil
+	end
+
+	local playAlarmSound = function(bedPosition)
+		local audio, list = bedwars.AudioManager, bedwars.SoundList
+		if type(audio) ~= 'table' or type(list) ~= 'table' then return end
+		local character = lplr.Character
+		local close = character ~= nil and (character:GetPivot().Position - bedPosition).Magnitude < NEAR_BED
+		local ok, sound = pcall(audio.playAudio, audio, close and list.BED_ALARM or list.BED_ALARM_TRIGGERED_FAR, {
+			rollOffMaxDistance = 100,
+			looped = true,
+			volumeMultiplier = 0.75 * volume.value,
+			position = close and bedPosition or nil
+		})
+		if not ok or not sound then return end
+		sounds[sound] = true
+		task.delay(ALARM_TIME, function()
+			if not sounds[sound] then return end
+			if type(audio.tweenAudioVolume) == 'function' then
+				pcall(audio.tweenAudioVolume, audio, sound, 0, 0.2)
+			end
+			task.delay(0.2, function()
+				sounds[sound] = nil
+				pcall(function() sound:Stop() end)
+			end)
+		end)
+	end
+
+	local outline = function(player, controller)
+		if not highlightIntruders.enabled or not player.Character then return end
+		local held = highlights[player]
+		if held and held.Active() then return end
+		local entry
+		local map = controller and controller.highlightMap
+		if controller and type(controller.addIntruderPlayerHighlight) == 'function' and type(map) == 'table' then
+			if map[player.UserId] ~= nil then return end
+			if not pcall(controller.addIntruderPlayerHighlight, controller, player) then return end
+			local maid = map[player.UserId]
+			if maid == nil then return end
+			local done = false
+			entry = {
+				Active = function()
+					return not done and map[player.UserId] ~= nil
+				end,
+				Clean = function()
+					if done then return end
+					done = true
+					local current = map[player.UserId]
+					pcall(function() maid:DoCleaning() end)
+					if current ~= maid then
+						map[player.UserId] = current
+					end
+				end
+			}
+		else
+			local box = Instance.new('Highlight')
+			box.FillTransparency = 0.7
+			box.OutlineTransparency = 0
+			box.FillColor = Color3.fromRGB(204, 28, 28)
+			box.OutlineColor = Color3.fromRGB(194, 33, 33)
+			box.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			box.Parent = player.Character
+			local died
+			entry = {
+				Active = function()
+					return box.Parent ~= nil
+				end,
+				Clean = function()
+					if died then died:Disconnect() end
+					pcall(function() box:Destroy() end)
+				end
+			}
+			local humanoid = player.Character:FindFirstChildOfClass('Humanoid')
+			if humanoid then
+				died = humanoid.Died:Once(function()
+					entry.Clean()
+				end)
+			end
+		end
+		highlights[player] = entry
+		task.delay(HIGHLIGHT_TIME, function()
+			if highlights[player] == entry then
+				highlights[player] = nil
+			end
+			entry.Clean()
+		end)
+	end
+
+	local soundAlarm = function(bed, controller, teamId)
+		if not bedAlarm.enabled or os.clock() < alarmUntil then return end
+		alarmUntil = os.clock() + ALARM_TIME
+		local data = {teamId = teamId, bedPosition = bed.Position}
+		playAlarmSound(data.bedPosition)
+		local notified = false
+		if controller then
+			notified = pcall(controller.notifyTeamOfIntruder, controller, data)
+			if pcall(controller.triggerBedAlarmModel, controller, data) and type(controller.bedAlarmTriggerMaidMap) == 'table' then
+				ownTrigger = {Controller = controller, TeamId = teamId, Maid = controller.bedAlarmTriggerMaidMap[teamId]}
+			end
+		end
+		if not notified then
+			notif('BedAlarm', 'An intruder is near your bed!', ALARM_TIME)
+		end
+	end
+
+	local check = function()
+		local bed = ownBed()
+		currentBed = bed
+		if not bed then
+			table.clear(inside)
+			return
+		end
+		table.clear(near)
+		local range = range.value
+		for _, player in playersService:GetPlayers() do
+			if isEnemy(player) then
+				local character = player.Character
+				local root = character and character:FindFirstChild('HumanoidRootPart')
+				local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+				if root and humanoid and humanoid.Health > 0 and (root.Position - bed.Position).Magnitude <= range then
+					near[player] = true
+				end
+			end
+		end
+		for player in inside do
+			if not near[player] then
+				inside[player] = nil
+			end
+		end
+		local controller = controllerOf()
+		local teamId = teamIdOf()
+		local realAlarm = gameAlarm(controller, teamId)
+		if realAlarm == 'armed' then return end
+		local fresh = false
+		for player in near do
+			if not inside[player] then
+				inside[player] = true
+				if realAlarm == nil then
+					fresh = true
+					outline(player, controller)
+				end
+			end
+		end
+		if fresh then
+			soundAlarm(bed, controller, teamId)
+		end
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.RespectCanCollide = true
+	local ignoreList = {}
+
+	local refreshPearlFilter = function(model)
+		table.clear(ignoreList)
+		table.insert(ignoreList, model)
+		for _, player in playersService:GetPlayers() do
+			if player.Character then
+				table.insert(ignoreList, player.Character)
+			end
+		end
+		rayParams.FilterDescendantsInstances = ignoreList
+	end
+
+	local landingOf = function(model, position, velocity, gravity)
+		refreshPearlFilter(model)
+		local pull = Vector3.new(0, -gravity, 0)
+		local from = position
+		for step = 1, 60 do
+			local t = step * 0.05
+			local to = position + velocity * t + pull * (0.5 * t * t)
+			local hit = workspace:Raycast(from, to - from, rayParams)
+			if hit then
+				return hit.Position
+			end
+			from = to
+		end
+		return from
+	end
+
+	local watchPearl = function(child)
+		if child.Name == PEARL and child:IsA('Model') and not pearls[child] then
+			pearls[child] = {}
+		end
+	end
+
+	local followPearls = function()
+		if next(pearls) == nil then return end
+		local bed = currentBed
+		local now = os.clock()
+		for model, ref in pearls do
+			if not model.Parent then
+				pearls[model] = nil
+				continue
+			end
+			if ref.Done or not (pearlDetection.enabled and bed) or now < (ref.Next or 0) then continue end
+			if ref.Shooter == nil then
+				local id = model:GetAttribute('ProjectileShooter')
+				if type(id) ~= 'number' then continue end
+				local shooter = playersService:GetPlayerByUserId(id)
+				if not (shooter and isEnemy(shooter)) then
+					ref.Done = true
+					continue
+				end
+				ref.Shooter = shooter
+			end
+			local ok, position = pcall(function() return model:GetPivot().Position end)
+			if not ok then continue end
+			if not ref.Position then
+				ref.Position, ref.At = position, now
+			end
+			local velocity
+			local root = model.PrimaryPart
+			if root and root.AssemblyLinearVelocity.Magnitude > 1 then
+				velocity = root.AssemblyLinearVelocity
+			elseif now - ref.At >= 0.05 and (position - ref.Position).Magnitude > 0.25 then
+				velocity = (position - ref.Position) / (now - ref.At)
+			end
+			if not velocity then continue end
+			ref.Position, ref.At, ref.Next = position, now, now + 0.2
+			local gravity = PEARL_GRAVITY
+			local meta = bedwars.ProjectileMeta and bedwars.ProjectileMeta[PEARL]
+			if type(meta) == 'table' and type(meta.gravitationalAcceleration) == 'number' then
+				gravity = meta.gravitationalAcceleration
+			end
+			if (landingOf(model, position, velocity, gravity) - bed.Position).Magnitude <= range.value then
+				ref.Done = true
+				local controller = controllerOf()
+				local teamId = teamIdOf()
+				if gameAlarm(controller, teamId) == nil then
+					inside[ref.Shooter] = true
+					outline(ref.Shooter, controller)
+					soundAlarm(bed, controller, teamId)
+				end
+			end
+		end
+	end
+
+	local cleanup = function()
+		alarmUntil = 0
+		currentBed = nil
+		table.clear(inside)
+		table.clear(near)
+		table.clear(pearls)
+		for sound in sounds do
+			pcall(function() sound:Stop() end)
+		end
+		table.clear(sounds)
+		for _, entry in highlights do
+			entry.Clean()
+		end
+		table.clear(highlights)
+		local trigger = ownTrigger
+		ownTrigger = nil
+		if trigger and trigger.Maid ~= nil and type(trigger.Controller.bedAlarmTriggerMaidMap) == 'table'
+			and trigger.Controller.bedAlarmTriggerMaidMap[trigger.TeamId] == trigger.Maid then
+			pcall(function() trigger.Maid:DoCleaning() end)
+		end
+	end
+
+	bedAlarm = slinky.categories.Utility:module('BedAlarm', {
+		toggled = function(callback)
+			loopId += 1
+			if callback then
+				local thisLoop = loopId
+				bedAlarm:clean(cleanup)
+				bedAlarm:clean(workspace.ChildAdded:Connect(watchPearl))
+				for _, child in workspace:GetChildren() do
+					watchPearl(child)
+				end
+				bedAlarm:clean(runService.Heartbeat:Connect(followPearls))
+				repeat
+					pcall(check)
+					task.wait(0.1)
+				until not bedAlarm.enabled or loopId ~= thisLoop
+			end
+		end,
+		about = 'Sounds the game\'s bed alarm when an enemy comes near your bed.'
+	})
+	range = bedAlarm:slider('Range', {
+		min = 5,
+		max = 100,
+		default = RADIUS,
+		suffix = 'studs',
+		about = 'How close to your bed an enemy sets it off.'
+	})
+	volume = bedAlarm:slider('Volume', {
+		min = 0,
+		max = 2,
+		default = 1,
+		decimal = 10,
+		suffix = 'x',
+		about = 'How loud the alarm is, where 1 is the game\'s own volume.'
+	})
+	highlightIntruders = bedAlarm:toggle('Highlight Intruders', {
+		default = true,
+		about = 'Outlines intruders in red through walls.'
+	})
+	pearlDetection = bedAlarm:toggle('Pearl Detection', {
+		default = true,
+		about = 'Also goes off when an enemy telepearl is about to land near your bed.'
+	})
+end)
+
+--[[ AutoBank
+Stores your resources in your personal chest, by itself near one or on a bind press. Every personal
+chest block opens the same storage, your `<name>_personal` folder, which the server keeps in
+PlayerGui.PrivateInventory (ReplicatedStorage.Inventories is the fallback), and nobody else can take
+from it.
+
+It stores the way the game's chest screen does: Inventory/SetObservedChest(folder) opens the chest,
+Inventory/ChestGiveItem(folder, item) hands it one whole stack, and SetObservedChest(nil) closes it,
+only when this pass opened it. A stack counts as stored once the chest's contents or your inventory
+show it, not on the reply. It works only within Range of a personal chest block: the game's chest
+screen shuts past ChestConstants.MAX_DISTANCE_FROM_CHEST (20 studs). GhostForm is the game's own
+reason to refuse a chest.
+
+AutoBank keeps to MINUTE_BUDGET calls a minute of each remote, with at least PASS_SECONDS between Auto
+passes. CallServer never times out, so remote
+lookups and ChestGiveItem run in their own threads with deadlines, and a parked thread is left to
+finish, never cancelled. After you open your personal chest yourself, Auto leaves your inventory
+alone until you walk out of Range or HOLD_SECONDS pass after closing it, so what you took out to
+spend is not stored straight back. An item the chest turned away backs off before the next try.
+
+One chest at a time: bedwars.ChestLock is shared with ChestSteal, and every hold on it expires by
+itself, so a holder that errors cannot keep it. It is read with rawget and rawset because bedwars'
+__index would look a missing name up as a Knit controller. AutoBank never takes over or closes a
+chest that you or ChestSteal opened. Working state and helpers are fields of bank to stay clear of
+Luau's 200-local cap. The display polls the chest folder (24 slots at most) every 0.1 s and writes
+only what changed; store.AutoBankTop tells TP Down's bar where its top is. Its box is tinted with
+the GUI accent and follows it while it shows. ]]
+run(function()
+	local autoBank
+	local bankMode
+	local bankBind
+	local range
+	local whitelist
+	local display
+	local bank = {
+		Gen = 0,
+		Busy = false,
+		NextPass = 0,
+		Request = nil,
+		Hold = false,
+		HoldClosedAt = nil,
+		Backoff = {},
+		Sent = {},
+		Remotes = {},
+		Shown = {},
+		Chests = {},
+		Names = nil,
+		UI = nil,
+		Box = nil,
+		Cap = nil,
+		Sort = nil,
+		StopTint = blankFunction,
+		Counters = {},
+		CounterKey = nil,
+		Warned = false
+	}
+	local PERSONAL_CHESTS = {personal_chest = true, og_personal_chest = true}
+	local PASS_SECONDS = 1.5
+	local MINUTE_BUDGET = 150
+	local OBSERVE_SECONDS = 2
+	local CALL_SECONDS = 4
+	local CONFIRM_SECONDS = 1.5
+	local PASS_LIMIT = 8
+	local LOCK_SECONDS = 8
+	local REQUEST_SECONDS = 3
+	local HOLD_SECONDS = 20
+	local DEPOSIT_SPACING = 0.05
+
+	bank.lock = function()
+		local lock = rawget(bedwars, 'ChestLock')
+		if type(lock) ~= 'table' or type(lock.Holds) ~= 'table' then
+			lock = {Serial = 0, Holds = {}}
+			rawset(bedwars, 'ChestLock', lock)
+		end
+		return lock
+	end
+
+	bank.held = function(lock, now)
+		for _, expiry in lock.Holds do
+			if now < expiry then return true end
+		end
+		return false
+	end
+
+	bank.claim = function(seconds)
+		local lock, now = bank.lock(), os.clock()
+		if lock.Owner ~= 'AutoBank' then
+			if lock.Owner ~= nil and bank.held(lock, now) then return nil end
+			lock.Owner = 'AutoBank'
+			table.clear(lock.Holds)
+		end
+		lock.Serial += 1
+		lock.Holds[lock.Serial] = now + seconds
+		return lock.Serial
+	end
+
+	bank.renew = function(hold, seconds)
+		local lock = bank.lock()
+		local expiry = lock.Owner == 'AutoBank' and lock.Holds[hold]
+		if not expiry then return false end
+		lock.Holds[hold] = math.max(expiry, os.clock() + seconds)
+		return true
+	end
+
+	bank.release = function(hold)
+		local lock = bank.lock()
+		if lock.Owner == 'AutoBank' and lock.Holds[hold] then
+			lock.Holds[hold] = nil
+			if next(lock.Holds) == nil then lock.Owner = nil end
+		end
+	end
+
+	bank.lockedByOther = function()
+		local lock = rawget(bedwars, 'ChestLock')
+		return type(lock) == 'table' and type(lock.Holds) == 'table' and lock.Owner ~= nil
+			and lock.Owner ~= 'AutoBank' and bank.held(lock, os.clock())
+	end
+
+	bank.live = function(gen)
+		return autoBank.enabled and bank.Gen == gen
+	end
+
+	bank.notify = function(message, duration, kind, key, every)
+		if not message then return end
+		local now = os.clock()
+		if key and every and bank.Shown[key] and now - bank.Shown[key] < every then return end
+		if key then bank.Shown[key] = now end
+		task.spawn(function()
+			if slinky.threadFix then pcall(setthreadidentity, 8) end
+			pcall(notif, 'AutoBank', message, duration or 3, kind)
+		end)
+	end
+
+	bank.reasonText = function(reason)
+		if reason == 'range' then
+			return 'Get within '..tostring(math.floor(range.value))..' studs of a personal chest.'
+		end
+		return ({
+			nochest = 'There is no personal chest on this map.',
+			dead = 'Not while you are dead.',
+			open = 'Close the open chest first.',
+			busy = 'ChestSteal is using a chest, try again.',
+			rate = 'Storing too fast, try again in a moment.',
+			empty = 'Nothing to store.',
+			unavailable = 'Your personal chest is not available.',
+			remote = 'Could not reach your personal chest.',
+			observe = 'Your personal chest did not open.',
+			error = 'Storing failed.'
+		})[reason]
+	end
+
+	bank.alive = function(character)
+		if not character or character.Parent == nil then return false end
+		if character:GetAttribute('GhostForm') then return false end
+		local humanoid = character:FindFirstChildOfClass('Humanoid')
+		return humanoid ~= nil and humanoid.Health > 0
+	end
+
+	bank.nearestChest = function(character)
+		local root = character and (character:FindFirstChild('HumanoidRootPart') or character.PrimaryPart)
+		local position = root and root.Position
+		if not position and character and character.Parent then
+			position = character:GetPivot().Position
+		end
+		local best, bestDistance = nil, math.huge
+		if not position then return best, bestDistance end
+		for _, block in bank.Chests do
+			if block.Parent then
+				local point = block:IsA('BasePart') and block.Position or block:GetPivot().Position
+				local distance = (position - point).Magnitude
+				if distance < bestDistance then
+					best, bestDistance = block, distance
+				end
+			end
+		end
+		return best, bestDistance
+	end
+
+	bank.addChest = function(list, block, tag)
+		if (tag == 'personal-chest' or PERSONAL_CHESTS[block.Name]) and not table.find(list, block) then
+			table.insert(list, block)
+		end
+	end
+
+	bank.removeChest = function(list, block)
+		if block:IsDescendantOf(workspace) and (collectionService:HasTag(block, 'personal-chest')
+			or (PERSONAL_CHESTS[block.Name] and collectionService:HasTag(block, 'chest'))) then
+			return
+		end
+		local index = table.find(list, block)
+		if index then table.remove(list, index) end
+	end
+
+	bank.privateInventory = function()
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		return playerGui and playerGui:FindFirstChild('PrivateInventory') or nil
+	end
+
+	bank.personalFolder = function()
+		local private = bank.privateInventory()
+		local folder = private and private:FindFirstChild(lplr.Name..'_personal')
+		if not folder then
+			local inventories = replicatedStorage:FindFirstChild('Inventories')
+			folder = inventories and inventories:FindFirstChild(lplr.Name..'_personal')
+		end
+		if not folder then return nil end
+		local owner = folder:GetAttribute('PersonalChest')
+		if owner ~= nil and tonumber(owner) ~= lplr.UserId then return nil end
+		return folder
+	end
+
+	bank.inventoryFolder = function(character)
+		local value = character and character:FindFirstChild('InventoryFolder')
+		if value and value:IsA('ObjectValue') and value.Value then return value.Value end
+		local private = bank.privateInventory()
+		local folder = private and private:FindFirstChild(lplr.Name)
+		if folder then return folder end
+		local inventories = replicatedStorage:FindFirstChild('Inventories')
+		return inventories and inventories:FindFirstChild(lplr.Name) or nil
+	end
+
+	bank.observedValue = function(character)
+		local value = character and character:FindFirstChild('ObservedChestFolder')
+		return (value and value:IsA('ObjectValue')) and value or nil
+	end
+
+	bank.chestAppOpen = function()
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		local app = playerGui and playerGui:FindFirstChild('ChestApp')
+		if not app then return false end
+		if app:IsA('LayerCollector') then return app.Enabled end
+		return true
+	end
+
+	bank.amount = function(item)
+		local amount = tonumber(item:GetAttribute('Amount'))
+		return amount == nil and 1 or math.max(0, amount)
+	end
+
+	bank.stored = function(folder, itemType)
+		local total = 0
+		for _, item in folder:GetChildren() do
+			if item.Name == itemType and item:IsA('Accessory') then
+				total += bank.amount(item)
+			end
+		end
+		return total
+	end
+
+	bank.label = function(itemType)
+		local meta = bedwars.ItemMeta and bedwars.ItemMeta[itemType]
+		return (meta and type(meta.displayName) == 'string') and meta.displayName or itemType
+	end
+
+	bank.entryKey = function(entry)
+		return (tostring(entry):lower():gsub('^%s+', ''):gsub('%s+$', ''))
+	end
+
+	bank.wanted = function(itemType)
+		local list = whitelist and whitelist.active
+		if type(list) ~= 'table' then return false end
+		local id = itemType:lower()
+		local meta = bedwars.ItemMeta and bedwars.ItemMeta[itemType]
+		local name = (meta and type(meta.displayName) == 'string') and meta.displayName:lower() or nil
+		for _, entry in list do
+			local key = bank.entryKey(entry)
+			if key ~= '' and (key == id or key == name or (key:gsub(' ', '_')) == id) then
+				return true
+			end
+		end
+		return false
+	end
+
+	bank.resolve = function(entry)
+		local meta = bedwars.ItemMeta
+		if type(meta) ~= 'table' then return nil end
+		local key = bank.entryKey(entry)
+		if key == '' then return nil end
+		if meta[key] then return key end
+		local underscored = (key:gsub(' ', '_'))
+		if meta[underscored] then return underscored end
+		if not bank.Names then
+			local names = {}
+			for itemType, info in meta do
+				if type(info) == 'table' and type(info.displayName) == 'string' then
+					local name = info.displayName:lower()
+					if names[name] == nil then names[name] = itemType end
+				end
+			end
+			bank.Names = names
+		end
+		return bank.Names[key]
+	end
+
+	bank.nextItem = function(inventory, tried, manual, now)
+		for _, item in inventory:GetChildren() do
+			if item:IsA('Accessory') and not tried[item.Name] and bank.amount(item) > 0 and bank.wanted(item.Name) then
+				local backoff = bank.Backoff[item.Name]
+				if manual or not backoff or now >= backoff.Until then
+					return item
+				end
+			end
+		end
+		return nil
+	end
+
+	bank.budget = function(name)
+		local sent = bank.Sent[name]
+		if not sent then return MINUTE_BUDGET end
+		local cutoff = os.clock() - 60
+		while sent[1] and sent[1] <= cutoff do
+			table.remove(sent, 1)
+		end
+		return MINUTE_BUDGET - #sent
+	end
+
+	bank.spend = function(name)
+		local sent = bank.Sent[name]
+		if not sent then
+			sent = {}
+			bank.Sent[name] = sent
+		end
+		table.insert(sent, os.clock())
+	end
+
+	bank.waitForReply = function(state)
+		local deadline = os.clock() + CALL_SECONDS
+		while not state.Done and os.clock() < deadline do
+			task.wait()
+		end
+	end
+
+
+	bank.remote = function(name)
+		local cached = bank.Remotes[name]
+		if cached then return cached end
+		local state = {}
+		task.spawn(function()
+			local ok, remote = pcall(function()
+				return bedwars.Client:GetNamespace('Inventory'):Get(name)
+			end)
+			state.Remote = ok and remote or nil
+			state.Done = true
+		end)
+		bank.waitForReply(state)
+		if state.Remote then bank.Remotes[name] = state.Remote end
+		return state.Remote
+	end
+
+	bank.send = function(remote, name, folder)
+		bank.spend(name)
+		return (pcall(function()
+			remote:SendToServer(folder)
+		end))
+	end
+
+	bank.give = function(remote, folder, item)
+		bank.spend('ChestGiveItem')
+		local state = {}
+		task.spawn(function()
+			local ok, result = pcall(function()
+				return remote:CallServer(folder, item)
+			end)
+			state.Ok, state.Result, state.Done = ok, result, true
+		end)
+		bank.waitForReply(state)
+		return state
+	end
+
+	bank.close = function(result)
+		local opened = result.Opened
+		result.Closed = true
+		if not opened or bank.chestAppOpen() then return end
+		local observed = opened.Observed
+		local current = observed.Parent and observed.Value or nil
+		if current ~= nil and current ~= opened.Folder then return end
+		bank.send(opened.Remote, 'SetObservedChest', nil)
+	end
+
+	bank.waitForDeposit = function(item, inventory, folder, itemType, before, chestBefore, deadline)
+		local moved, settled = 0, nil
+		while true do
+			local left = item.Parent == inventory and bank.amount(item) or 0
+			moved = math.max(bank.stored(folder, itemType) - chestBefore, before - left, 0)
+			if moved > 0 then
+				settled = settled or (os.clock() + 0.1)
+				if os.clock() >= settled or moved >= before then break end
+			elseif os.clock() >= deadline then
+				break
+			end
+			task.wait()
+		end
+		return moved
+	end
+
+
+	bank.pass = function(gen, manual, hold, result)
+		local setObserved = bank.remote('SetObservedChest')
+		local giveItem = bank.remote('ChestGiveItem')
+		if not (setObserved and giveItem) then
+			result.Reason = 'remote'
+			return
+		end
+		if not bank.live(gen) then return end
+		local character = lplr.Character
+		local folder = bank.personalFolder()
+		local inventory = bank.inventoryFolder(character)
+		local observed = bank.observedValue(character)
+		if not (folder and inventory and observed) then
+			result.Reason = 'unavailable'
+			return
+		end
+		local appOpen = bank.chestAppOpen()
+		local alreadyOpen = appOpen and observed.Value == folder
+		if (appOpen and not alreadyOpen) or (observed.Value ~= nil and observed.Value ~= folder) then
+			result.Reason = 'open'
+			return
+		end
+		if alreadyOpen and not manual then
+			result.Reason = 'open'
+			return
+		end
+		local tried = {}
+		if not bank.nextItem(inventory, tried, manual, os.clock()) then
+			result.Reason = 'empty'
+			return
+		end
+
+		if not alreadyOpen then
+			result.Opened = {Remote = setObserved, Folder = folder, Observed = observed}
+			if not bank.send(setObserved, 'SetObservedChest', folder) then
+				result.Reason = 'remote'
+				return
+			end
+			local deadline = os.clock() + OBSERVE_SECONDS
+			while observed.Value ~= folder and observed.Parent and bank.live(gen) and os.clock() < deadline do
+				if observed.Value ~= nil or bank.chestAppOpen() then break end
+				task.wait()
+			end
+			if observed.Value ~= folder then
+				if bank.live(gen) then
+					result.Reason = (observed.Value == nil and not bank.chestAppOpen()) and 'observe' or 'open'
+				end
+				return
+			end
+		end
+
+		local stopAt = os.clock() + PASS_LIMIT
+		while observed.Value == folder and observed.Parent and bank.live(gen) do
+			if not bank.renew(hold, LOCK_SECONDS) then
+				result.Opened = nil
+				break
+			end
+			if bank.chestAppOpen() and not alreadyOpen then break end
+			character = lplr.Character
+			if os.clock() > stopAt or not bank.alive(character) then break end
+			local _, distance = bank.nearestChest(character)
+			if distance > range.value then
+				result.Reason = 'range'
+				break
+			end
+			if bank.budget('ChestGiveItem') < 1 then
+				result.Reason = 'rate'
+				break
+			end
+			local item = bank.nextItem(inventory, tried, manual, os.clock())
+			if not item then break end
+			local itemType = item.Name
+			tried[itemType] = true
+			local before = bank.amount(item)
+			local chestBefore = bank.stored(folder, itemType)
+			local reply = bank.give(giveItem, folder, item)
+			if not bank.live(gen) then break end
+			local answered = reply.Done and not (reply.Ok and reply.Result == false)
+			local deadline = os.clock() + (answered and CONFIRM_SECONDS or 0.3)
+			local moved = bank.waitForDeposit(item, inventory, folder, itemType, before, chestBefore, deadline)
+			if moved > 0 then
+				result.Stored[itemType] = (result.Stored[itemType] or 0) + moved
+				bank.Backoff[itemType] = nil
+			else
+				result.Refused[itemType] = true
+				local backoff = bank.Backoff[itemType] or {Count = 0, Until = 0}
+				backoff.Count += 1
+				backoff.Until = os.clock() + math.min(30, 2 ^ backoff.Count)
+				bank.Backoff[itemType] = backoff
+			end
+			task.wait(DEPOSIT_SPACING)
+		end
+	end
+
+	bank.report = function(manual, result)
+		local labels, stored, refused = {}, {}, {}
+		for itemType in result.Stored do
+			table.insert(labels, itemType)
+		end
+		table.sort(labels, function(a, b) return bank.label(a) < bank.label(b) end)
+		for _, itemType in labels do
+			table.insert(stored, tostring(result.Stored[itemType])..' '..bank.label(itemType))
+		end
+		for itemType in result.Refused do
+			if not result.Stored[itemType] then
+				table.insert(refused, bank.label(itemType))
+			end
+		end
+		table.sort(refused)
+		if #refused > 0 then
+			bank.notify('Your personal chest did not take '..table.concat(refused, ', ')..'.', 4, 'warning', 'refused', (not manual) and 20 or nil)
+		end
+		if manual then
+			if #stored > 0 then
+				bank.notify('Stored '..table.concat(stored, ', ')..'.', 3)
+			elseif #refused == 0 then
+				bank.notify(bank.reasonText(result.Reason or 'empty'), 3)
+			end
+		elseif result.Reason == 'observe' then
+			bank.notify(bank.reasonText('observe'), 4, 'warning', 'observe', 30)
+		end
+	end
+
+	bank.run = function(gen, manual)
+		local result = {Stored = {}, Refused = {}}
+		local hold = bank.claim(LOCK_SECONDS)
+		if hold then
+			local ok, err = pcall(bank.pass, gen, manual, hold, result)
+			if result.Opened and not result.Closed then
+				pcall(bank.close, result)
+			end
+			bank.release(hold)
+			if not ok then
+				result.Reason = 'error'
+				if not bank.Warned then
+					bank.Warned = true
+					bufferCall('warn', 'autobank.pass', tostring(err))
+				end
+			end
+		else
+			result.Reason = 'busy'
+		end
+		bank.Busy = false
+		if not bank.live(gen) then return end
+		if result.Reason == 'observe' then
+			bank.NextPass = math.max(bank.NextPass, os.clock() + 5)
+		end
+		bank.report(manual, result)
+	end
+
+	bank.tick = function(gen)
+		local now = os.clock()
+		local character = lplr.Character
+		local folder = bank.personalFolder()
+		local observed = bank.observedValue(character)
+		local current = observed and observed.Value or nil
+		local appOpen = bank.chestAppOpen()
+		local _, distance = bank.nearestChest(character)
+		local inRange = distance <= range.value
+		if appOpen and folder and current == folder and not bank.Busy then
+			bank.Hold = true
+			bank.HoldClosedAt = nil
+		elseif bank.Hold and not appOpen then
+			bank.HoldClosedAt = bank.HoldClosedAt or now
+			if not inRange or now - bank.HoldClosedAt >= HOLD_SECONDS then
+				bank.Hold = false
+				bank.HoldClosedAt = nil
+			end
+		end
+		if bank.Busy then return end
+		local request = bank.Request
+		if not request and not (bankMode.value == 'Auto' and not bank.Hold and now >= bank.NextPass) then return end
+		local reason
+		if #bank.Chests == 0 then
+			reason = 'nochest'
+		elseif not inRange then
+			reason = 'range'
+		elseif not bank.alive(character) then
+			reason = 'dead'
+		elseif bank.lockedByOther() then
+			reason = 'busy'
+		elseif (current ~= nil and current ~= folder) or (appOpen and current ~= folder) then
+			reason = 'open'
+		elseif bank.budget('SetObservedChest') < 2 or bank.budget('ChestGiveItem') < 1 then
+			reason = 'rate'
+		else
+			local inventory = bank.inventoryFolder(character)
+			if not (folder and inventory and observed) then
+				reason = 'unavailable'
+			elseif not bank.nextItem(inventory, {}, request ~= nil, now) then
+				reason = 'empty'
+			end
+		end
+		if reason then
+			if request and (reason == 'empty' or reason == 'nochest' or reason == 'unavailable' or now >= request.Until) then
+				bank.Request = nil
+				bank.notify(bank.reasonText(reason), 3)
+			end
+			return
+		end
+		bank.Request = nil
+		bank.Busy = true
+		bank.NextPass = now + PASS_SECONDS
+		task.spawn(bank.run, gen, request ~= nil)
+	end
+
+	bank.press = function(gen)
+		if not bank.live(gen) or bankMode.value ~= 'On bind' then return end
+		local reason
+		if #bank.Chests == 0 then
+			reason = 'nochest'
+		else
+			local _, distance = bank.nearestChest(lplr.Character)
+			if distance > range.value then reason = 'range' end
+		end
+		if reason then
+			bank.notify(bank.reasonText(reason), 3)
+			return
+		end
+		bank.Request = {Until = os.clock() + REQUEST_SECONDS}
+	end
+
+	bank.displayTypes = function()
+		local types, seen = {}, {}
+		local list = whitelist and whitelist.active
+		for _, entry in type(list) == 'table' and list or {} do
+			local itemType = bank.resolve(entry)
+			if itemType and not seen[itemType] then
+				seen[itemType] = true
+				table.insert(types, itemType)
+			end
+		end
+		return types
+	end
+
+	bank.buildDisplay = function()
+		local ui = Instance.new('Frame')
+		ui.Name = 'AutoBank'
+		ui.Size = UDim2.new(1, 0, 0, 32)
+		ui.Position = UDim2.fromOffset(0, -240)
+		ui.BackgroundTransparency = 1
+		ui.Visible = false
+		ui.Parent = slinky.gui
+		autoBank:clean(ui)
+		local box = Instance.new('Frame')
+		box.Name = 'Box'
+		box.AnchorPoint = Vector2.new(0.5, 1)
+		box.AutomaticSize = Enum.AutomaticSize.X
+		box.BackgroundTransparency = 0.3
+		box.BorderSizePixel = 0
+		box.Position = UDim2.new(0.5, 0, 1, 0)
+		box.Size = UDim2.fromOffset(0, 44)
+		box.Parent = ui
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = box
+		local stroke = Instance.new('UIStroke')
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Thickness = 1
+		stroke.Transparency = 0.55
+		stroke.Parent = box
+		local padding = Instance.new('UIPadding')
+		padding.PaddingLeft = UDim.new(0, 8)
+		padding.PaddingRight = UDim.new(0, 8)
+		padding.PaddingTop = UDim.new(0, 6)
+		padding.PaddingBottom = UDim.new(0, 6)
+		padding.Parent = box
+		local cap = Instance.new('UISizeConstraint')
+		cap.Parent = box
+		local sort = Instance.new('UIListLayout')
+		sort.FillDirection = Enum.FillDirection.Horizontal
+		sort.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		sort.VerticalAlignment = Enum.VerticalAlignment.Center
+		sort.Padding = UDim.new(0, 8)
+		sort.SortOrder = Enum.SortOrder.LayoutOrder
+		sort.Parent = box
+		local title = Instance.new('ImageLabel')
+		title.Name = 'Title'
+		local ok, image = pcall(bedwars.getIcon, {itemType = 'personal_chest'}, true)
+		title.Image = (ok and type(image) == 'string' and image ~= '') and image or 'rbxassetid://132426219930361'
+		title.BackgroundTransparency = 1
+		title.LayoutOrder = 0
+		title.ScaleType = Enum.ScaleType.Fit
+		title.Size = UDim2.fromOffset(28, 28)
+		title.Parent = box
+		bank.UI, bank.Box, bank.Cap, bank.Sort = ui, box, cap, sort
+		bank.CounterKey = nil
+		table.clear(bank.Counters)
+		bank.StopTint = guiAccent.follow(function(accent)
+			box.BackgroundColor3 = Color3.fromRGB(10, 10, 10):Lerp(accent, 0.1)
+			stroke.Color = accent
+		end)
+		autoBank:clean(bank.StopTint)
+	end
+
+	bank.addCounter = function(itemType, order)
+		local frame = Instance.new('Frame')
+		frame.Name = itemType
+		frame.AutomaticSize = Enum.AutomaticSize.X
+		frame.BackgroundTransparency = 1
+		frame.LayoutOrder = order
+		frame.Size = UDim2.fromOffset(0, 32)
+		frame.Parent = bank.Box
+		local row = Instance.new('UIListLayout')
+		row.FillDirection = Enum.FillDirection.Horizontal
+		row.VerticalAlignment = Enum.VerticalAlignment.Center
+		row.Padding = UDim.new(0, 3)
+		row.SortOrder = Enum.SortOrder.LayoutOrder
+		row.Parent = frame
+		local icon = Instance.new('ImageLabel')
+		icon.Name = 'Icon'
+		local ok, image = pcall(bedwars.getIcon, {itemType = itemType}, true)
+		icon.Image = (ok and type(image) == 'string') and image or ''
+		icon.BackgroundTransparency = 1
+		icon.LayoutOrder = 1
+		icon.Size = UDim2.fromOffset(28, 28)
+		icon.Parent = frame
+		local amount = Instance.new('TextLabel')
+		amount.Name = 'Amount'
+		amount.AutomaticSize = Enum.AutomaticSize.X
+		amount.BackgroundTransparency = 1
+		amount.LayoutOrder = 2
+		amount.Size = UDim2.fromOffset(0, 28)
+		amount.Text = ''
+		amount.TextColor3 = Color3.new(1, 1, 1)
+		amount.TextSize = 16
+		amount.TextXAlignment = Enum.TextXAlignment.Left
+		if slinky.libraries and slinky.libraries.fonts then slinky.libraries.fonts.track(amount) end
+		amount.Parent = frame
+		bank.Counters[itemType] = {Frame = frame, Label = amount}
+	end
+
+	bank.drawDisplay = function()
+		if not (display.enabled and #bank.Chests > 0) then
+			if bank.UI then
+				bank.StopTint()
+				bank.UI:Destroy()
+				bank.UI, bank.Box, bank.Cap, bank.Sort = nil, nil, nil, nil
+				table.clear(bank.Counters)
+				bank.CounterKey = nil
+			end
+			store.AutoBankTop = nil
+			return
+		end
+		if not bank.UI then bank.buildDisplay() end
+		local ui, box = bank.UI, bank.Box
+		local types = bank.displayTypes()
+		local key = table.concat(types, ',')
+		if key ~= bank.CounterKey then
+			for _, counter in bank.Counters do
+				counter.Frame:Destroy()
+			end
+			table.clear(bank.Counters)
+			for index, itemType in types do
+				bank.addCounter(itemType, index)
+			end
+			bank.CounterKey = key
+		end
+		local totals = {}
+		local folder = bank.personalFolder()
+		if folder then
+			for _, item in folder:GetChildren() do
+				if item:IsA('Accessory') then
+					totals[item.Name] = (totals[item.Name] or 0) + bank.amount(item)
+				end
+			end
+		end
+		for itemType, counter in bank.Counters do
+			local amount = totals[itemType] or 0
+			local text = tostring(amount)
+			if counter.Text ~= text then
+				counter.Text = text
+				counter.Label.Text = text
+				counter.Label.TextTransparency = amount > 0 and 0 or 0.45
+			end
+		end
+		local playerGui = lplr:FindFirstChildOfClass('PlayerGui')
+		local hotbar = playerGui and playerGui:FindFirstChild('hotbar')
+		hotbar = hotbar and hotbar:FindFirstChild('1')
+		local nameTop
+		if hotbar and hotbar:IsA('GuiObject') then
+			nameTop = hotbar.AbsolutePosition.Y + guiService:GetGuiInset().Y - hotbar.AbsoluteSize.Y * 0.885
+			local position = UDim2.fromOffset(0, math.floor(nameTop - 6 - ui.Size.Y.Offset))
+			if ui.Position ~= position then
+				ui.Position = position
+			end
+		end
+		local show = #types > 0 and not clickGuiOpen()
+		if ui.Visible ~= show then
+			ui.Visible = show
+		end
+		local camera = workspace.CurrentCamera
+		local capWidth = math.floor(math.max((camera and camera.ViewportSize.X or 1280) * 0.55, 200))
+		if bank.Cap.MaxSize.X ~= capWidth then
+			bank.Cap.MaxSize = Vector2.new(capWidth, math.huge)
+		end
+		if show then
+			local natural = 8
+			for _, child in box:GetChildren() do
+				if child:IsA('GuiObject') then
+					natural += child.AbsoluteSize.X + 8
+				end
+			end
+			local wrap = natural > capWidth
+			if bank.Sort.Wraps ~= wrap then
+				bank.Sort.Wraps = wrap
+				box.AutomaticSize = wrap and Enum.AutomaticSize.Y or Enum.AutomaticSize.X
+			end
+			local width = wrap and capWidth or 0
+			if box.Size.X.Offset ~= width then
+				box.Size = UDim2.fromOffset(width, 44)
+			end
+		end
+		local boxTop
+		if #types > 0 then
+			local boxHeight = math.max(box.Size.Y.Offset, math.floor(box.AbsoluteSize.Y + 0.5))
+			if nameTop then
+				boxTop = math.floor(nameTop - 6) - boxHeight
+			elseif ui.Position.Y.Offset > 0 then
+				boxTop = ui.Position.Y.Offset + ui.Size.Y.Offset - boxHeight
+			end
+		end
+		store.AutoBankTop = boxTop
+	end
+
+	autoBank = slinky.categories.Inventory:module('AutoBank', {
+		info = function()
+			return bankMode and bankMode.value or nil
+		end,
+		toggled = function(callback)
+			bank.Gen += 1
+			local gen = bank.Gen
+			bank.Request = nil
+			bank.Hold = false
+			bank.HoldClosedAt = nil
+			table.clear(bank.Remotes)
+			if callback then
+				bank.Chests = collection({'personal-chest', 'chest'}, autoBank, bank.addChest, bank.removeChest)
+				autoBank:clean(bankBind.triggered:Connect(function(down)
+					if down ~= false then bank.press(gen) end
+				end))
+				local clickgui = slinky.gui:FindFirstChild('ScaledGui')
+				clickgui = clickgui and clickgui:FindFirstChild('ClickGui')
+				if clickgui then
+					local menuQueued = false
+					autoBank:clean(clickgui:GetPropertyChangedSignal('Visible'):Connect(function()
+						if menuQueued then return end
+						menuQueued = true
+						task.defer(function()
+							menuQueued = false
+							if slinky.threadFix then
+								setthreadidentity(8)
+							end
+							if bank.UI and bank.live(gen) then
+								bank.UI.Visible = (bank.CounterKey or '') ~= '' and not clickgui.Visible
+							end
+						end)
+					end))
+				end
+				repeat
+					local ticked, tickError = pcall(bank.tick, gen)
+					local drawn, drawError = pcall(bank.drawDisplay)
+					if not (ticked and drawn) and not bank.Warned then
+						bank.Warned = true
+						bufferCall('warn', 'autobank.loop', tostring(tickError or drawError))
+					end
+					task.wait(0.1)
+				until not bank.live(gen)
+			else
+				if bank.UI then bank.UI:Destroy() end
+				bank.UI, bank.Box, bank.Cap, bank.Sort = nil, nil, nil, nil
+				table.clear(bank.Counters)
+				bank.CounterKey = nil
+				bank.Chests = {}
+				store.AutoBankTop = nil
+			end
+		end,
+		about = 'Stores your resources in your personal chest.\nAuto stores them whenever you are near one, On bind when you press your key.'
+	})
+	bankMode = autoBank:dropdown('Bank Mode', {
+		choices = {'Auto', 'On bind'},
+		changed = function(val)
+			if bankBind and bankBind.row then
+				bankBind.row.Visible = val == 'On bind'
+			end
+			bank.Request = nil
+		end,
+		about = 'Auto stores your resources whenever you are near a personal chest.\nAfter you open the chest yourself it waits until you walk away.\nOn bind stores them only when you press your Bank bind.'
+	})
+	bankBind = autoBank:keybind('Bank bind', {
+		sub = true,
+		visible = false,
+		about = 'The key that stores your resources.'
+	})
+	bankBind.row.Visible = bankMode.value == 'On bind'
+	range = autoBank:slider('Range', {
+		min = 1,
+		max = 18,
+		default = 18,
+		suffix = 'studs',
+		about = 'How close to a personal chest you have to be to store.'
+	})
+	whitelist = autoBank:list('Whitelist', {
+		default = {'iron', 'gold', 'diamond', 'emerald', 'void_crystal', 'frost_crystal'},
+		placeholder = 'Add a resource...',
+		about = 'The resources to store, by item name (iron, void_crystal or Void Crystal).\nUntick one to keep it in your hands.'
+	})
+	display = autoBank:toggle('Display resources', {
+		default = true,
+		about = 'Shows how much of each resource your personal chest holds, above your hotbar.'
+	})
+end)
+
+--[[ BedAssist
+Aims at and mines the cheapest way into an enemy bed: the block on the way in that takes the fewest
+hits with what you hold, within the block breaker's own reach (18, or the held tool's) and inside
+View Angle.
+
+The way in is a search outward from the bed's own cells, no further than 18 studs from the bed, each
+block costing the hits it takes; on a tie fewer blocks win, then the block nearer the bed, then the
+one already aimed at, then the one nearer you. The bed's own cells are never costed:
+calculateBlockDamage runs the bed plating's damage hook, which wears a plated bed's plating down on
+the client every time it is asked. isBlockBreakable is the game's rule (NoBreak, Team<N>NoBreak,
+Player<id>NoBreak) and leaves your own team's bed out. A bed shield (BedShieldEndTime) zeroes every
+hit on the bed until it runs out. The search runs again every 0.15 s, and at once when the chosen
+block is gone.
+
+What the camera can see is asked with GameQueryUtil's raycast, the game's own, which passes through
+what the game marks as not there to hit (the block highlight, the health bar, a bed shield's dome).
+The hit has to land in the very cell aimed at: a bed is one part over two cells, and the engine
+merges neighbouring blocks into shared parts. A bed is aimed at only on its open faces.
+
+Shake is the AimAssist one: a random angle off the aim point, 5 degrees at 100%, made of a wander
+that re-rolls every 15-45 ms and per-frame noise, split 60/40. In Camera mode last frame's shake
+comes off before the turn and this frame's hangs on after it, outside the smoothing, where a fast
+shake would average out to almost nothing; in Mouse mode it rides in the move. With mobile controls
+the game's Shift Lock (MobileShiftLockController) puts its savedFrame back before every camera
+update, which threw the turn away, so the turn is written into savedFrame as well. Mouse needs a
+mouse and the executor's mousemoverel, and comes first in the list where it exists, since the
+dropdown starts on the first entry whatever Default says.
+
+Auto Mine is the game's own BlockBreaker.hitBlock, so the game's checks on a hit (a stun, smoke,
+your team's bed defense) and AutoTool's hook still apply. It hits only with the crosshair on the
+chosen block, never while you hold the button yourself, and no faster than the breaker's cooldown,
+which hitBlock leaves to its caller. ]]
+run(function()
+	if exec.skip('BedAssist') then return end
+	local bedAssist
+	local aimMode
+	local aimSpeed
+	local range
+	local viewAngle
+	local shake
+	local strafeIncrease
+	local limitItem
+	local autoMine
+	local mineBed
+
+	local nextSearch = 0
+	local target, targetBed, targetPosition
+	local random = Random.new()
+
+	local shakemax = 5
+	local shakeoffset, shaketarget, shakestamp = Vector2.zero, Vector2.zero, 0
+	local shakeapplied = CFrame.identity
+	local shakeRotation = function(dt)
+		if shake.value <= 0 then
+			shakeoffset, shaketarget = Vector2.zero, Vector2.zero
+			return CFrame.identity
+		end
+		if os.clock() >= shakestamp then
+			shakestamp = os.clock() + random:NextNumber(0.015, 0.045)
+			shaketarget = Vector2.new(random:NextNumber(-1, 1), random:NextNumber(-1, 1))
+		end
+		shakeoffset = shakeoffset:Lerp(shaketarget, math.min(dt * 45, 1))
+		local noise = Vector2.new(random:NextNumber(-1, 1), random:NextNumber(-1, 1))
+		local offset = (shakeoffset * 0.6) + (noise * 0.4)
+		local amount = math.rad(shakemax * (shake.value / 100))
+		return CFrame.Angles(offset.Y * amount, offset.X * amount, 0)
+	end
+	local SIDES = {Vector3.xAxis, -Vector3.xAxis, Vector3.yAxis, -Vector3.yAxis, Vector3.zAxis, -Vector3.zAxis}
+	local POINTS = {Vector3.zero}
+	for _, side in SIDES do
+		table.insert(POINTS, side * 1.35)
+	end
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local reach = function()
+		return math.min(range.value, bedwars.BlockBreaker:getRange())
+	end
+
+	local shielded = function(bed)
+		return (bed:GetAttribute('BedShieldEndTime') or 0) > workspace:GetServerTimeNow()
+	end
+
+	local aimPoint = function(block, cell, direction)
+		local origin = gameCamera.CFrame.Position
+		local position = cell * 3
+		local isBed = collectionService:HasTag(block, 'bed')
+		local cone = math.cos(math.rad(viewAngle.value))
+		for _, offset in POINTS do
+			if isBed and (offset == Vector3.zero or getPlacedBlock(position + offset.Unit * 3)) then continue end
+			local toPoint = position + offset - origin
+			if toPoint.Magnitude > 0.001 and toPoint.Unit:Dot(direction) >= cone then
+				local hit = bedwars.QueryUtil:raycast(origin, toPoint.Unit * (toPoint.Magnitude + 3), rayParams)
+				if hit and (hit.Instance == block or hit.Instance:IsDescendantOf(block))
+					and bedwars.BlockController:getBlockPosition(hit.Position - hit.Normal * 0.1) == cell then
+					return hit.Position
+				end
+			end
+		end
+		return nil
+	end
+
+	local cheapestWay = function(bed, direction)
+		local controller = bedwars.BlockController
+		local blocks = controller:getStore()
+		local handler = controller:getHandlerRegistry():getHandler(bed.Name)
+		local cells = handler and handler:getContainedPositions(bed) or {controller:getBlockPosition(bed.Position)}
+		local bedCells, queue, costs, depths, visited = {}, {}, {}, {}, {}
+		for _, cell in cells do
+			bedCells[cell] = true
+			if blocks:getBlockAt(cell) == bed then
+				costs[cell], depths[cell] = 0, 0
+				table.insert(queue, {cell = cell, cost = 0, depth = 0})
+			end
+		end
+		local origin = entitylib.character.RootPart.Position
+		local limit = reach()
+		local healthbar = bedwars.BlockBreaker.blockHealthbar
+		local bestBlock, bestPosition
+		local bestCost, bestDepth, bestNear, bestDistance = math.huge, math.huge, math.huge, math.huge
+
+		for _ = 1, 512 do
+			local index, node
+			for i, v in queue do
+				if not node or v.cost < node.cost or (v.cost == node.cost and v.depth < node.depth) then
+					index, node = i, v
+				end
+			end
+			if not node or node.cost > bestCost then break end
+			table.remove(queue, index)
+			if visited[node.cell] then continue end
+			visited[node.cell] = true
+
+			local block = blocks:getBlockAt(node.cell)
+			local position = node.cell * 3
+			local distance = (origin - position).Magnitude
+			local near = math.huge
+			for _, cell in cells do
+				near = math.min(near, (node.cell - cell).Magnitude)
+			end
+			if block and distance <= limit and aimPoint(block, node.cell, direction)
+				and (node.cost < bestCost or node.depth < bestDepth or (node.depth == bestDepth and (near < bestNear
+				or (near == bestNear and ((block == target and bestBlock ~= target)
+				or ((block == target) == (bestBlock == target) and distance < bestDistance)))))) then
+				bestBlock, bestPosition = block, position
+				bestCost, bestDepth, bestNear, bestDistance = node.cost, node.depth, near, distance
+			end
+
+			for _, side in SIDES do
+				local nextCell = node.cell + side
+				if visited[nextCell] or bedCells[nextCell] or (nextCell * 3 - bed.Position).Magnitude > 18 then continue end
+				local nextBlock = blocks:getBlockAt(nextCell)
+				local meta = nextBlock and bedwars.ItemMeta[nextBlock.Name]
+				if not (meta and meta.block) or not controller:isBlockBreakable({blockPosition = nextCell}, lplr) then continue end
+				local damage = controller:calculateBlockDamage(lplr, {blockPosition = nextCell})
+				if not damage or damage <= 0 then continue end
+				local data = blocks:getBlockData(nextCell)
+				local health = data and data:GetAttribute(healthbar:getHealthKey(nextBlock))
+					or nextBlock:GetAttribute('Health') or meta.block.health or 10
+				local cost = node.cost + math.max(math.ceil(health / damage), 1)
+				local depth = node.depth + 1
+				if cost < (costs[nextCell] or math.huge) or (cost == costs[nextCell] and depth < depths[nextCell]) then
+					costs[nextCell], depths[nextCell] = cost, depth
+					table.insert(queue, {cell = nextCell, cost = cost, depth = depth})
+				end
+			end
+		end
+		return bestBlock, bestPosition, bestCost, bestDepth, bestDistance
+	end
+
+	local standDown = function()
+		local hand = store.hand
+		local held = hand and hand.tool and bedwars.ItemMeta[hand.tool.Name]
+		return not entitylib.isAlive or store.matchState ~= 1 or lplr:GetAttribute('Spectator')
+			or lplr:GetAttribute('DenyBlockBreak') or inputService:GetFocusedTextBox() or guiService.MenuIsOpen
+			or bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN)
+			or (limitItem.enabled and not (held and held.breakBlock))
+	end
+
+	local step = function(dt, maid, beds)
+		if standDown() then
+			target, targetBed, targetPosition, nextSearch = nil, nil, nil, 0
+			return
+		end
+		local mouse = inputService.MouseEnabled and inputService:GetMouseLocation() or gameCamera.ViewportSize / 2
+		local mouseRay = gameCamera:ViewportPointToRay(mouse.X, mouse.Y)
+		rayParams.FilterDescendantsInstances = {lplr.Character, gameCamera}
+
+		if tick() >= nextSearch or (target and not target.Parent) then
+			local origin = entitylib.character.RootPart.Position
+			local controller = bedwars.BlockController
+			local bestBlock, bestBed, bestPosition
+			local bestCost, bestDepth, bestDistance = math.huge, math.huge, math.huge
+			for _, bed in beds do
+				if not bed.Parent or shielded(bed) or (bed.Position - origin).Magnitude > range.value + 3
+					or not controller:isBlockBreakable({blockPosition = controller:getBlockPosition(bed.Position)}, lplr) then
+					continue
+				end
+				local block, position, cost, depth, distance = cheapestWay(bed, mouseRay.Direction)
+				if block and (cost < bestCost or (cost == bestCost and (depth < bestDepth
+					or (depth == bestDepth and distance < bestDistance)))) then
+					bestBlock, bestBed, bestPosition = block, bed, position
+					bestCost, bestDepth, bestDistance = cost, depth, distance
+				end
+			end
+			target, targetBed, targetPosition, nextSearch = bestBlock, bestBed, bestPosition, tick() + 0.15
+		end
+
+		if not (target and target.Parent and targetBed and targetBed.Parent) or shielded(targetBed)
+			or (target == targetBed and not mineBed.enabled)
+			or (entitylib.character.RootPart.Position - targetPosition).Magnitude > reach() then
+			return
+		end
+		local point = aimPoint(target, bedwars.BlockController:getBlockPosition(targetPosition), mouseRay.Direction)
+		if not point then return end
+
+		local speed = aimSpeed.value + ((strafeIncrease.enabled
+			and (inputService:IsKeyDown(Enum.KeyCode.A) or inputService:IsKeyDown(Enum.KeyCode.D))) and 10 or 0)
+		local alpha = 1 - math.exp(-speed * dt)
+		local turned = false
+		if aimMode.value == 'Mouse' then
+			local origin = gameCamera.CFrame.Position
+			local shaken = origin + (CFrame.lookAt(origin, point) * shakeRotation(dt)).LookVector * (point - origin).Magnitude
+			local screen, visible = gameCamera:WorldToViewportPoint(shaken)
+			if visible then
+				local delta = (Vector2.new(screen.X, screen.Y) - mouse) * alpha
+				mousemoverel(delta.X, delta.Y)
+			end
+		else
+			local base = gameCamera.CFrame * shakeapplied:Inverse()
+			local from = base:VectorToWorldSpace(gameCamera.CFrame:VectorToObjectSpace(mouseRay.Direction))
+			local direction = (point - base.Position).Unit
+			local axis = from:Cross(direction)
+			if axis.Magnitude > 1e-4 then
+				local turn = CFrame.fromAxisAngle(axis.Unit, math.acos(math.clamp(from:Dot(direction), -1, 1)) * alpha)
+				base = CFrame.new(base.Position) * turn * base.Rotation
+			end
+			shakeapplied = shakeRotation(dt)
+			gameCamera.CFrame = base * shakeapplied
+			local shiftLock = bedwars.MobileShiftLockController
+			if shiftLock and shiftLock.savedFrame then
+				shiftLock.savedFrame = gameCamera.CFrame
+			end
+			turned = true
+		end
+
+		local breaker = bedwars.BlockBreaker
+		if autoMine.enabled and not inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			and tick() - breaker.lastHitTime >= breaker:getCooldown() then
+			mouseRay = gameCamera:ViewportPointToRay(mouse.X, mouse.Y)
+			local info = breaker.clientManager:getBlockSelector():getMouseInfo(1, {ray = mouseRay, range = reach()})
+			if info and info.target and info.target.blockInstance == target then
+				maid:DoCleaning()
+				breaker:hitBlock(maid, mouseRay)
+			end
+		end
+		return turned
+	end
+
+	bedAssist = slinky.categories.World:module('BedAssist', {
+		toggled = function(callback)
+			if callback then
+				local beds = collection('bed', bedAssist)
+				local maid = getmetatable(bedwars.BlockBreaker.maid).new()
+				bedAssist:clean(function()
+					maid:DoCleaning()
+				end)
+				bedAssist:clean(runService.Heartbeat:Connect(function(dt)
+					if not step(dt, maid, beds) then
+						shakeapplied = CFrame.identity
+					end
+				end))
+			else
+				target, targetBed, targetPosition, nextSearch = nil, nil, nil, 0
+				shakeapplied = CFrame.identity
+				shakeoffset, shaketarget = Vector2.zero, Vector2.zero
+			end
+		end,
+		about = 'Aims at and mines the easiest way into an enemy bed.\nUses your normal reach and mining speed.'
+	})
+
+	local aimModes = {'Camera'}
+	if inputService.MouseEnabled and exec.MouseMove then
+		table.insert(aimModes, 1, 'Mouse')
+	end
+	aimMode = bedAssist:dropdown('Aim Mode', {
+		choices = aimModes,
+		default = aimModes[1],
+		about = 'Camera turns your view.\nMouse moves your mouse instead.'
+	})
+	aimSpeed = bedAssist:slider('Aim Speed', {
+		min = 1,
+		max = 20,
+		default = 10,
+		about = 'How fast it turns to the block.'
+	})
+	range = bedAssist:slider('Range', {
+		min = 1,
+		max = 30,
+		default = 18,
+		suffix = 'studs',
+		about = 'How far away a block can be.\nNever past your normal reach.'
+	})
+	viewAngle = bedAssist:slider('View Angle', {
+		min = 5,
+		max = 180,
+		default = 60,
+		suffix = '°',
+		about = 'How far from your crosshair a block can be.\n180 means any direction.'
+	})
+	shake = bedAssist:slider('Shake', {
+		label = 'Randomization',
+		min = 0,
+		max = 100,
+		default = 3,
+		suffix = '%',
+		about = 'Adds a bit of random wobble to your aim.\n0 is dead centre, 100 is a full 5 degrees off.'
+	})
+	strafeIncrease = bedAssist:toggle('Strafe Increase', {
+		default = true,
+		about = 'Turns faster while you strafe (A or D held).'
+	})
+	limitItem = bedAssist:toggle('Limit to Item', {
+		default = true,
+		about = 'Only works while you hold a mining tool.'
+	})
+	autoMine = bedAssist:toggle('Auto Mine', {
+		default = true,
+		about = 'Mines the block once your crosshair is on it.\nTurn off to only aim.'
+	})
+	mineBed = bedAssist:toggle('Mine Bed', {
+		default = true,
+		about = 'Also mines the bed once it is open.\nTurn off to stop after the defense.'
+	})
+end)
+
+--[[ GeneratorESP
+A card over each generator with a row per resource: its icon, its tier in the resource's colour and
+how many lie there now; Show Tier and Show Amount take either away. Show Timer adds the time to the
+next drop to every row, or max once the generator is full. A diamond, emerald or gold generator has
+one row. A base has one for iron and one each for the diamonds and emeralds its upgrades add; the
+diamond row shows the tier of the team's diamond upgrade. Mode stacks the rows of a base (Vertical, in
+columns) or puts them side by side (Horizontal). Priority Only leaves out empty generators and your
+own team's.
+
+Highlight Full turns a card red while its generator makes nothing: it is full, a shared one is
+disrupted or its drop is STUCK_SECONDS late, or a base holds something and got nothing new for that
+long. A base has one limit for everything together, so its iron stops the diamonds and emeralds too
+until somebody walks in; at tier 3 that takes under two minutes (390 iron, 6 diamonds
+and 4 emeralds, then nothing for 45 s). Drops kept for another player fill it without being counted
+here, which is what the late drop is for.
+
+The card is the draggable overlays' look, Target Info's: near-black, mostly opaque, a faint white edge,
+so it reads on snow as well. Its transparency is saved as Card Transparency, since every old profile
+holds Transparency at 0.5, which turns the card grey there.
+
+Every generator is a part tagged Generator with GeneratorLevel, MaxStackSize and an Id. ItemType and
+NextDropTime (server time) are only on the shared ones; a base's Id names its team, as does the
+TeamOreGeneratorVisualizer value with the same id. What a base makes stands on the board the server
+puts on it, one frame per resource under TimerHolder with its Icon and, in Timer, the time between
+two drops; the store holds every team's upgrades. MaxStackSize is one stack on a shared generator and
+everything together on a base (391 iron, 5 diamonds and 4 emeralds were full at 400). What lies there
+are ItemDrop parts marked OreGenDrop, right under the generator: the shared ones merge into one part
+and count in Amount, a team's diamonds stay single parts. A drop kept for another player
+(OwnerOnlyUserId) is invisible to you and not counted.
+
+The cards are BillboardGuis, so they move with the camera on their own; a pass five times a second
+reads the drops and writes only what changed. The columns have fixed widths by the number of
+characters, so a card holds still while it counts. They hide while Pistonware's menu is open. ]]
+run(function()
+	local generatorESP
+	local mode
+	local scale
+	local transparency
+	local showAmount
+	local showTier
+	local showTimer
+	local highlightFull
+	local priorityOnly
+	local reference = {}
+	local folder
+
+	local ORES = {'iron', 'gold', 'diamond', 'emerald'}
+	local ORE_COLORS = {
+		iron = Color3.fromRGB(235, 235, 235),
+		gold = Color3.fromRGB(255, 200, 40),
+		diamond = Color3.fromRGB(85, 200, 255),
+		emerald = Color3.fromRGB(75, 240, 120)
+	}
+
+	local STUCK_SECONDS = 5
+	local CARD_COLOR, CARD_EDGE = Color3.fromRGB(16, 16, 16), Color3.new(1, 1, 1)
+	local FULL_COLOR, FULL_EDGE = Color3.fromRGB(150, 22, 26), Color3.fromRGB(255, 90, 90)
+
+	local raise = function()
+		if slinky.threadFix then
+			setthreadidentity(8)
+		end
+	end
+
+	pcall(function()
+		folder = Instance.new('Folder')
+		folder.Name = 'GeneratorESP'
+		folder.Parent = slinky.gui
+	end)
+
+	local icons = {}
+	local iconOf = function(ore)
+		if not icons[ore] then
+			local ok, icon = pcall(bedwars.getIcon, {itemType = ore}, true)
+			icons[ore] = ok and type(icon) == 'string' and icon ~= '' and icon or nil
+		end
+		return icons[ore] or ''
+	end
+
+	local newText = function(parent, name, order, size, role, color)
+		local label = Instance.new('TextLabel')
+		label.Name = name
+		label.BackgroundTransparency = 1
+		label.BorderSizePixel = 0
+		label.LayoutOrder = order
+		label.Size = UDim2.fromOffset(0, 18)
+		label.Text = ''
+		label.TextColor3 = color
+		label.TextSize = size
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Visible = false
+		slinky.libraries.fonts.track(label, role)
+		label.Parent = parent
+		return label
+	end
+
+	local newList = function(parent, direction, gap)
+		local list = Instance.new('UIListLayout')
+		list.FillDirection = direction
+		list.Padding = UDim.new(0, gap)
+		list.SortOrder = Enum.SortOrder.LayoutOrder
+		list.VerticalAlignment = Enum.VerticalAlignment.Center
+		list.Parent = parent
+		return list
+	end
+
+	local round = function(obj, radius)
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0, radius)
+		corner.Parent = obj
+	end
+
+	local sizeCard = function(ref)
+		ref.Zoom.Scale = scale.value
+		ref.Board.Size = UDim2.fromOffset(420 * scale.value, 110 * scale.value)
+	end
+
+	local newCard = function(instance, ref)
+		local board = Instance.new('BillboardGui')
+		board.Name = 'Generator'
+		board.AlwaysOnTop = true
+		board.ClipsDescendants = false
+		board.Enabled = false
+		board.SizeOffset = Vector2.new(0, 0.5)
+		board.StudsOffsetWorldSpace = Vector3.new(0, -3, 0)
+		board.Adornee = instance
+		local card = Instance.new('Frame')
+		card.Name = 'Card'
+		card.AnchorPoint = Vector2.new(0.5, 1)
+		card.AutomaticSize = Enum.AutomaticSize.XY
+		card.BackgroundColor3 = CARD_COLOR
+		card.BackgroundTransparency = transparency.value
+		card.BorderSizePixel = 0
+		card.Position = UDim2.fromScale(0.5, 1)
+		card.Size = UDim2.new()
+		card.Parent = board
+		round(card, 9)
+		local padding = Instance.new('UIPadding')
+		padding.PaddingLeft = UDim.new(0, 6)
+		padding.PaddingRight = UDim.new(0, 9)
+		padding.PaddingTop = UDim.new(0, 3)
+		padding.PaddingBottom = UDim.new(0, 3)
+		padding.Parent = card
+		ref.List = newList(card, Enum.FillDirection.Vertical, 0)
+		ref.Across = false
+		local border = Instance.new('UIStroke')
+		border.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		border.Color = CARD_EDGE
+		border.Transparency = 0.9
+		border.Parent = card
+		local zoom = Instance.new('UIScale')
+		zoom.Parent = card
+		ref.Board, ref.Card, ref.Border, ref.Zoom, ref.Rows, ref.Red = board, card, border, zoom, {}, false
+		sizeCard(ref)
+		board.Parent = folder
+	end
+
+	local setText = function(row, key, text, width)
+		if row[key..'Text'] ~= text then
+			row[key..'Text'] = text
+			row[key].Text = text or ''
+			row[key].Visible = text ~= nil
+		end
+		if width and row[key..'Width'] ~= width then
+			row[key..'Width'] = width
+			row[key].Size = UDim2.fromOffset(width, 18)
+		end
+	end
+
+	--[[ The game's icons have a wide empty edge, so the picture is larger than the slot it sits in. ]]
+	local newRow = function(ref, ore)
+		local color = ORE_COLORS[ore] or ORE_COLORS.iron
+		local frame = Instance.new('Frame')
+		frame.Name = ore
+		frame.AutomaticSize = Enum.AutomaticSize.X
+		frame.BackgroundTransparency = 1
+		frame.LayoutOrder = table.find(ORES, ore) or #ORES + 1
+		frame.Size = UDim2.fromOffset(0, 24)
+		newList(frame, Enum.FillDirection.Horizontal, 6)
+		local slot = Instance.new('Frame')
+		slot.BackgroundTransparency = 1
+		slot.LayoutOrder = 1
+		slot.Size = UDim2.fromOffset(24, 24)
+		slot.Parent = frame
+		local icon = Instance.new('ImageLabel')
+		icon.AnchorPoint = Vector2.new(0.5, 0.5)
+		icon.BackgroundTransparency = 1
+		icon.Image = iconOf(ore)
+		icon.Position = UDim2.fromScale(0.5, 0.5)
+		icon.ScaleType = Enum.ScaleType.Fit
+		icon.Size = UDim2.fromOffset(36, 36)
+		icon.Parent = slot
+		local row = {
+			Frame = frame,
+			Tier = newText(frame, 'Tier', 2, 15, 'Medium', color),
+			Count = newText(frame, 'Count', 3, 16, 'SemiBold', Color3.new(1, 1, 1)),
+			Left = newText(frame, 'Left', 4, 14, 'Medium', Color3.fromRGB(175, 175, 175))
+		}
+		row.Count.TextXAlignment = Enum.TextXAlignment.Right
+		row.Left.TextXAlignment = Enum.TextXAlignment.Right
+		ref.Rows[ore] = row
+		frame.Parent = ref.Card
+		return row
+	end
+
+	local remove = function(instance)
+		local ref = reference[instance]
+		reference[instance] = nil
+		if ref and ref.Board then
+			raise()
+			pcall(ref.Board.Destroy, ref.Board)
+		end
+	end
+
+	local add = function(instance)
+		if instance:IsA('BasePart') and not reference[instance] then
+			reference[instance] = {Amounts = {}, Before = {}, DropAt = {}, NextLook = 0}
+		end
+	end
+
+	local teamOf = function(id)
+		for _, value in collectionService:GetTagged('TeamOreGeneratorVisualizer') do
+			if value:GetAttribute('id') == id then
+				return tostring(value:GetAttribute('teamId'))
+			end
+		end
+		return id:match('^(%w+)_generator')
+	end
+
+	--[[ What a generator is and makes, looked at once a second: Ore for a shared one, else Team and,
+	in Makes, the resources on its board with the seconds between two drops. One that appears while
+	watching was just bought, and its first drop comes one such time later. ]]
+	local look = function(instance, ref)
+		local id = tostring(instance:GetAttribute('Id') or '')
+		local ore = instance:GetAttribute('ItemType')
+		if type(ore) ~= 'string' or ore == '' then
+			ore = id:match('^(%a+)_%d+$')
+			ore = ORE_COLORS[ore] and ore or nil
+		end
+		ref.Ore = ore
+		ref.Team = not ore and teamOf(id) or nil
+		if not ref.Team then return end
+		local makes = {iron = true}
+		local holder = instance:FindFirstChild('TimerHolder', true)
+		for _, entry in holder and holder:GetChildren() or {} do
+			local icon, timer = entry:FindFirstChild('Icon', true), entry:FindFirstChild('Timer', true)
+			for _, name in ORES do
+				if icon and icon:IsA('ImageLabel') and icon.Image == iconOf(name) then
+					makes[name] = timer and timer:IsA('TextLabel') and tonumber(timer.Text:match('[%d%.]+')) or true
+					if ref.Makes and not ref.Makes[name] then
+						ref.DropAt[name] = workspace:GetServerTimeNow()
+					end
+				end
+			end
+		end
+		ref.Makes = makes
+	end
+
+	local sameTeam = function(team)
+		local mine = lplr:GetAttribute('Team')
+		if mine == nil or team == nil then return false end
+		return mine == team or (tonumber(mine) ~= nil and tonumber(mine) == tonumber(team))
+	end
+
+	local countDrops = function()
+		for _, ref in reference do
+			table.clear(ref.Amounts)
+		end
+		for _, drop in collectionService:GetTagged('ItemDrop') do
+			if drop:GetAttribute('OreGenDrop') ~= true or not drop:IsA('BasePart') then continue end
+			local owner = drop:GetAttribute('OwnerOnlyUserId')
+			if owner ~= nil and owner ~= lplr.UserId then continue end
+			local fromTeam = drop:GetAttribute('TeamGeneratorItemDrop') == true
+			local ore, at = drop.Name, drop.Position
+			local best, bestDistance
+			for instance, ref in reference do
+				if fromTeam and not ref.Team or not fromTeam and ref.Ore ~= ore then continue end
+				local offset = at - instance.Position
+				local distance = Vector3.new(offset.X, 0, offset.Z).Magnitude
+				if distance <= 6 and math.abs(offset.Y) <= 14 and (not best or distance < bestDistance) then
+					best, bestDistance = ref, distance
+				end
+			end
+			if best then
+				best.Amounts[ore] = (best.Amounts[ore] or 0) + (tonumber(drop:GetAttribute('Amount')) or 1)
+			end
+		end
+		for _, ref in reference do
+			for _, ore in ref.Team and ORES or {} do
+				local amount = ref.Amounts[ore] or 0
+				if ref.Before[ore] and amount > ref.Before[ore] then
+					ref.DropAt[ore] = workspace:GetServerTimeNow()
+				end
+				if amount > (ref.Before[ore] or 0) then ref.LastDrop = os.clock() end
+				ref.Before[ore] = amount
+			end
+		end
+	end
+
+	--[[ Full: a shared generator counts its own stack, a base all it holds together. ]]
+	local isFull = function(instance, ref)
+		local cap, held = instance:GetAttribute('MaxStackSize'), 0
+		for _, amount in ref.Amounts do
+			held += amount
+		end
+		return type(cap) == 'number' and cap > 0 and held >= cap, held
+	end
+
+	local isStopped = function(instance, ref)
+		if store.matchState ~= 1 then return false end
+		local full, held = isFull(instance, ref)
+		if full then return true end
+		if ref.Ore then
+			local at = instance:GetAttribute('NextDropTime')
+			return instance:GetAttribute('Disrupted') == true
+				or type(at) == 'number' and at > 0 and workspace:GetServerTimeNow() - at > STUCK_SECONDS
+		end
+		return held > 0 and ref.LastDrop ~= nil and os.clock() - ref.LastDrop > STUCK_SECONDS
+	end
+
+	--[[ The time to the next drop, or max when full. A shared one has NextDropTime. On a base it runs
+	from the last drop seen, waiting at 0 a little since real drops come some 8% later than the board
+	says; it is the plain time between two drops before that, or when they come faster than every 2 s. ]]
+	local timerOf = function(instance, ref, ore)
+		if isFull(instance, ref) then return 'max' end
+		if ref.Ore then
+			local at = instance:GetAttribute('NextDropTime')
+			if type(at) ~= 'number' or at == math.huge or instance:GetAttribute('Disrupted') == true then return nil end
+			return math.max(math.floor(at - workspace:GetServerTimeNow()), 0)..'s'
+		end
+		local every = ref.Makes and ref.Makes[ore]
+		if type(every) ~= 'number' then return nil end
+		if every < 2 then return string.format('%.1fs', every) end
+		local left = ref.DropAt[ore] and ref.DropAt[ore] + every - workspace:GetServerTimeNow()
+		return math.floor(left and left > -3 - every * 0.15 and math.max(left, 0) or every)..'s'
+	end
+
+	local rowsOf = function(ref)
+		if ref.Ore then return {ref.Ore} end
+		local list = {}
+		for _, ore in ref.Team and ORES or {} do
+			if ref.Makes and ref.Makes[ore] or (ref.Amounts[ore] or 0) > 0 then
+				table.insert(list, ore)
+			end
+		end
+		return list
+	end
+
+	local draw = function(instance, ref, state)
+		local list = rowsOf(ref)
+		local total, digits = 0, 1
+		for _, ore in list do
+			local amount = ref.Amounts[ore] or 0
+			total += amount
+			digits = math.max(digits, #tostring(amount))
+		end
+		local visible = #list > 0
+			and not (priorityOnly.enabled and (total == 0 or sameTeam(ref.Team)))
+		if not visible then
+			if ref.Board and ref.Board.Enabled then ref.Board.Enabled = false end
+			return
+		end
+		if not ref.Board then newCard(instance, ref) end
+		local red = highlightFull.enabled and isStopped(instance, ref)
+		if ref.Red ~= red then
+			ref.Red = red
+			ref.Card.BackgroundColor3 = red and FULL_COLOR or CARD_COLOR
+			ref.Border.Color = red and FULL_EDGE or CARD_EDGE
+			ref.Border.Transparency = red and 0.35 or 0.9
+		end
+
+		local upgrades = state and state.Bedwars and state.Bedwars.teamUpgrades
+		upgrades = upgrades and ref.Team and upgrades[ref.Team] or {}
+		for ore, row in ref.Rows do
+			if row.Frame.Visible and not table.find(list, ore) then row.Frame.Visible = false end
+		end
+		local level = instance:GetAttribute('GeneratorLevel')
+		local tiers, timers, longest = {}, {}, 3
+		for _, ore in list do
+			local tier = level
+			if ref.Team and ore == 'diamond' then tier = upgrades.DIAMOND_GENERATOR end
+			tiers[ore] = showTier.enabled and type(tier) == 'number' and tier or nil
+			timers[ore] = showTimer.enabled and timerOf(instance, ref, ore) or nil
+			longest = math.max(longest, timers[ore] and #timers[ore] or 0)
+		end
+		local across = mode.value == 'Horizontal'
+		if ref.Across ~= across then
+			ref.Across = across
+			ref.List.FillDirection = across and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
+			ref.List.Padding = UDim.new(0, across and 10 or 0)
+		end
+		for _, ore in list do
+			local row = ref.Rows[ore] or newRow(ref, ore)
+			if not row.Frame.Visible then row.Frame.Visible = true end
+			local tier, count = tiers[ore], tostring(ref.Amounts[ore] or 0)
+			setText(row, 'Tier', tier and 'T'..tier or not across and next(tiers) and '' or nil, 20)
+			setText(row, 'Count', showAmount.enabled and count or nil, (across and #count or digits) * 9 + 2)
+			setText(row, 'Left', timers[ore] or not across and next(timers) and '' or nil,
+				(across and math.max(#(timers[ore] or ''), 3) or longest) * 8 + 4)
+		end
+		if not ref.Board.Enabled then ref.Board.Enabled = true end
+	end
+
+	local step = function()
+		local now = os.clock()
+		for instance, ref in reference do
+			if now >= ref.NextLook then
+				ref.NextLook = now + 1
+				look(instance, ref)
+			end
+		end
+		countDrops()
+		local ok, state = pcall(function() return bedwars.Store:getState() end)
+		raise()
+		for instance, ref in reference do
+			pcall(draw, instance, ref, ok and state or nil)
+		end
+	end
+
+	generatorESP = slinky.categories.Render:module('GeneratorESP', {
+		toggled = function(callback)
+			raise()
+			if callback then
+				local scaledGui = slinky.gui:FindFirstChild('ScaledGui')
+				local clickGui = scaledGui and scaledGui:FindFirstChild('ClickGui')
+				if clickGui then
+					local syncFolder = function()
+						raise()
+						pcall(function()
+							folder.Parent = (not clickGui.Visible) and slinky.gui or nil
+						end)
+					end
+					syncFolder()
+					generatorESP:clean(clickGui:GetPropertyChangedSignal('Visible'):Connect(function()
+						task.defer(function()
+							if generatorESP.enabled then syncFolder() end
+						end)
+					end))
+				end
+				for _, instance in collectionService:GetTagged('Generator') do
+					add(instance)
+				end
+				generatorESP:clean(collectionService:GetInstanceAddedSignal('Generator'):Connect(add))
+				generatorESP:clean(collectionService:GetInstanceRemovedSignal('Generator'):Connect(function(instance)
+					task.defer(remove, instance)
+				end))
+				generatorESP:clean(task.spawn(function()
+					while generatorESP.enabled do
+						pcall(step)
+						task.wait(0.2)
+					end
+				end))
+			else
+				table.clear(reference)
+				pcall(function()
+					folder:ClearAllChildren()
+					folder.Parent = slinky.gui
+				end)
+			end
+		end,
+		about = 'Shows how much lies in each generator.\nCan show its tier and the time to the next drop.'
+	})
+
+	mode = generatorESP:dropdown('Mode', {
+		choices = {'Vertical', 'Horizontal'},
+		about = 'Vertical stacks the resources of a base, Horizontal puts them side by side.'
+	})
+	scale = generatorESP:slider('Scale', {
+		min = 0.1,
+		max = 1.5,
+		decimal = 10,
+		default = 1,
+		changed = function()
+			raise()
+			for _, ref in reference do
+				if ref.Board then sizeCard(ref) end
+			end
+		end,
+		suffix = 'x',
+		about = 'How big the cards are.'
+	})
+	transparency = generatorESP:slider('Card Transparency', {
+		label = 'Transparency',
+		min = 0,
+		max = 1,
+		decimal = 100,
+		default = 0.15,
+		changed = function(value)
+			raise()
+			for _, ref in reference do
+				if ref.Card then ref.Card.BackgroundTransparency = value end
+			end
+		end,
+		about = 'How see-through the cards are.'
+	})
+	showAmount = generatorESP:toggle('Show Amount', {
+		default = true,
+		about = 'Shows how many of each resource lie there.'
+	})
+	showTier = generatorESP:toggle('Show Tier', {
+		default = true,
+		about = 'Shows the tier of each generator.'
+	})
+	showTimer = generatorESP:toggle('Show Timer', {
+		about = 'Shows the time to the next drop, or max when it is full.'
+	})
+	highlightFull = generatorESP:toggle('Highlight Full', {
+		default = true,
+		about = 'Turns a generator red while it is full or stuck.'
+	})
+	priorityOnly = generatorESP:toggle('Priority Only', {
+		about = "Hides empty generators and your own team's."
+	})
+
+	slinky:clean(function()
+		if folder then folder:Destroy() end
+	end)
+end)
+
+--[[ ItemESP
+Boxes dropped items through walls: each item on the Item types list in its own colour, every other
+item in Default color while Highlight all items is on, with the stack size beside the box. Iron is
+the exception: it lies everywhere, so it shows only while it is on the list. Wren's
+shadow coins, models the game builds for the collectable coin and tags shadow_coin rather than item
+drops, are boxed in their own colour. Drops beyond Range from you (from the camera while you have no
+character), below Y -200, or held by AutoBank (PistonwareBankOwner, set after the drop appears) are
+not shown.
+
+The boxes are BoxHandleAdornments on the drop's own part, so they follow it as it settles. The count
+is a label on the GUI moved every rendered frame from WorldToViewportPoint, hidden while
+Pistonware's menu is open; a single item gets none unless Show Name or Show Distance asks for one.
+Colours are read once a frame, so a rainbow colour keeps moving, and boxes and labels are written
+only when something changed.
+
+The list's catalog is the game's item list from the decompiled client, names in title case and a
+name several items share spelt out from each id; the first time it is asked for, any ItemMeta item
+not in it joins under its displayName. A menu without the click-to-add list gets a typed Item types
+list that shows only what it names, one colour for every item, and Resource Colors for iron, gold,
+diamond and emerald.
+
+A profile from before the click-to-add list is converted once on load. A typed list that named items
+becomes the list and Highlight all items goes off; an empty one becomes the four resources (none
+with Resource Colors off) with Highlight all items on. Changed resource colours carry over, and a
+Color still on the menu's orange (243, 93, 18) becomes white. An entry holding Item Types or
+Highlight all items, or neither of the typed list's keys, is not converted. ]]
+run(function()
+	local itemESP
+	local range
+	local scale
+	local showCount
+	local types = {}
+	local highlightAll
+	local itemColor
+	local distance
+	local showName
+	local wrenCoins
+	local coinColor
+	local resourceColors
+	local ironColor
+	local goldColor
+	local diamondColor
+	local emeraldColor
+	local reference = {}
+	local resources = {}
+	local folder
+	local listMode = false
+
+	local RESOURCES = {
+		{Id = 'iron', Key = 'Iron Color', Color = Color3.fromRGB(230, 230, 230)},
+		{Id = 'gold', Key = 'Gold Color', Color = Color3.fromRGB(255, 175, 20)},
+		{Id = 'diamond', Key = 'Diamond Color', Color = Color3.fromRGB(70, 215, 235)},
+		{Id = 'emerald', Key = 'Emerald Color', Color = Color3.fromRGB(60, 225, 95)}
+	}
+
+	local catalog = {}
+
+	catalog.build = function()
+		local rows = {
+		{'adetunde_crown', 'Adetunde Crown'}, {'aery_crown', 'Aery Crown'}, {'flying_monster_block', 'Air'},
+		{'alchemist_flask', 'Alchemist Flask'}, {'altar_block_one', 'Altar Block One'},
+		{'altar_block_three', 'Altar Block Three'}, {'altar_block_two', 'Altar Block Two'},
+		{'amber_leaves', 'Amber Leaves'}, {'andesite', 'Andesite'}, {'angel_wings', 'Angel Wings'},
+		{'anniversary_balloon', 'Anniversary Balloon'}, {'glitch_apple', 'Apple?'}, {'aqua_gun', 'Aqua Gun'},
+		{'aqua_47', 'Aqua-47'}, {'aquamarine_lantern', 'Aquamarine Lantern'}, {'arrow', 'Arrow'},
+		{'arrow_board', 'Arrow Board'}, {'attack_helicopter_deploy', 'Attack Minicopter'},
+		{'auto_cannon', 'Auto Cannon'}, {'classic_auto_turret', 'Auto Turret'},
+		{'baby_penguin', 'Baby Penguin'}, {'bacon_blade', 'Bacon Blade'}, {'ballista', 'Ballista'},
+		{'balloon', 'Balloon'}, {'banana_peel', 'Banana Peel'}, {'bananarang', 'Bananarang'},
+		{'barbarian_helmet', 'Barbarian Helmet'}, {'barrel', 'Barrel'}, {'barrier', 'Barrier'},
+		{'baseball_bat', 'Baseball Bat'}, {'battle_axe', 'Battle Axe'}, {'beachball', 'Beach Ball'},
+		{'bear_claws', 'Bear Claw'}, {'bed', 'Bed'}, {'bed_gadget', 'Bed Gadget'}, {'bedrock', 'Bedrock'},
+		{'bee', 'Bee'}, {'bee_net', 'Bee Net'}, {'beehive', 'Beehive'}, {'beehive_grenade', 'Beehive Grenade'},
+		{'fishing_rod_1', 'Beginner Fishing Rod'}, {'big_gargoyle_statue', 'Big Gargoyle Statue'},
+		{'big_head_potion', 'Big Head Potion'}, {'big_shield', 'Big Shield'},
+		{'glitch_big_shield', 'Big Shield?'}, {'big_web_launcher', 'Big Web Launcher'},
+		{'big_wood_sword', 'Big Wood Sword'}, {'birch_log', 'Birch Log'},
+		{'wood_plank_birch', 'Birch Wood Plank'}, {'clay_black', 'Black Clay'},
+		{'black_market_upgrade_1', 'Black Market Upgrade 1'},
+		{'black_market_upgrade_2', 'Black Market Upgrade 2'},
+		{'black_market_upgrade_3', 'Black Market Upgrade 3'}, {'wool_black', 'Black Wool'},
+		{'black_market_shop', 'Black_Market_Shop'}, {'blackhole_bomb', 'Blackhole'},
+		{'ceramic', 'Blastproof Ceramic'}, {'healing_slime', 'Blessed Slime'}, {'gashapon', 'Blind Box'},
+		{'block_hunt_coin', 'Block Hunt Coin'}, {'block_kicker_block', 'Block Kicker Block'},
+		{'block_radar', 'Block Radar'}, {'clay_blue', 'Blue Clay'},
+		{'cotton_candy_block_blue', 'Blue Cotton Candy Block'}, {'blue_tile', 'Blue Tile'},
+		{'wool_blue', 'Blue Wool'}, {'blunderbuss', 'Blunderbuss'},
+		{'blunderbuss_bullet', 'Blunderbuss Bullet'}, {'boba_blaster', 'Boba Blaster'},
+		{'boba_pearl', 'Boba Pearl'}, {'bomb_controller', 'bomb controller'}, {'bookshelf', 'Bookshelf'},
+		{'block_kicker_boot', 'Boot'}, {'wood_bow', 'Bow'}, {'glitch_wood_bow', 'Bow?'},
+		{'brb_sign', 'Brb sign'}, {'break_speed_axolotl', 'Break Speed Axolotl'},
+		{'brewing_cauldron', 'Brewing Cauldron'}, {'brick', 'Brick'}, {'broken_altar_block', 'Broken Altar'},
+		{'broken_arrow_board', 'Broken Arrow Board'}, {'broken_enchant_table', 'Broken Enchant Table'},
+		{'broken_snow_cone_machine', 'Broken Snow Cone Machine'}, {'wool_brown', 'Brown Wool'},
+		{'cake_one', 'Cake One'}, {'cake_three', 'Cake Three'}, {'camera_turret', 'Camera Turret'},
+		{'can_of_beans', 'Can of beans'}, {'candy', 'Candy'}, {'cannon', 'Cannon'},
+		{'cannon_ball', 'Cannon Ball'}, {'carrot', 'Carrot'}, {'carrot_cannon', 'Carrot Cannon'},
+		{'carrot_rocket', 'Carrot Rocket'}, {'carrot_seeds', 'Carrot Seeds'},
+		{'block_hunt_chameleon_fruit', 'Chameleon Fruit'}, {'charge_shield', 'Charge Shield'},
+		{'glue_projectile_charging', 'Charging Gloop'}, {'cherry_foliage', 'Cherry Foliage'},
+		{'chest', 'Chest'}, {'chicken_deploy', 'Chicken'}, {'chicken_egg', 'Chicken Egg'},
+		{'chicken_egg_block', 'Chicken Egg Block'}, {'chicken_shop_item', 'Chicken Shop Item'},
+		{'christmas_drawbridge', 'Christmas Drawbridge'}, {'christmas_scaffold', 'Christmas Scaffold'},
+		{'christmas_tree_deploy', 'Christmas Tree'}, {'clay', 'Clay'}, {'cloak', 'Cloak'},
+		{'cluster_bomb', 'Cluster Bomb'}, {'cobblestone', 'Cobblestone'}, {'egg_block', 'Collectable Egg'},
+		{'condiment_gun', 'Condiment Gun'}, {'orions_belt_bow', 'Constellation Bow'},
+		{'pit', 'Construction Pit'}, {'copper_block', 'Copper Block'}, {'fisherman_coral', 'Coral'},
+		{'cosmic_lucky_block', 'Cosmic Lucky Block'}, {'cotton_candy_block', 'Cotton Candy Block'},
+		{'cotton_candy_machine', 'Cotton Candy Machine'}, {'survival_crate', 'Crate'},
+		{'crit_star', 'Crit Star'}, {'critical_strike_3_enchant', 'Criticle Strike'}, {'crook', 'Crook'},
+		{'crystal_ore', 'Crystal Ore'}, {'crystalheart_flower', 'Crystalheart Flower'},
+		{'cursed_coffin', 'Cursed Coffin'}, {'wool_cyan', 'Cyan Wool'}, {'damage_axolotl', 'Damage Axolotl'},
+		{'merchant_damage_buff', 'Damage Buff'}, {'damage_orb_diamond', 'Damage Orb Diamond'},
+		{'damage_orb_emerald', 'Damage Orb Emerald'}, {'clay_dark_brown', 'Dark Brown Clay'},
+		{'clay_dark_green', 'Dark Green Clay'}, {'mythic_dagger', 'Deathbloom'},
+		{'defense_banner', 'Defense Banner'}, {'defense_scanner', 'Defense Scanner'},
+		{'defense_scanner_block_snapping', 'Defense Scanner Block Snapper'}, {'diamond', 'Diamond'},
+		{'diamond_axe', 'Diamond Axe'}, {'diamond_block', 'Diamond Block'}, {'diamond_boots', 'Diamond Boots'},
+		{'diamond_capture_block', 'Diamond Capture Block'}, {'tinker_weapon_3', 'Diamond Chainsaw'},
+		{'ninja_chakram_3', 'Diamond Chakram'}, {'diamond_chestplate', 'Diamond Chestplate'},
+		{'chicken_diamond', 'Diamond Chicken'}, {'diamond_gun_blade', 'Diamond Cutlass and Blunderbuss'},
+		{'diamond_dagger', 'Diamond Dagger'}, {'diamond_dao', 'Diamond Dao'},
+		{'target_dummy_block_tier_2', 'Diamond Defender'}, {'diamond_gauntlets', 'Diamond Gauntlets'},
+		{'diamond_great_hammer', 'Diamond Great Hammer'}, {'diamond_helmet', 'Diamond Helmet'},
+		{'tinker_machine_upgrade_2', 'Diamond Mech Upgrade'}, {'diamond_chicken_nest', 'Diamond Nest'},
+		{'diamond_ore', 'Diamond Ore'}, {'diamond_pickaxe', 'Diamond Pickaxe'},
+		{'diamond_pickaxe_sword', 'Diamond Pickaxe Sword'}, {'diamond_scythe', 'Diamond Scythe'},
+		{'diamond_sword', 'Diamond Sword'}, {'gather_bot_basic', 'Dimmy-X1'}, {'dino_deploy', 'Dino'},
+		{'diorite', 'Diorite'}, {'dirt', 'Dirt'}, {'disco_grenade', 'Disco Grenade'},
+		{'dizzy_toad', 'Dizzy Toad'}, {'double_edge_sword', 'Double Edge Sword'},
+		{'double_rainbow_boots', 'Double Rainbow Boots'}, {'dragon_beath', 'Dragon Breath'},
+		{'dragon_egg', 'Dragon Egg'}, {'dragon_mortar', 'Dragon Mortar'}, {'drawbridge', 'Drawbridge'},
+		{'drill', 'Drill'}, {'drill_controller', 'Drill Controller'}, {'drone', 'Drone'},
+		{'duck_spawn_egg', 'Duck Egg'}, {'duct_tape', 'Duct Tape'},
+		{'easter_egg_projectile', 'Easter Egg Projectile'}, {'egg_launcher', 'Egg Launcher'},
+		{'elektra_crown', 'Elektra Crown'}, {'fire_3_enchant', 'Element of Fire'},
+		{'static_3_enchant', 'Element of Static'}, {'ember', 'Ember'}, {'emerald', 'Emerald'},
+		{'emerald_block', 'Emerald Block'}, {'emerald_boots', 'Emerald Boots'},
+		{'tinker_weapon_4', 'Emerald Chainsaw'}, {'ninja_chakram_4', 'Emerald Chakram'},
+		{'emerald_chestplate', 'Emerald Chestplate'}, {'chicken_emerald', 'Emerald Chicken'},
+		{'emerald_gun_blade', 'Emerald Cutlass and Blunderbuss'}, {'emerald_dao', 'Emerald Dao'},
+		{'target_dummy_block_tier_3', 'Emerald Defender'}, {'emerald_helmet', 'Emerald Helmet'},
+		{'tinker_machine_upgrade_3', 'Emerald Mech Upgrade'}, {'emerald_chicken_nest', 'Emerald Nest'},
+		{'emerald_ore', 'Emerald Ore'}, {'emerald_sword', 'Emerald Sword'}, {'gather_bot_pro', 'Emmy-Z2'},
+		{'empty_balloon', 'Empty Balloon'}, {'enchant_table', 'Enchant Table'},
+		{'summer_2025_treasure_map', 'Enchanted Map'}, {'target_dummy_block_tier_4', 'Enlightened Defender'},
+		{'excalibur', 'Excalibur'}, {'tennis_ball', 'Exploding Tennis Ball'},
+		{'ballista_ammo', 'Explosive Arrow'}, {'exploding_tank_block', 'Explosive Tank'},
+		{'explosive_trap', 'Explosive Trap'}, {'fake_bed', 'Fake Bed'}, {'whisper_feather', 'Feather'},
+		{'feather_bow', 'Feather Bow'}, {'falconer_bow', 'Feather-light Bow'},
+		{'falconer_crossbow', 'Feather-light Crossbow'}, {'falconer_headhunter', 'Feather-light Headhunter'},
+		{'festive_sword_wave', 'Festive Sword Wave'}, {'festive_sword_wave1', 'Festive Sword Wave1'},
+		{'fir_log', 'Fir Log'}, {'wood_plank_fir', 'Fir Wood Plank'}, {'damage_banner', 'Fire Banner'},
+		{'fire_match', 'Fire Match'}, {'fire_sheep_statue', 'Fire Sheep Statue'}, {'fireball', 'Fireball'},
+		{'firecrackers', 'Firecrackers'}, {'firework_arrow', 'Firework Arrow'},
+		{'firework_backpack', 'Firework Backpack'}, {'party_cannon', 'Firework Cannon'},
+		{'firework_crate', 'Firework Crate'}, {'firework_rocket_missile', 'Firework Rocket'},
+		{'firework_rocket_launcher', 'Firework Rocket Launcher'}, {'healing_backpack', 'First Aid Kit'},
+		{'fish_bait', 'Fish Bait'}, {'fish_coin', 'Fish Coin'}, {'fishing_rod', 'Fishing Rod'},
+		{'flag', 'Flag'}, {'flamethrower', 'Flamethrower'}, {'flask', 'Flask'}, {'flower_bow', 'Floral Bow'},
+		{'flower_crossbow', 'Floral Crossbow'}, {'flower_headhunter', 'Floral Headhunter'},
+		{'wild_flower', 'Flower'}, {'flying_backpack', 'Flying Backpack'},
+		{'flying_broom_deploy', 'Flying Broom'}, {'flying_carpet_deploy', 'Flying Carpet'},
+		{'flying_cloud_deploy', 'Flying Cloud'}, {'flying_lucky_block', 'Flying Lucky Block'},
+		{'food_lucky_block', 'Food Lucky Block'}, {'forcefield_potion', 'Forcefield Potion'},
+		{'forge', 'Forge'}, {'forge_lucky_block', 'Forge Lucky Block'}, {'fork_trident', 'Fork Trident'},
+		{'fork_trident_projectile', 'Fork Trident Projectile'}, {'diamond_chainsaw', 'FP Diamond Chainsaw'},
+		{'emerald_chainsaw', 'FP Emerald Chainsaw'}, {'iron_chainsaw', 'FP Iron Chainsaw'},
+		{'void_chainsaw', 'FP Void Chainsaw'}, {'wood_chainsaw', 'FP Wood Chainsaw'},
+		{'lightning_coil', 'Frankenstein Lightning Coil'}, {'frost_crystal', 'Frost Crystal'},
+		{'frost_staff_1', 'Frost Staff 1'}, {'frost_staff_2', 'Frost Staff 2'},
+		{'frost_staff_3', 'Frost Staff 3'}, {'frost_water_balloon', 'Frost Water Balloon'},
+		{'frosted_snowball', 'Frosted Snowball'}, {'frosty_hammer', 'Frosty Hammer'},
+		{'frosty_slime', 'Frosty Slime'}, {'frozen_foliage', 'Frozen Foliage'},
+		{'frozen_fortress', 'Frozen Fortress'}, {'frying_pan', 'Frying Pan'}, {'galactite', 'Galactite'},
+		{'galactite_brick', 'Galactite Brick'}, {'gargoyle_statue', 'Gargoyle Statue'},
+		{'cutlass_ghost', 'Ghost Cutlass'}, {'ghost_orb', 'Ghost Orb'},
+		{'gargoyle_statue_breaker', 'Giant Gargoyle Statue'}, {'giant_needle', 'Giant Needle'},
+		{'giant_potion', 'Giant Potion'}, {'lobby_snowboard_special', 'Gift-Wrapped Snowboard'},
+		{'glass', 'Glass'}, {'enchant_table_glitched', 'Glitched Enchant Table'},
+		{'glitched_lucky_block', 'Glitched Lucky Block'},
+		{'global_generator_gadget', 'Global Generator Gadget'}, {'glue_projectile', 'Gloop'},
+		{'glowstone', 'Glowstone'}, {'glue_trap', 'Glue Trap'}, {'glue_trap_charging', 'Glue Trap Charging'},
+		{'gold', 'Gold'}, {'gold_block', 'Gold Block'}, {'golden_apple', 'Golden Apple'},
+		{'golden_bow', 'Golden Bow'}, {'granite', 'Granite'}, {'grappling_hook', 'Grapple Hook'},
+		{'grass', 'Grass'}, {'grave_trap', 'Grave Trap'}, {'grave_trap_block', 'Grave Trap Block'},
+		{'gravel', 'Gravel'}, {'clay_gray', 'Gray Clay'}, {'wool_gray', 'Gray Wool'},
+		{'clay_green', 'Green Clay'}, {'concrete_green', 'Green Concrete'}, {'wool_green', 'Green Wool'},
+		{'grenade_launcher', 'Grenade Launcher'}, {'reaper_scythe', "Grim Reaper's Scythe"},
+		{'grimoire', 'Grimoire'}, {'growing_halloween_lucky_block', 'Growing Halloween Lucky Block'},
+		{'knight_shield', "Guard's Shield"}, {'guards_spear', 'Guards Spear'},
+		{'guided_missile', 'Guided Missile'}, {'guilded_iron', 'Guilded Iron Block'}, {'guitar', 'Guitar'},
+		{'glitch_guitar', 'Guitar?'}, {'gum_block', 'Gum Block'}, {'gumball_launcher', 'Gumball Launcher'},
+		{'gumdrop_bounce_pad', 'Gumdrop Bounce Pad'}, {'pirate_gunpowder_barrel', 'Gunpowder Barrel'},
+		{'hair_dryer', 'Hair Dryer'}, {'halloween_crystal_block', 'Halloween Crystal Block'},
+		{'halloween_lucky_block', 'Halloween Lucky Block'}, {'hammer', 'Hammer'},
+		{'multi_break_tool', 'Handheld Drill'}, {'hang_glider', 'Hang Glider'},
+		{'party_hat_missile', 'Hat Missile'}, {'haybale', 'Haybale'}, {'headhunter', 'Headhunter'},
+		{'heal_banner', 'Heal Banner'}, {'heal_splash_potion', 'Heal Splash Potion'},
+		{'titan_heal_totem', 'Heal Totem'}, {'merchant_heal_buff', 'Healing Buff'},
+		{'healing_fountain', 'Healing Fountain'}, {'healing_turret', 'Healing Turret'},
+		{'apple', 'Health Apple'}, {'health_drop', 'Health Drop'}, {'orange', 'Health Orange'},
+		{'health_regen_axolotl', 'Health Regen Axolotl'}, {'berserker_3_enchant', 'Heart of Berserker'},
+		{'heat_seeking_rock', 'Heat Seeking Rock'}, {'hero_comet_volley', "Hero's Comet Volley"},
+		{'hero_magical_girl_rapier', "Hero's Magical Rapier"},
+		{'hero_magical_girl_scepter', "Hero's Magical Scepter"},
+		{'hero_protector_wand', "Hero's Protector Wand"}, {'hero_scissor_sword', "Hero's Scissor Sword"},
+		{'hickory_log', 'Hickory Log'}, {'wood_plank_hickory', 'Hickory Wood Plank'},
+		{'scarab_spawner', 'Hive'}, {'hive_upgrade_1', 'Hive Upgrade 1'}, {'hive_upgrade_2', 'Hive Upgrade 2'},
+		{'hive_upgrade_3', 'Hive Upgrade 3'}, {'hot_air_balloon_deploy', 'Hot Air Balloon'},
+		{'hot_chocolate', 'Hot Chocolate'}, {'hot_potato', 'Hot Potato'}, {'hotdog_bat', 'Hotdog Bat'},
+		{'lobby_vip_hoverboard', 'Hover T-300'}, {'huge_lucky_block', 'Huge Lucky Block'},
+		{'hunters_echo', "Hunter's Echo"}, {'ice', 'Ice'}, {'ice_bricks', 'Ice Bricks'},
+		{'ice_fishing_rod', 'Ice Fishing Rod'}, {'ice_sword', 'Ice Sword'},
+		{'impulse_grenade', 'Impulse Grenade'}, {'impulse_gun', 'Impulse Gun'},
+		{'infernal_saber', 'Infernal Saber'}, {'infernal_shield', 'Infernal Shield'},
+		{'glitch_infernal_shield', 'Infernal Shield?'}, {'inflatable_bed', 'Inflatable Bed'},
+		{'invisible_block', 'Invisible Block'}, {'invisible_cloak', 'Invisible Cloak'},
+		{'invisible_landmine', 'Invisible Landmine'}, {'invisibility_potion', 'Invisiblity Potion'},
+		{'iron', 'Iron'}, {'iron_arrow', 'Iron Arrow'}, {'iron_axe', 'Iron Axe'}, {'iron_block', 'Iron Block'},
+		{'iron_boots', 'Iron Boots'}, {'tinker_weapon_2', 'Iron Chainsaw'}, {'ninja_chakram_2', 'Iron Chakram'},
+		{'iron_chestplate', 'Iron Chestplate'}, {'chicken_iron', 'Iron Chicken'},
+		{'iron_gun_blade', 'Iron Cutlass and Blunderbuss'}, {'iron_dagger', 'Iron Dagger'},
+		{'iron_dao', 'Iron Dao'}, {'target_dummy_block_tier_1', 'Iron Defender'},
+		{'iron_gauntlets', 'Iron Gauntlets'}, {'iron_great_hammer', 'Iron Great Hammer'},
+		{'iron_helmet', 'Iron Helmet'}, {'tinker_machine_upgrade_1', 'Iron Mech Upgrade'},
+		{'iron_chicken_nest', 'Iron Nest'}, {'iron_ore', 'Iron Ore'},
+		{'iron_ore_mesh_block', 'Iron Ore Mesh Block'}, {'iron_pickaxe', 'Iron Pickaxe'},
+		{'iron_pickaxe_sword', 'Iron Pickaxe Sword'}, {'iron_scythe', 'Iron Scythe'},
+		{'iron_sword', 'Iron Sword'}, {'pumpkin_bomb_1', "Jack o'Boom"},
+		{'pumpkin_bomb_3', "Jack o'Boom (Huge)"}, {'pumpkin_bomb_2', "Jack o'Boom (Large)"},
+		{'jade_hammer_1', 'Jade Hammer I'}, {'jade_hammer_2', 'Jade Hammer II'},
+		{'jade_hammer_3', 'Jade Hammer III'}, {'jellyfish', 'Jellyfish'},
+		{'jellyfish_block_snapping', 'Jellyfish Block Snapper'}, {'jellyfish_mount_deploy', 'Jellyfish Mount'},
+		{'juggernaut_rage_blade', 'Jugg Rage Blade'}, {'juggernaut_boots', 'Juggernaut Boots'},
+		{'juggernaut_chestplate', 'Juggernaut Chestplate'}, {'juggernaut_crate', 'Juggernaut Crate'},
+		{'juggernaut_helmet', 'Juggernaut Helmet'}, {'jump_boots', 'Jump Boots'}, {'jump_pad', 'Jump Pad'},
+		{'jump_potion', 'Jump Potion'}, {'lobby_kaida_claw', 'Kaida Claw'}, {'baguette', 'Knockback Baguette'},
+		{'knockback_fish', 'Knockback Fish'}, {'kobblak', 'Kobblak'}, {'void_grass', 'Kresh'},
+		{'ladder', 'Ladder'}, {'lantern_block', 'Lantern Block'}, {'large_bush', 'Large Bush'},
+		{'large_rock', 'Large Rock (Very)'}, {'laser_pickaxe', 'Laser Pickaxe'}, {'laser_sword', 'Laser Sword'},
+		{'lasso', 'Lasso'}, {'lasso_coin', 'Lasso Coin'}, {'lasso_hook', 'Lasso Hook'},
+		{'leather_boots', 'Leather Boots'}, {'leather_chestplate', 'Leather Chestplate'},
+		{'chicken_leather', 'Leather Chicken'}, {'leather_helmet', 'Leather Helmet'}, {'life_bow', 'Life Bow'},
+		{'life_crossbow', 'Life Crossbow'}, {'life_headhunter', 'Life Headhunter'},
+		{'clay_light_brown', 'Light Brown Clay'}, {'clay_light_green', 'Light Green Clay'},
+		{'light_sword', 'Light Sword'}, {'limestone', 'Limestone'}, {'lobby_boomerang', 'Lobby Boomerang'},
+		{'lobby_dragon_mortar', 'Lobby Dragon Mortar'}, {'lobby_pogo_stick', 'Lobby Pogo Stick'},
+		{'lobby_shrink_potion', 'Lobby Shrink Potion'}, {'lobby_spring_punch', 'Lobby Spring Punch'},
+		{'love_chair_deploy', 'Love Chair'}, {'lucky_block', 'Lucky Block'},
+		{'lucky_block_trap', 'Lucky Block Trap'}, {'lucky_snow_cone', 'Lucky Snow Cone'},
+		{'mage_spellbook', 'Mage Spellbook'}, {'magic_glass', 'Magic Glass'}, {'wizard_stick', 'Magic Wand'},
+		{'magical_hero_lucky_block', 'Magical Hero Lucky Block'}, {'magma_block', 'Magma Block'},
+		{'manual_cannon', 'Manual Cannon'}, {'repair_tool', 'Map Repair'}, {'maple_log', 'Maple Log'},
+		{'wood_plank_maple', 'Maple Wood Plank'}, {'marble', 'Marble'}, {'marble_pillar', 'Marble Pillar'},
+		{'mass_hammer', 'Mass Hammer'}, {'fishing_rod_3', 'Master Fishing Rod'}, {'melon', 'Melon'},
+		{'melon_seeds', 'Melon Seeds'}, {'mending_canopy_staff_tier_1', 'Mending Canopy I'},
+		{'mending_canopy_staff_tier_2', 'Mending Canopy II'},
+		{'mending_canopy_staff_tier_3', 'Mending Canopy III'},
+		{'merchant_region_block', 'Merchant Region Block'}, {'metal_detector', 'Metal Detector'},
+		{'meteor_caller', 'Meteor Caller'}, {'meteor_shower', 'Meteor Shower'},
+		{'miner_pickaxe', 'Miner Pickaxe'}, {'mini_shield', 'Mini Shield'}, {'helicopter_deploy', 'Minicopter'},
+		{'rainbow_staff', 'Mirage Staff'}, {'moss_block', 'Moss Block'}, {'murderer_dagger', 'Murderer Dagger'},
+		{'murderer_throwing_knife', 'Murderer Throwing Knife'}, {'mushrooms', 'Mushrooms'},
+		{'mysterious_box', 'Mysterious Box'}, {'natures_essence_1', "Nature's Essence I"},
+		{'natures_essence_2', "Nature's Essence II"}, {'natures_essence_3', "Nature's Essence III"},
+		{'natures_essence_4', "Nature's Essence IV"}, {'necromancer_staff', 'Necromancer Staff'},
+		{'nest', 'Nest'}, {'nest_deposit_block', 'Nest Deposit Zone'},
+		{'new_years_lucky_block', 'New Years Lucky Block'},
+		{'new_years_lucky_block_2024', 'New Years Lucky Block 2024'}, {'noctium_blade', 'Noctium Blade I'},
+		{'noctium_blade_2', 'Noctium Blade II'}, {'noctium_blade_3', 'Noctium Blade III'},
+		{'noctium_blade_4', 'Noctium Blade IV'}, {'mythic_scythe', 'Nocturne'},
+		{'fishing_rod_2', 'Novice Fishing Rod'}, {'noxious_sledgehammer', 'Noxious Sledgehammer'},
+		{'oak_log', 'Oak Log'}, {'wood_plank_oak', 'Oak Plank'}, {'wood_plank_oak_builder', 'Oak Plank Wall'},
+		{'oasis_vessel', 'Oasis Vessel I'}, {'oasis_vessel_2', 'Oasis Vessel II'},
+		{'oasis_vessel_3', 'Oasis Vessel III'}, {'obsidian', 'Obsidian'}, {'og_bed', 'Og Bed'},
+		{'og_diamond_sword', 'Og Diamond Sword'}, {'og_emerald_sword', 'Og Emerald Sword'},
+		{'og_personal_chest', 'Og Personal Chest'}, {'og_wood_crossbow', 'Og Wood Crossbow'},
+		{'oil_consumable', 'Oil Consumable'}, {'oil_spitter', 'Oil Spitter'}, {'clay_orange', 'Orange Clay'},
+		{'cotton_candy_block_orange', 'Orange Cotton Candy Block'}, {'wool_orange', 'Orange Wool'},
+		{'orbital_satellite_tablet', 'Orbital Satellite Tablet'}, {'owl_orb', 'Owl Orb'},
+		{'owl_shooter', 'Owl Shooter'}, {'paint_shotgun', 'Paint Blaster'}, {'mythic_great_hammer', 'Paragon'},
+		{'party_hat_launcher', 'Party Hat Launcher'}, {'party_popper', 'Party Popper'},
+		{'personal_chest', 'Personal Chest'}, {'pillow', 'Pillow'}, {'clay_pink', 'Pink Clay'},
+		{'cotton_candy_block_pink', 'Pink Cotton Candy Block'}, {'wool_pink', 'Pink Wool'},
+		{'pirate_flag', 'Pirate Flag'}, {'pirate_shovel', 'Pirate Shovel'}, {'pirate_sword_fp', 'Pirate Sword'},
+		{'pirate_telescope', 'Pirate Telescope'}, {'pinata', 'Pi\195\177ata'},
+		{'player_vacuum', 'Player Vacuum'}, {'pogo_stick', 'Pogo Stick'},
+		{'poison_splash_potion', 'Poison Splash Potion'}, {'andesite_polished', 'Polished Andesite'},
+		{'diorite_polished', 'Polished Diorite'}, {'granite_polished', 'Polished Granite'},
+		{'popup_cube', 'Popup Tower'}, {'glitch_popup_cube', 'Popup Tower?'},
+		{'throwable_bridge', 'Portable Bridge'}, {'glitch_throwable_bridge', 'Portable Bridge?'},
+		{'portable_vending_machine', 'Portable Vending Machine'}, {'portal_gun', 'Portal Gun'},
+		{'desert_pot', 'Pot'}, {'rainbow_backpack', 'Prismatic Backpack'}, {'pumpkin', 'Pumpkin'},
+		{'pumpkin_block', 'Pumpkin Block'}, {'pumpkin_seeds', 'Pumpkin Seeds'}, {'clay_purple', 'Purple Clay'},
+		{'flower_purple', 'Purple Flower'}, {'purple_hay_bale', 'Purple Hay Bale'},
+		{'purple_lucky_block', 'Purple Lucky Block'}, {'wool_purple', 'Purple Wool'},
+		{'rainbow_axe', 'Radiant Axe'}, {'radioactive_plant', 'Radioactive Plant'}, {'rageblade', 'Rageblade'},
+		{'rainbow_key', 'Rainbow Key'}, {'rainbow_lucky_block', 'Rainbow Lucky Block'},
+		{'rainbow_pot_of_gold', 'Rainbow Pot of Gold'}, {'raven', 'Raven'}, {'clay_red', 'Red Clay'},
+		{'red_sand', 'Red Sand'}, {'red_sandstone', 'Red Sandstone'},
+		{'red_sandstone_polished', 'Red Sandstone Polished'}, {'red_sandstone_smooth', 'Red Sandstone Smooth'},
+		{'wool_red', 'Red Wool'}, {'gargoyle_statue_fighter', 'Regular Gargoyle Statue'},
+		{'c4_bomb', 'Remote Explosive'}, {'block_repair_tool', 'Repair Tool'},
+		{'black_market_reroll_items', 'Reroll Discounted Items'}, {'robbery_ball', 'Robbery Ball'},
+		{'glitch_robbery_ball', 'Robbery Ball?'}, {'rocket_launcher_missile', 'Rocket'},
+		{'rocket_belt', 'Rocket Belt'}, {'rocket_launcher', 'Rocket Launcher'},
+		{'glitch_grenade_launcher', 'Rocket Launcher?'}, {'royale_bed', 'Royale Bed'},
+		{'ruby_leaves', 'Ruby Leaves'}, {'fisherman_scythe', 'Rusted Nocturne'}, {'sacrophagus', 'Sacrophagus'},
+		{'sand', 'Sand'}, {'sandstone', 'Sandstone'}, {'sandstone_polished', 'Sandstone Polished'},
+		{'sandstone_smooth', 'Sandstone Smooth'}, {'santa_bomb_siege', 'Santa Siege'},
+		{'santa_bomb', 'Santa Strafe'}, {'satellite_dish', 'Satellite Dish'},
+		{'zenith_satellite_upgrade_2', 'Satellite Upgrade 2'},
+		{'zenith_satellite_upgrade_3', 'Satellite Upgrade 3'}, {'scaffold', 'Scaffold'},
+		{'scarab_portal', 'Scarab Portal'}, {'scarab_upgrade_1', 'Scarab Upgrade 1'},
+		{'scarab_upgrade_2', 'Scarab Upgrade 2'}, {'scarab_upgrade_3', 'Scarab Upgrade 3'},
+		{'scepter', 'Scepter of Light'}, {'scythe', 'Scythe'}, {'serpents_touch_potion', "Serpent's Touch"},
+		{'shadow_coin', 'Shadow Coin'}, {'shears', 'Shears'}, {'sheriff_crossbow', 'Sheriff Crossbow'},
+		{'shield_axolotl', 'Shield Axolotl'}, {'classic_shock_wave_turret', 'Shock Wave Turret'},
+		{'shrink_potion', 'Shrink Potion'}, {'siege_tnt', 'Siege TNT'}, {'sand_spear', 'Skorp Stinger'},
+		{'headhunt_skull', 'Skull'}, {'sky_scythe', 'Sky Scythe'}, {'slate_brick', 'Slate Brick'},
+		{'slate_tiles', 'Slate Tiles'}, {'sleep_splash_potion', 'Sleep Splash Potion'},
+		{'sleigh_deploy', 'Sleigh'}, {'slime_water_balloon', 'Slime Balloon'}, {'slime_block', 'Slime Block'},
+		{'slime_tamer_flute', "Slime Tamer's Flute"}, {'small_bush', 'Small Bush'},
+		{'gargoyle_statue_swift', 'Small Gargoyle Statue'}, {'lucky_block_item_smelter', 'Smelter'},
+		{'smoke_block', 'Smoke Block'}, {'smoke_bomb', 'Smoke Bomb'}, {'smoke_grenade', 'Smoke Grenade'},
+		{'snake_fountain', 'Snake Fountain'}, {'snake_shrine', 'Snake Shrine'}, {'snap_trap', 'Snap Trap'},
+		{'snow', 'Snow'}, {'snow_cone', 'Snow Cone'}, {'snow_cone_machine', 'Snow Cone Machine'},
+		{'snow_pile', 'Snow Pile'}, {'snowball', 'Snowball'}, {'snowball_launcher', 'Snowball Launcher'},
+		{'glitch_snowball', 'Snowball?'}, {'lobby_snowboard', 'Snowboard'},
+		{'fisherman_warfist', 'Soaked Warfists'}, {'fisherman_dagger', 'Soggy Deathbloom'},
+		{'solar_panel', 'Solar Panel'}, {'soulvine_flower', 'Soulvine Flower'},
+		{'soulvine_seed', 'Soulvine Seed'}, {'sparkler', 'Sparkler Sword'},
+		{'sparkling_apple_juice', 'Sparkling Apple Juice'}, {'spear', 'Spear'},
+		{'rainbow_arrow', 'Spectrum Arrow'}, {'rainbow_bow', 'Spectrum Bow'}, {'speed_boost', 'Speed Boost'},
+		{'speed_boots', 'Speed Boots'}, {'pie', 'Speed Pie'}, {'speed_potion', 'Speed Potion'},
+		{'spider_queen_web', "Spider Queen's Web"}, {'spider_web', 'Spider Web'},
+		{'spike_shell_backpack', 'Spike Shell'}, {'spike_trap', 'Spike Trap'}, {'spirit', 'Spirit'},
+		{'spirit_bridge', 'Spirit Bridge'}, {'spirit_dagger', 'Spirit Dagger'},
+		{'spirit_dagger_left', 'Spirit Dagger Left'}, {'spirit_foliage', 'Spirit Foliage'},
+		{'spirit_grass', 'Spirit Grass'}, {'spirit_lantern', 'Spirit Jar'}, {'spirit_staff', 'Spirit Staff'},
+		{'spirit_tier_1', 'Spirit Tier I'}, {'spirit_tier_2', 'Spirit Tier II'},
+		{'spirit_tier_3', 'Spirit Tier III'}, {'spread_cannon', 'Spread Cannon'},
+		{'spring_punch', 'Spring Punch'}, {'spruce_log', 'Spruce Log'},
+		{'wood_plank_spruce', 'Spruce Wood Plank'}, {'squad_launcher', 'Squad Launcher'}, {'star', 'Star'},
+		{'steel_block', 'Steel Block'}, {'sticky_firework', 'Sticky Firework'},
+		{'sticky_slime', 'Sticky Slime'}, {'stone', 'Stone'}, {'stone_axe', 'Stone Axe'},
+		{'stone_brick', 'Stone Brick'}, {'ninja_chakram_1', 'Stone Chakram'},
+		{'stone_gun_blade', 'Stone Cutlass and Blunderbuss'}, {'stone_dagger', 'Stone Dagger'},
+		{'stone_dao', 'Stone Dao'}, {'stone_gauntlets', 'Stone Gauntlets'},
+		{'stone_great_hammer', 'Stone Great Hammer'}, {'stone_pickaxe', 'Stone Pickaxe'},
+		{'stone_pillar', 'Stone Pillar'}, {'stone_player_block', 'Stone Player Block'},
+		{'stone_scythe', 'Stone Scythe'}, {'stone_slab', 'Stone Slab'}, {'stone_sword', 'Stone Sword'},
+		{'stone_tiles', 'Stone Tiles'}, {'stone_brick_builder', 'Stone Wall Builder'},
+		{'stopwatch', 'Stopwatch'}, {'stun_grenade', 'Stun Grenade'}, {'glitch_stun_grenade', 'Stun Grenade?'},
+		{'styx_entrance_portal', 'Styx Entrance Portal'}, {'styx_exit_portal', 'Styx Exit Portal'},
+		{'summon_stone', 'Summon Stone'}, {'summoner_claw_1', 'Summoner Claw I'},
+		{'summoner_claw_2', 'Summoner Claw II'}, {'summoner_claw_3', 'Summoner Claw III'},
+		{'summoner_claw_4', 'Summoner Claw IV'}, {'fisherman_great_hammer', 'Sunken Paragon'},
+		{'super_guitar', 'Super Guitar'}, {'surf_board', 'Surf Board'}, {'swap_ball', 'Swap Ball'},
+		{'tablet', 'Tablet'}, {'tactical_crossbow', 'Tactical Crossbow'},
+		{'glitch_tactical_crossbow', 'Tactical Crossbow?'}, {'tactical_headhunter', 'Tactical Headhunter'},
+		{'clay_tan', 'Tan Clay'}, {'taser', 'Taser'}, {'glitch_taser', 'Taser?'}, {'team_crate', 'Team Crate'},
+		{'team_door', 'Team Door'}, {'team_generator_gadget', 'Team Generator Gadget'},
+		{'spawn_gadget', 'Team Spawn Gadget'}, {'tearbloom_flower', 'Tearbloom Flower'},
+		{'tearbloom_seed', 'Tearbloom Seed'}, {'telepearl', 'Telepearl'}, {'teleport_block', 'Teleport Block'},
+		{'teleport_hat', 'Teleport Hat'}, {'teleporting_hatter', 'Teleporting Hatter'},
+		{'tennis_racket', 'Tennis Racket'}, {'tesla_trap', 'Tesla Coil Trap'}, {'big_apple', 'The Big Apple'},
+		{'thorns', 'Thorns'}, {'throwable_egg', 'Throwable Egg'}, {'throwing_knife', 'Throwing Knife'},
+		{'time_bomb_potion', 'Time Bomb Potion'}, {'tinkers_wrench', "Tinker's Wrench"}, {'tnt', 'TNT'},
+		{'tornado_launcher', 'Tornado Launcher'}, {'toy_hammer', 'Toy Hammer'},
+		{'treasure_chest', 'Treasure Chest'}, {'harpoon', 'Trident'}, {'trumpet', 'Trumpet'},
+		{'glitch_trumpet', 'Trumpet?'}, {'tuff_bricks', 'Tuff Bricks'}, {'turtle_backpack', 'Turtle Backpack'},
+		{'turtle_shell', 'Turtle Shell'}, {'twirlblade', 'Twirlblade'}, {'ufo_deploy', 'UFO'},
+		{'unstable_portal', 'Unstable Portal'}, {'vacuum', 'Vacuum'}, {'vending_machine', 'Vending Machine'},
+		{'venom_trap', 'Venom Trap'}, {'villain_comet_volley', "Villain's Comet Volley"},
+		{'villain_magical_girl_rapier', "Villain's Magical Rapier"},
+		{'villain_magical_girl_scepter', "Villain's Magical Scepter"},
+		{'villain_protector_wand', "Villain's Protector Wand"},
+		{'villain_scissor_sword', "Villain's Scissor Sword"}, {'vine_ladder', 'Vine Ladder'},
+		{'vitality_star', 'Vitality Star'}, {'void_axe', 'Void Axe'}, {'void_bait', 'Void Bait'},
+		{'void_block', 'Void Block'}, {'void_boots', 'Void Boots'}, {'tinker_weapon_5', 'Void Chainsaw'},
+		{'void_chestplate', 'Void Chestplate'}, {'chicken_void', 'Void Chicken'},
+		{'void_crystal', 'Void Crystal'}, {'void_dirt', 'Void Dirt'}, {'void_growth', 'Void Growth'},
+		{'void_helmet', 'Void Helmet'}, {'tinker_machine_upgrade_4', 'Void Mech Upgrade'},
+		{'void_chicken_incubator', 'Void Nest'}, {'void_portal', 'Void Portal'}, {'void_slime', 'Void Slime'},
+		{'void_sword', 'Void Sword'}, {'glitch_void_sword', 'Void Sword?'},
+		{'void_teleport_portal', 'Void Teleport Portal'}, {'void_turret', 'Void Turret'},
+		{'void_turret_tablet', 'Void Turret Tablet'}, {'volatile_stone', 'Volatile Stone'},
+		{'volley_arrow', 'Volley Arrow'}, {'mythic_gauntlets_plain', 'Warfist'},
+		{'mythic_gauntlets', 'Warfists'}, {'warlock_staff', 'Warlock Staff'},
+		{'warrior_boots', 'Warrior Boots'}, {'warrior_chestplate', 'Warrior Chestplate'},
+		{'warrior_helmet', 'Warrior Helmet'}, {'water_balloon', 'Water Balloon'}, {'water_gun', 'Water Gun'},
+		{'water_spray_gun', 'Water Spray Gun'}, {'water_tank', 'Water Tank'},
+		{'water_backpack', 'Water Tank Backpack'}, {'watering_can', 'Watering Can'},
+		{'watermelon', 'Watermelon'}, {'web_launcher', 'Web Launcher'}, {'clay_white', 'White Clay'},
+		{'wool_white', 'White Wool'}, {'wilted_foliage', 'Wilted Foliage'}, {'wizard_staff', 'Wizard Staff I'},
+		{'wizard_staff_2', 'Wizard Staff II'}, {'wizard_staff_3', 'Wizard Staff III'}, {'wood_axe', 'Wood Axe'},
+		{'tinker_weapon_1', 'Wood Chainsaw'}, {'wood_crossbow', 'Wood Crossbow'},
+		{'wood_gun_blade', 'Wood Cutlass and Blunderbuss'}, {'wood_dagger', 'Wood Dagger'},
+		{'wood_dao', 'Wood Dao'}, {'wood_gauntlets', 'Wood Gauntlets'},
+		{'wood_great_hammer', 'Wood Great Hammer'}, {'wood_pickaxe', 'Wood Pickaxe'},
+		{'wood_scythe', 'Wood Scythe'}, {'wood_sword', 'Wood Sword'}, {'glitch_wood_sword', 'Wood Sword?'},
+		{'wool_shear', 'Wool Shear'}, {'wool_builder', 'Wool Wall'}, {'world_edit_wand', 'World Edit Wand'},
+		{'world_guard_wand', 'World Guard Wand'}, {'wormhole', 'Wormhole'}, {'clay_yellow', 'Yellow Clay'},
+		{'cotton_candy_block_yellow', 'Yellow Cotton Candy Block'}, {'wool_yellow', 'Yellow Wool'},
+		{'zipline_base', 'Zipline Base'}, {'zipline', 'Zipline Launcher'}
+		}
+		local list, known, taken = table.create(#rows), {}, {}
+		for _, row in rows do
+			known[row[1]] = true
+			taken[row[2]:lower()] = true
+			table.insert(list, {Id = row[1], Name = row[2]})
+		end
+		local meta = bedwars.ItemMeta
+		local ready = type(meta) == 'table' and next(meta) ~= nil
+		local added = false
+		if ready then
+			for id, info in meta do
+				local name = type(id) == 'string' and not known[id] and type(info) == 'table' and info.displayName
+				name = type(name) == 'string' and name:match('^%s*(.-)%s*$') or ''
+				if name ~= '' then
+					if #name > 3 and name:upper() == name and name:lower() ~= name then
+						name = name:lower():gsub("(%a)([%w']*)", function(first, rest)
+							return first:upper()..rest
+						end)
+					end
+					if taken[name:lower()] then
+						name = id:gsub('[^_]+', function(word)
+							return word:sub(1, 1):upper()..word:sub(2)
+						end):gsub('_', ' ')
+					end
+					known[id] = true
+					taken[name:lower()] = true
+					table.insert(list, {Id = id, Name = name})
+					added = true
+				end
+			end
+		end
+		if added then
+			local keys = {}
+			for _, item in list do
+				keys[item] = item.Name:lower()
+			end
+			table.sort(list, function(a, b)
+				if keys[a] ~= keys[b] then return keys[a] < keys[b] end
+				return a.Id < b.Id
+			end)
+		end
+		if ready then catalog.List = list end
+		return list
+	end
+
+	catalog.items = function()
+		return catalog.List or catalog.build()
+	end
+
+	pcall(function()
+		folder = Instance.new('Folder')
+		folder.Name = 'ItemESP'
+		folder.Parent = slinky.gui
+	end)
+
+	local newTag = function()
+		local tag = Instance.new('TextLabel')
+		tag.AutomaticSize = Enum.AutomaticSize.XY
+		tag.Size = UDim2.new()
+		tag.AnchorPoint = Vector2.new(0.5, 0.5)
+		tag.BackgroundTransparency = 1
+		tag.BorderSizePixel = 0
+		tag.TextColor3 = Color3.new(1, 1, 1)
+		tag.TextStrokeColor3 = Color3.new()
+		tag.TextStrokeTransparency = 0.25
+		tag.TextSize = 18 * scale.value
+		slinky.libraries.fonts.track(tag, 'Bold')
+		tag.RichText = true
+		tag.Visible = false
+		tag.Parent = folder
+		return tag
+	end
+
+	local newBox = function(part)
+		local size = part.Size
+		local side = math.clamp(math.max(size.X, size.Y, size.Z) * 1.15, 1, 2.5)
+		local box = Instance.new('BoxHandleAdornment')
+		box.Name = 'ItemBox'
+		box.AlwaysOnTop = true
+		box.ZIndex = 0
+		box.Size = Vector3.new(side, side, side)
+		box.Adornee = part
+		box.Visible = false
+		box.Parent = folder
+		return box, side
+	end
+
+	local partOf = function(instance)
+		if instance:IsA('BasePart') then return instance end
+		return instance:FindFirstChildWhichIsA('BasePart')
+	end
+
+	local listed = function(id, name)
+		id, name = id:lower(), name:lower()
+		for _, entry in types.active or {} do
+			entry = tostring(entry):lower()
+			if entry == id or entry == name then return true end
+		end
+		return false
+	end
+
+	local remove = function(item)
+		local ref = reference[item]
+		if ref then
+			if ref.Conn then ref.Conn:Disconnect() end
+			ref.Box:Destroy()
+			ref.Tag:Destroy()
+			reference[item] = nil
+		end
+	end
+
+	local add = function(item)
+		if reference[item] then return end
+		local part = partOf(item)
+		if not part then return end
+		local meta = bedwars.ItemMeta[item.Name]
+		local name = meta and meta.displayName or item.Name
+		if not listMode and #(types.active or {}) > 0 and not listed(item.Name, name) then return end
+		local box, side = newBox(part)
+		local ref = {Part = part, Name = name, Id = item.Name:lower(), Box = box, Side = side, Tag = newTag()}
+		ref.Count = item:GetAttribute('Amount')
+		ref.Banked = item:GetAttribute('PistonwareBankOwner') ~= nil
+		ref.Conn = item.AttributeChanged:Connect(function(attribute)
+			if attribute == 'Amount' then
+				ref.Count = item:GetAttribute('Amount')
+			elseif attribute == 'PistonwareBankOwner' then
+				ref.Banked = item:GetAttribute('PistonwareBankOwner') ~= nil
+			end
+		end)
+		reference[item] = ref
+	end
+
+	local COIN_TAG = 'shadow_coin'
+	local addCoin = function(coin)
+		if reference[coin] then return end
+		local part = coin:IsA('Model') and (coin.PrimaryPart or coin:FindFirstChildWhichIsA('BasePart', true))
+			or partOf(coin)
+		if not part then return end
+		local box, side = newBox(part)
+		reference[coin] = {Part = part, Name = 'Shadow Coin', Id = COIN_TAG, Coin = true, Box = box, Side = side, Tag = newTag()}
+	end
+
+	local colors = {}
+	local LIST_FILL = 1 - 0.45
+
+	local paint = function()
+		local camera = workspace.CurrentCamera
+		if not camera then return end
+		local selfPos = entitylib.isAlive and entitylib.character.RootPart.Position
+		local origin = selfPos or camera.CFrame.Position
+		local range = range.value
+		local highlight = listMode and highlightAll.enabled
+		local counted = showCount.enabled
+		local hidden = clickGuiOpen()
+		local right, up = camera.CFrame.RightVector, camera.CFrame.UpVector
+		table.clear(colors)
+		for item, ref in reference do
+			if not item.Parent or not ref.Part.Parent then
+				remove(item)
+				continue
+			end
+			local position = ref.Part.Position
+
+			local option, tint, fill
+			if ref.Coin then
+				option = coinColor
+			elseif listMode then
+				tint = types:colorOf(ref.Id)
+				if tint then
+					fill = LIST_FILL
+				elseif highlight and ref.Id ~= 'iron' then
+					option = itemColor
+				end
+			else
+				option = resourceColors.enabled and resources[ref.Id] or itemColor
+			end
+			if option then
+				local color = colors[option]
+				if not color then
+					color = {Color3.fromHSV(option.hue, option.sat, option.value), 1 - option.opacity}
+					colors[option] = color
+				end
+				tint, fill = color[1], color[2]
+			end
+
+			local gap = (origin - position).Magnitude
+			local shown = tint ~= nil and position.Y > -200 and not ref.Banked and gap <= range
+			if ref.BoxShown ~= shown then
+				ref.BoxShown = shown
+				ref.Box.Visible = shown
+			end
+			if not shown then
+				if ref.TagShown then
+					ref.TagShown = false
+					ref.Tag.Visible = false
+				end
+				continue
+			end
+
+			if ref.Color ~= tint then
+				ref.Color = tint
+				ref.Box.Color3 = tint
+			end
+			if ref.Fill ~= fill then
+				ref.Fill = fill
+				ref.Box.Transparency = fill
+			end
+
+			local amount = counted and ref.Count or 1
+			local studs = distance.enabled and (selfPos and math.floor(gap) or 0) or false
+			local named = showName.enabled
+			if ref.Amount ~= amount or ref.Studs ~= studs or ref.Named ~= named then
+				ref.Amount, ref.Studs, ref.Named = amount, studs, named
+				local text = named and ref.Name..(amount >= 2 and ' x'..amount or '') or (amount >= 2 and tostring(amount) or '')
+				if studs then
+					text = '<font color="rgb(85, 255, 85)">[</font>'..studs..'<font color="rgb(85, 255, 85)">]</font>'..(text ~= '' and ' '..text or '')
+				end
+				ref.Text = text
+				ref.Tag.Text = text
+			end
+			if ref.Text == '' or hidden then
+				if ref.TagShown then
+					ref.TagShown = false
+					ref.Tag.Visible = false
+				end
+				continue
+			end
+			local screen, visible = camera:WorldToViewportPoint(position + right * (ref.Side * 0.55) - up * (ref.Side * 0.3))
+			if ref.TagShown ~= visible then
+				ref.TagShown = visible
+				ref.Tag.Visible = visible
+			end
+			if visible then
+				local x, y = screen.X, screen.Y
+				if ref.X ~= x or ref.Y ~= y then
+					ref.X, ref.Y = x, y
+					ref.Tag.Position = UDim2.fromOffset(x, y)
+				end
+			end
+		end
+	end
+
+	itemESP = slinky.categories.Render:module('ItemESP', {
+		toggled = function(callback)
+			if callback then
+				for _, item in collectionService:GetTagged('ItemDrop') do
+					add(item)
+				end
+				itemESP:clean(collectionService:GetInstanceAddedSignal('ItemDrop'):Connect(add))
+				itemESP:clean(collectionService:GetInstanceRemovedSignal('ItemDrop'):Connect(remove))
+				if wrenCoins.enabled then
+					for _, coin in collectionService:GetTagged(COIN_TAG) do
+						addCoin(coin)
+					end
+					itemESP:clean(collectionService:GetInstanceAddedSignal(COIN_TAG):Connect(addCoin))
+					itemESP:clean(collectionService:GetInstanceRemovedSignal(COIN_TAG):Connect(remove))
+				end
+				itemESP:clean(runService.RenderStepped:Connect(function()
+					pcall(paint)
+				end))
+			else
+				for item in reference do
+					remove(item)
+				end
+			end
+		end,
+		about = "Boxes dropped items and Wren's shadow coins through walls, with how many are in each stack.\nItems can each have a colour of their own."
+	})
+
+	local restart = function()
+		if itemESP.enabled then
+			itemESP:flip(nil, true)
+			itemESP:flip(nil, true)
+		end
+	end
+
+	local hsv = function(r, g, b)
+		if not r then return nil end
+		return Color3.fromRGB(r, g, b):ToHSV()
+	end
+	local colorOption = function(name, tooltip, r, g, b, resource, display)
+		local h, s, v = hsv(r, g, b)
+		return itemESP:color(name, {
+			label = display,
+			hue = h,
+			sat = s,
+			value = v,
+			opacity = 0.45,
+			sub = resource,
+			about = tooltip
+		})
+	end
+
+	itemESP:divider('Main')
+	range = itemESP:slider('Range', {
+		min = 8,
+		max = 1024,
+		default = 1024,
+		suffix = 'studs',
+		about = 'Items further away than this are not boxed.'
+	})
+	scale = itemESP:slider('Scale', {
+		min = 0.1,
+		max = 1.5,
+		decimal = 10,
+		default = 1,
+		changed = function(value)
+			for _, ref in reference do
+				ref.Tag.TextSize = 18 * value
+			end
+		end,
+		suffix = 'x',
+		about = 'How big the stack counts are.'
+	})
+	itemESP:divider('Customization')
+	showCount = itemESP:toggle('Show count', {
+		default = true,
+		about = 'Shows how many items are in each stack.'
+	})
+	listMode = itemESP.itemList ~= nil
+	if listMode then
+		local defaults = {}
+		for _, resource in RESOURCES do
+			table.insert(defaults, {Id = resource.Id, Color = resource.Color})
+		end
+		types = itemESP:itemList('Item Types', {
+			label = 'Item types',
+			items = catalog.items,
+			default = defaults,
+			defaultColor = Color3.fromRGB(255, 0, 0),
+			changed = function() end,
+			about = 'Items boxed in a colour of their own. Click a colour to change it.'
+		})
+		highlightAll = itemESP:toggle('Highlight all items', {
+			default = true,
+			changed = function(callback)
+				if itemColor then
+					itemColor.row.Visible = callback
+				end
+			end,
+			about = 'Boxes every item that is not on the list as well, except iron.'
+		})
+		itemColor = colorOption('Color', 'The colour of every item not on the list. Its opacity is how see-through the boxes are.', 255, 255, 255, nil, 'Default color')
+		itemColor.row.Visible = highlightAll.enabled
+	else
+		types = itemESP:list('Allowed items', {
+			label = 'Item types',
+			changed = restart,
+			about = 'Items to show, like diamond or emerald. Leave it empty to show every item.'
+		})
+		itemColor = colorOption('Color', 'The colour of every item box. Its opacity is how see-through the boxes are.')
+	end
+	itemESP:divider('Extras')
+	distance = itemESP:toggle('Show Distance', {
+		about = 'Adds how far away each item is.'
+	})
+	showName = itemESP:toggle('Show Name', {
+		about = 'Adds the name of each item to its count.'
+	})
+	if not listMode then
+		resourceColors = itemESP:toggle('Resource Colors', {
+			default = true,
+			changed = function(callback)
+				for _, option in {ironColor, goldColor, diamondColor, emeraldColor} do
+					option.row.Visible = callback
+				end
+			end,
+			about = 'Gives iron, gold, diamond and emerald their own colours.'
+		})
+		ironColor = colorOption('Iron Color', 'The colour of iron.', 230, 230, 230, true)
+		goldColor = colorOption('Gold Color', 'The colour of gold.', 255, 175, 20, true)
+		diamondColor = colorOption('Diamond Color', 'The colour of diamonds.', 70, 215, 235, true)
+		emeraldColor = colorOption('Emerald Color', 'The colour of emeralds.', 60, 225, 95, true)
+		resources.iron = ironColor
+		resources.gold = goldColor
+		resources.diamond = diamondColor
+		resources.emerald = emeraldColor
+		for _, option in {ironColor, goldColor, diamondColor, emeraldColor} do
+			option.row.Visible = resourceColors.enabled
+		end
+	end
+	wrenCoins = itemESP:toggle('Wren Coins', {
+		default = true,
+		changed = function(callback)
+			if coinColor then
+				coinColor.row.Visible = callback
+			end
+			restart()
+		end,
+		about = "Boxes Wren's shadow coins on the ground as well."
+	})
+	coinColor = colorOption('Wren Coin Color', "The colour of Wren's shadow coins.", 245, 183, 40, true)
+	coinColor.row.Visible = wrenCoins.enabled
+
+	if listMode then
+		local savedColor = function(entry)
+			if type(entry) ~= 'table' or type(entry.r) ~= 'number' or type(entry.g) ~= 'number'
+				or type(entry.b) ~= 'number' then
+				return nil
+			end
+			return Color3.new(entry.r, entry.g, entry.b)
+		end
+		local importLegacy = function(options)
+			if type(options) ~= 'table' or options.item_types ~= nil or options.highlight_all_items ~= nil
+				or (options.allowed_items == nil and options.resource_colors == nil) then return end
+			local typed, switch = options.allowed_items, options.resource_colors
+			local resourcesOn = not (switch == false or type(switch) == 'table' and switch.__on == false)
+			local own = {}
+			for _, resource in RESOURCES do
+				own[resource.Id] = savedColor(options[slinky:optionKey(itemESP, resource.Key)]) or resource.Color
+			end
+			local stored = savedColor(options.color)
+			if stored and options.color.rainbow ~= true and math.round(stored.R * 255) == 243
+				and math.round(stored.G * 255) == 93 and math.round(stored.B * 255) == 18 then
+				itemColor:set(hsv(255, 255, 255))
+			end
+			local entries = type(typed) == 'table' and (typed.items == nil and typed or typed.active)
+			if type(entries) == 'table' and #entries > 0 then
+				local meta = bedwars.ItemMeta or {}
+				local byName = {}
+				for _, item in catalog.items() do
+					local key = item.Name:lower()
+					byName[key] = byName[key] or item.Id
+				end
+				local base = savedColor(options.color) or Color3.fromHSV(itemColor.hue, itemColor.sat, itemColor.value)
+				types:clear()
+				for _, entry in entries do
+					local key = tostring(entry):lower():match('^%s*(.-)%s*$')
+					local underscored = key:gsub(' ', '_')
+					local id = meta[key] and key or meta[underscored] and underscored or byName[key]
+					if id then
+						types:add(id, resourcesOn and own[id] or base)
+					end
+				end
+				if highlightAll.enabled then
+					highlightAll:flip()
+				end
+				return
+			end
+			types:clear()
+			if resourcesOn then
+				for _, resource in RESOURCES do
+					types:add(resource.Id, own[resource.Id])
+				end
+			end
+			if not highlightAll.enabled then
+				highlightAll:flip()
+			end
+		end
+
+		local baseLoad = itemESP.load
+		itemESP.load = function(self, data)
+			baseLoad(self, data)
+			pcall(importLegacy, data)
+		end
+	end
+
+	slinky:clean(function()
+		if folder then folder:Destroy() end
+	end)
+end)
+
+--[[ KitSpy
+Notifies what enemies on six resource kits gain: Fisherman, Metal Detector, Beekeeper, Bounty
+Hunter, Eldertree and Star Collector Stella. Teammates are never reported. No other player's
+inventory can be read: it lives in their own PlayerGui.PrivateInventory, which no other client is
+sent, and InventoryService:mirrorEquippedItems copies out only what they hold and wear. Everything
+here works from what the game sends every client.
+
+Fisherman: FishCaught goes to every client with catchingPlayer and the drop list. Metal Detector:
+the buried metal is a local model of its owner, so only the dig shows, through the SHOVEL_DIG
+animation and CollectableEntityRemoved for hidden_metal with its collector, if the server sends that
+to us. The pirate dig plays the same animation, so the kit is checked. The two halves of a dig land
+within DIG_PAIR (1.5 s); the same signal within DIG_REPEAT (0.9 s) is a repeat (the game drops a
+second SHOVEL_DIG inside 2 s). Beekeeper: the NET_CATCH animation, played only right before
+PickUpBee, and the Level attribute of the catcher's beehive (PlacedByUserId names its owner), which
+only goes up on a deposit. Either can be missing (a hive streamed out, a catcher too far off), so
+the first reports and the other is ignored for BEE_DEDUPE (1.5 s).
+
+Bounty Hunter: BountyHunterTargetChanged carries hunter, target and reward to every client. Killing
+the hunted player is a claim; the previous target still counts for CLAIM_WINDOW (5 s), since the
+next can arrive before the death that freed it. BountyHunterExp or BountyHunterLevel going up is a
+claim too, paired with a kill within CLAIM_MATCH (1 s), and reported after CLAIM_WAIT (1.5 s) so a
+level reward (bounty-hunter-util UPGRADE_REWARD) is in. The game shows the level as attribute + 1.
+
+Eldertree: eating a tree orb is silent, but every orb raises the MaxHealth attribute, so each new
+high is an orb, except within SPAWN_SETTLE (3 s) of the character appearing or within BOOST_WINDOW
+(1.5 s) of a vitality star eaten on its team or a Forest hit it landed (ForestEnchantActivated).
+Star Collector: ItemConsumed reaches every client with the character and item, so stars eaten are
+counted, vitality and crit apart. A run is gathered into one notification per TALLY_WINDOW (3 s)
+with match totals.
+
+PlayingAsKits is a comma-separated list (kit-util), so a kit is looked for anywhere in it. Teams are
+the Team player attribute, not Player.Team.
+
+Looking up a remote can wait, so the start checks after each lookup that KitSpy is still on. If it
+was turned off in the meantime, or a second injection took this copy down, it connects nothing more. ]]
+run(function()
+	local kitSpy
+	local fisherman
+	local metalDetector
+	local beekeeper
+	local bountyHunter
+	local eldertree
+	local starCollector
+
+	local DIG_PAIR = 1.5
+	local DIG_REPEAT = 0.9
+	local CLAIM_WINDOW = 5
+	local CLAIM_MATCH = 1
+	local CLAIM_WAIT = 1.5
+	local BOUNTY_LEVEL_REWARD = {
+		{amount = 50, itemType = 'iron'},
+		{amount = 2, itemType = 'emerald'},
+		{amount = 4, itemType = 'emerald'},
+		{amount = 8, itemType = 'emerald'}
+	}
+	local BEE_DEDUPE = 1.5
+	local TALLY_WINDOW = 3
+	local SPAWN_SETTLE = 3
+	local BOOST_WINDOW = 1.5
+	local BOOST_WAIT = 0.5
+
+	local shovelDig, netCatch
+	local animConnections, hiveConnections = {}, {}
+	local hiveLevels, lastBee = {}, setmetatable({}, {__mode = 'k'})
+	local growthConnections, growth = {}, setmetatable({}, {__mode = 'k'})
+	local tallies, vitalityAt = setmetatable({}, {__mode = 'k'}), {}
+	local forestAt = setmetatable({}, {__mode = 'k'})
+	local lastDig = setmetatable({}, {__mode = 'k'})
+	local hunts, levels = setmetatable({}, {__mode = 'k'}), setmetatable({}, {__mode = 'k'})
+	local kills, claims = setmetatable({}, {__mode = 'k'}), setmetatable({}, {__mode = 'k'})
+	local playerConnections = {}
+	local bountyRewards
+
+	local isEnemy = function(player)
+		if not player or player == lplr then return false end
+		local team = lplr:GetAttribute('Team')
+		return team == nil or player:GetAttribute('Team') ~= team
+	end
+
+	local hasKit = function(player, kit)
+		local kits = player and player:GetAttribute('PlayingAsKits')
+		if type(kits) ~= 'string' or kits == '' then return false end
+
+		for _, name in string.split(kits, ',') do
+			if name == kit then return true end
+		end
+		return false
+	end
+
+	local animationId = function(animationType)
+		local suc, res = pcall(function()
+			return bedwars.GameAnimationUtil:getAssetId(animationType)
+		end)
+		return suc and res and tostring(res):match('%d+') or nil
+	end
+
+	local describe = function(itemType, amount)
+		local meta = bedwars.ItemMeta[itemType]
+		local display = meta and meta.displayName or itemType
+		return (('%* %*%*'):format(amount, display:lower(), amount >= 2 and 's' or ''))
+	end
+
+	local reportBee = function(player, level)
+		if not beekeeper.enabled or not isEnemy(player) then return end
+
+		local now = os.clock()
+		if now - (lastBee[player] or 0) < BEE_DEDUPE then return end
+		lastBee[player] = now
+
+		local hive = level and (' (hive level ' .. level .. ')') or ''
+		notif('KitSpy', ('%* caught a bee%*'):format(player.Name, hive), 20, 'info')
+	end
+
+	local addHive = function(objs, hive)
+		table.insert(objs, hive)
+		hiveLevels[hive] = hive:GetAttribute('Level') or 0
+		hiveConnections[hive] = hive:GetAttributeChangedSignal('Level'):Connect(function()
+			local level = hive:GetAttribute('Level') or 0
+			local previous = hiveLevels[hive] or 0
+			hiveLevels[hive] = level
+			if level <= previous then return end
+
+			local owner = playersService:GetPlayerByUserId(hive:GetAttribute('PlacedByUserId') or 0)
+			if owner then
+				reportBee(owner, level)
+			end
+		end)
+	end
+
+	local removeHive = function(objs, hive)
+		local index = table.find(objs, hive)
+		if index then
+			table.remove(objs, index)
+		end
+
+		local connection = hiveConnections[hive]
+		if connection then
+			connection:Disconnect()
+			hiveConnections[hive] = nil
+		end
+		hiveLevels[hive] = nil
+	end
+
+	local plural = function(amount, one, many)
+		return amount == 1 and one or ('%* %*'):format(amount, many)
+	end
+
+	local flushTally = function(player, tally)
+		if tallies[player] ~= tally then return end
+		tally.open = false
+
+		local new, total = tally.new, tally.total
+		local orbs, vitality, crit, digs = new.orbs, new.vitality, new.crit, new.digs
+		new.orbs, new.vitality, new.crit, new.digs = 0, 0, 0, 0
+		if not kitSpy.enabled or not player.Parent then return end
+
+		if orbs > 0 and eldertree.enabled then
+			local character = player.Character
+			local maxHealth = character and tonumber(character:GetAttribute('MaxHealth'))
+			local health = maxHealth and (', %* max HP'):format((math.floor(maxHealth + 0.5))) or ''
+			notif('KitSpy', ('%* collected %* (%* so far%*)'):format(player.Name, plural(orbs, 'a tree orb', 'tree orbs'), total.orbs, health), 20, 'info')
+		end
+
+		if (vitality > 0 or crit > 0) and starCollector.enabled then
+			local used = {}
+			if vitality > 0 then
+				table.insert(used, plural(vitality, 'a vitality star', 'vitality stars'))
+			end
+			if crit > 0 then
+				table.insert(used, plural(crit, 'a crit star', 'crit stars'))
+			end
+			notif('KitSpy', ('%* used %* (%* vitality, %* crit so far)'):format(player.Name, table.concat(used, ' and '), total.vitality, total.crit), 20, 'info')
+		end
+
+		if digs > 0 and metalDetector.enabled then
+			notif('KitSpy', ('%* dug up %* (%* so far)'):format(player.Name, plural(digs, 'treasure', 'treasures'), total.digs), 20, 'info')
+		end
+	end
+
+	local countUp = function(player, kind)
+		local tally = tallies[player]
+		if not tally then
+			tally = {
+				total = {orbs = 0, vitality = 0, crit = 0, digs = 0},
+				new = {orbs = 0, vitality = 0, crit = 0, digs = 0}
+			}
+			tallies[player] = tally
+		end
+		tally.total[kind] += 1
+		tally.new[kind] += 1
+
+		if not tally.open then
+			tally.open = true
+			task.delay(TALLY_WINDOW, flushTally, player, tally)
+		end
+	end
+
+	local countDig = function(player, kind)
+		local now = os.clock()
+		local last = lastDig[player]
+		if last then
+			local since = now - last.at
+			if last[kind] and since < DIG_REPEAT then return end
+			if not last[kind] and since < DIG_PAIR then
+				last[kind] = true
+				return
+			end
+		end
+		lastDig[player] = {at = now, [kind] = true}
+		countUp(player, 'digs')
+	end
+
+	local watchEntity; watchEntity = function(entity)
+		local player, character = entity.Player, entity.Character
+		if not player or player == lplr or not character then return end
+		if animConnections[character] then return end
+
+		local humanoid = entity.Humanoid
+		if not humanoid then return end
+
+		task.spawn(function()
+			local animator = humanoid:FindFirstChildOfClass('Animator') or humanoid:WaitForChild('Animator', 10)
+			if not animator or not kitSpy.enabled or animConnections[character] then return end
+
+			animConnections[character] = animator.AnimationPlayed:Connect(function(track)
+				local animation = track and track.Animation
+				local id = animation and tostring(animation.AnimationId):match('%d+')
+				if not id or not isEnemy(player) then return end
+
+				if id == shovelDig then
+					if hasKit(player, 'metal_detector') then
+						countDig(player, 'animation')
+					end
+				elseif beekeeper.enabled and id == netCatch then
+					reportBee(player)
+				end
+			end)
+		end)
+	end
+
+	local unwatchEntity = function(entity)
+		local character = entity and entity.Character
+		local connection = character and animConnections[character]
+		if connection then
+			connection:Disconnect()
+			animConnections[character] = nil
+		end
+	end
+
+	local watchGrowth = function(entity)
+		local player, character = entity.Player, entity.Character
+		if not player or player == lplr or not character or growthConnections[character] then return end
+
+		local state = growth[character]
+		if not state then
+			state = {peak = tonumber(character:GetAttribute('MaxHealth')) or 0, since = os.clock()}
+			growth[character] = state
+		end
+
+		growthConnections[character] = character:GetAttributeChangedSignal('MaxHealth'):Connect(function()
+			local maxHealth = tonumber(character:GetAttribute('MaxHealth'))
+			if not maxHealth or maxHealth <= state.peak then return end
+			local unset = state.peak <= 0
+			state.peak = maxHealth
+			if unset or os.clock() - state.since < SPAWN_SETTLE then return end
+			if not isEnemy(player) or not hasKit(player, 'bigman') then return end
+
+			local rose, team = os.clock(), player:GetAttribute('Team')
+			task.delay(BOOST_WAIT, function()
+				local star = team ~= nil and vitalityAt[team]
+				if star and math.abs(star - rose) <= BOOST_WINDOW then return end
+				local forest = forestAt[character]
+				if forest and math.abs(forest - rose) <= BOOST_WINDOW then return end
+				if kitSpy.enabled then
+					countUp(player, 'orbs')
+				end
+			end)
+		end)
+	end
+
+	local unwatchGrowth = function(entity)
+		local character = entity and entity.Character
+		local connection = character and growthConnections[character]
+		if connection then
+			connection:Disconnect()
+			growthConnections[character] = nil
+		end
+	end
+
+	local huntFor = function(hunter, victim, character)
+		local hunt = hunts[hunter]
+		if not hunt then return nil end
+		local target = hunt.target
+		if target ~= nil and (target == victim or target == character) then
+			return hunt
+		end
+		local previous = hunt.previous
+		target = previous and previous.target
+		if target ~= nil and (target == victim or target == character) and os.clock() - hunt.changed <= CLAIM_WINDOW then
+			return previous
+		end
+		return nil
+	end
+
+	local rewardText = function(reward)
+		if type(reward) ~= 'table' then return nil end
+		local parts = {}
+		for _, itemType in {'iron', 'diamond', 'emerald'} do
+			local amount = tonumber(reward[itemType])
+			if amount and amount > 0 then
+				table.insert(parts, describe(itemType, amount))
+			end
+		end
+		return #parts > 0 and table.concat(parts, ', ') or nil
+	end
+
+	local levelReward = function(level)
+		if bountyRewards == nil then
+			local ok, util = pcall(function()
+				return require(replicatedStorage.TS.games.bedwars.kit.kits.bountyhunter['bounty-hunter-util']).BountyHunterUtil
+			end)
+			local rewards = ok and type(util) == 'table' and util.UPGRADE_REWARD
+			bountyRewards = type(rewards) == 'table' and rewards or BOUNTY_LEVEL_REWARD
+		end
+		local entry = bountyRewards[level]
+		local amount = type(entry) == 'table' and tonumber(entry.amount)
+		if not amount or type(entry.itemType) ~= 'string' then return nil end
+		return describe(entry.itemType, amount)
+	end
+
+	local claimKill = function(hunter, at)
+		local best, gap = nil, CLAIM_MATCH
+		for _, kill in kills[hunter] or {} do
+			local apart = math.abs(kill.at - at)
+			if apart <= gap then
+				best, gap = kill, apart
+			end
+		end
+		return best
+	end
+
+	local reportClaim = function(hunter, claim)
+		if claims[hunter] ~= claim then return end
+		claims[hunter] = nil
+		if not (kitSpy.enabled and bountyHunter.enabled) or not hunter.Parent then return end
+
+		if not claim.victim then
+			local kill = claimKill(hunter, claim.at)
+			claim.victim = kill and kill.victim
+		end
+
+		local text = ('%* claimed a bounty'):format(hunter.Name)
+		if claim.victim then
+			text ..= (' on %*'):format(claim.victim == lplr and 'you' or claim.victim.Name)
+		end
+		local reward = rewardText(claim.reward)
+		if reward then
+			text ..= (': %*'):format(reward)
+		end
+		if claim.levelUp then
+			local bonus = levelReward(claim.levelUp)
+			local reached = claim.levelUp >= #bountyRewards and 'max level' or ('level %*'):format(claim.levelUp + 1)
+			text ..= bonus and (', and reached %* (+%*)'):format(reached, bonus) or (', and reached %*'):format(reached)
+		end
+		notif('KitSpy', text, 20, 'info')
+	end
+
+	local openClaim = function(hunter, victim, reward)
+		local claim = claims[hunter]
+		if not claim then
+			claim = {at = os.clock()}
+			claims[hunter] = claim
+			task.delay(CLAIM_WAIT, reportClaim, hunter, claim)
+		end
+		if victim then
+			claim.victim, claim.reward = victim, reward
+		end
+		return claim
+	end
+
+	local onProgress = function(hunter)
+		local level = tonumber(hunter:GetAttribute('BountyHunterLevel')) or 0
+		local exp = tonumber(hunter:GetAttribute('BountyHunterExp')) or 0
+		local seen = levels[hunter]
+		levels[hunter] = {level = level, exp = exp}
+		if not seen then return end
+		local levelUp = level > seen.level
+		if not levelUp and not (level == seen.level and exp > seen.exp) then return end
+		if not isEnemy(hunter) or not hasKit(hunter, 'bounty_hunter') then return end
+
+		local claim = openClaim(hunter)
+		if levelUp then
+			claim.levelUp = level
+		end
+	end
+
+	local watchPlayer = function(player)
+		if player == lplr or playerConnections[player] then return end
+		levels[player] = {
+			level = tonumber(player:GetAttribute('BountyHunterLevel')) or 0,
+			exp = tonumber(player:GetAttribute('BountyHunterExp')) or 0
+		}
+		playerConnections[player] = {
+			player:GetAttributeChangedSignal('BountyHunterLevel'):Connect(function()
+				onProgress(player)
+			end),
+			player:GetAttributeChangedSignal('BountyHunterExp'):Connect(function()
+				onProgress(player)
+			end)
+		}
+	end
+
+	local unwatchPlayer = function(player)
+		local connections = playerConnections[player]
+		if not connections then return end
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		playerConnections[player] = nil
+	end
+
+	kitSpy = slinky.categories.Minigames:module('KitSpy', {
+		tab = 'Utility',
+		toggled = function(on)
+			if on then
+				shovelDig = animationId(bedwars.AnimationType.SHOVEL_DIG)
+				netCatch = animationId(bedwars.AnimationType.NET_CATCH)
+
+				local suc, fishCaught = pcall(function()
+					return bedwars.Client:Get('FishCaught')
+				end)
+				if not kitSpy.enabled then return end
+
+				if suc and fishCaught then
+					kitSpy:clean(fishCaught:Connect(function(data)
+						if not fisherman.enabled then return end
+						if not (data.dropData and data.dropData.drops and data.catchingPlayer) then return end
+						if not isEnemy(data.catchingPlayer) then return end
+
+						local text = {}
+						for _, v in data.dropData.drops do
+							table.insert(text, describe(v.itemType, v.amount))
+						end
+
+						if #text > 0 then
+							notif('KitSpy', `{data.catchingPlayer.Name} caught {table.concat(text, ', ')}`, 20, 'info')
+						end
+					end))
+				end
+
+				local consumedOk, itemConsumed = pcall(function()
+					return bedwars.Client:Get('ItemConsumed')
+				end)
+				if not kitSpy.enabled then return end
+
+				if consumedOk and itemConsumed then
+					kitSpy:clean(itemConsumed:Connect(function(character, itemType)
+						local kind = (itemType == 'vitality_star' and 'vitality') or (itemType == 'crit_star' and 'crit') or nil
+						local player = kind and typeof(character) == 'Instance' and playersService:GetPlayerFromCharacter(character)
+						if not player then return end
+
+						if kind == 'vitality' then
+							local team = player:GetAttribute('Team')
+							if team ~= nil then
+								vitalityAt[team] = os.clock()
+							end
+						end
+
+						if isEnemy(player) then
+							countUp(player, kind)
+						end
+					end))
+				end
+
+				local forestOk, forestActivated = pcall(function()
+					return bedwars.Client:Get('ForestEnchantActivated')
+				end)
+				if not kitSpy.enabled then return end
+
+				if forestOk and forestActivated then
+					kitSpy:clean(forestActivated:Connect(function(data)
+						local attacker = type(data) == 'table' and data.attacker
+						if typeof(attacker) == 'Instance' then
+							forestAt[attacker] = os.clock()
+						end
+					end))
+				end
+
+				local removedOk, collectableRemoved = pcall(function()
+					return bedwars.Client:Get('CollectableEntityRemoved')
+				end)
+				if not kitSpy.enabled then return end
+
+				if removedOk and collectableRemoved then
+					kitSpy:clean(collectableRemoved:Connect(function(data)
+						if type(data) ~= 'table' or data.entityType ~= 'hidden_metal' then return end
+						local collector = data.collector
+						if typeof(collector) == 'Instance' and collector:IsA('Player') and isEnemy(collector) then
+							countDig(collector, 'removal')
+						end
+					end))
+				end
+
+				local targetOk, targetChanged = pcall(function()
+					return bedwars.Client:Get('BountyHunterTargetChanged')
+				end)
+				if not kitSpy.enabled then return end
+
+				if targetOk and targetChanged then
+					kitSpy:clean(targetChanged:Connect(function(data)
+						local hunter = type(data) == 'table' and data.hunter
+						if typeof(hunter) ~= 'Instance' or not hunter:IsA('Player') then return end
+						local hunt = hunts[hunter]
+						if hunt then
+							hunt.previous = nil
+						end
+						hunts[hunter] = {target = data.target, reward = data.reward, previous = hunt, changed = os.clock()}
+					end))
+				end
+
+				kitSpy:clean(slinkyEvents.EntityDeathEvent.Event:Connect(function(deathTable)
+					local killer = deathTable.fromEntity and playersService:GetPlayerFromCharacter(deathTable.fromEntity)
+					if not killer or not isEnemy(killer) or not hasKit(killer, 'bounty_hunter') then return end
+
+					local victim = playersService:GetPlayerFromCharacter(deathTable.entityInstance)
+					if not victim then return end
+
+					local hunt = huntFor(killer, victim, deathTable.entityInstance)
+					local list = kills[killer]
+					if not list then
+						list = {}
+						kills[killer] = list
+					end
+					table.insert(list, {victim = victim, at = os.clock()})
+					if #list > 4 then
+						table.remove(list, 1)
+					end
+					if hunt then
+						openClaim(killer, victim, hunt.reward)
+					end
+				end))
+
+				for _, player in playersService:GetPlayers() do
+					watchPlayer(player)
+				end
+				kitSpy:clean(playersService.PlayerAdded:Connect(watchPlayer))
+				kitSpy:clean(playersService.PlayerRemoving:Connect(unwatchPlayer))
+
+				for _, entity in entitylib.List do
+					watchEntity(entity)
+					watchGrowth(entity)
+				end
+				kitSpy:clean(entitylib.Events.EntityAdded:Connect(watchEntity))
+				kitSpy:clean(entitylib.Events.EntityAdded:Connect(watchGrowth))
+				kitSpy:clean(entitylib.Events.EntityRemoved:Connect(unwatchEntity))
+				kitSpy:clean(entitylib.Events.EntityRemoved:Connect(unwatchGrowth))
+
+				collection('beehive', kitSpy, addHive, removeHive)
+
+				kitSpy:clean(function()
+					for _, connection in next, animConnections do
+						connection:Disconnect()
+					end
+					for _, connection in next, hiveConnections do
+						connection:Disconnect()
+					end
+					for _, connection in next, growthConnections do
+						connection:Disconnect()
+					end
+					for _, connections in next, playerConnections do
+						for _, connection in connections do
+							connection:Disconnect()
+						end
+					end
+					table.clear(animConnections)
+					table.clear(hiveConnections)
+					table.clear(hiveLevels)
+					table.clear(lastBee)
+					table.clear(playerConnections)
+					table.clear(lastDig)
+					table.clear(hunts)
+					table.clear(levels)
+					table.clear(kills)
+					table.clear(claims)
+					table.clear(growthConnections)
+					table.clear(growth)
+					table.clear(tallies)
+					table.clear(vitalityAt)
+					table.clear(forestAt)
+				end)
+			end
+		end,
+		about = 'Tells you what enemy resource kits are gaining.\nCovers Fisherman, Metal Detector, Beekeeper, Bounty Hunter, Eldertree and Star Collector.'
+	})
+
+	fisherman = kitSpy:toggle('Fisherman', {
+		default = true,
+		about = 'Notifies what a fisherman catches'
+	})
+
+	metalDetector = kitSpy:toggle('Metal Detector', {
+		default = true,
+		about = 'Notifies how many treasures a metal detector has dug up'
+	})
+
+	beekeeper = kitSpy:toggle('Beekeeper', {
+		default = true,
+		about = 'Notifies when a beekeeper catches a bee'
+	})
+
+	bountyHunter = kitSpy:toggle('Bounty Hunter', {
+		default = true,
+		about = 'Notifies what a bounty hunter cashes in, and who it was on'
+	})
+
+	eldertree = kitSpy:toggle('Eldertree', {
+		default = true,
+		about = 'Notifies how many tree orbs an eldertree has collected'
+	})
+
+	starCollector = kitSpy:toggle('Star Collector', {
+		default = true,
+		about = 'Notifies how many stars a star collector has used'
+	})
+end)
+
+--[[ KitExtender
+Makes the Jade hammer jump, Void Regent axe dash, Yamini pounce and Yuzi dash carry you further.
+Each kit's controller method that performs the launch is wrapped: the original runs, then an extra
+impulse scaled by Multiplier goes onto the root. The hammer jump is pushed straight up and the axe
+dash along the look direction; leap and dashForward are handed a direction, which is flattened so a
+downward one does not shove you into the floor. The axe is extended only when its ability was usable
+before the original ran, since it is on cooldown once the original returns. startJadeHammerLeap runs when
+the server has let the hammer jump through; its extra impulse waits for the jump itself (Jumping), as the
+jump sets the upward speed and lost an earlier one. Switching off puts the original back while ours is
+still the one there; Speed wraps the same methods, and if it came later ours stays in its chain and only
+passes calls on (Active).
+
+A launch is one impulse, the game's own part included, and Speed, Fly and the like write the
+root's velocity every physics step, which wiped all of it. So
+launch keeps the direction and the speed the root should still have, and follow moves the root by hand in
+each step where less than half of that speed is left, with nothing to change in those modules. The speed
+drops the way it does by itself, the hammer's by gravity. Untouched launches are left to the physics.
+Base is the game's own part, worked out because the root still reports its old velocity right after an
+impulse. The axe's comes a moment later (Late), so in the first LATE seconds only the extra impulse is
+looked for, and at 1x, where there is none, the launch counts from then. It ends at a wall or ceiling, when
+the server holds you or has pulled you back, and never starts under LongJump, which carries its own
+launches. ]]
+run(function()
+	-- === Jade ===
+	--
+	-- The hammer jump is ONE ability id -- 'jade_hammer_jump' (AbilityId.JADE_HAMMER_JUMP)
+	-- -- not one per item type. That was invisible while the kit had a single
+	-- 'jade_hammer' item, because `itemType .. '_jump'` happened to spell it correctly.
+	-- The jade rework split the hammer into tiers with their own item types
+	-- (JadeBalance.HAMMER_ITEM_TYPES / getHammerDefinition().tier, which the new
+	-- jade-controller preloads animations and slam sounds from), so that concatenation
+	-- started producing names the ability controller has never heard of. canUseAbility
+	-- returns false for an unknown name exactly as it does for one on cooldown, so
+	-- LongJump's wait loop had nothing to wait for and simply spun.
+	--
+	-- JadeBalance.isJadeHammer is the game's own answer to "is this a jade hammer",
+	-- and is what the controller itself uses; the substring test is only the fallback
+	-- for a build where that module moved.
+	local jadeBalance, jadeBalanceTried
+
+	local getJadeBalance = function()
+		if not jadeBalanceTried then
+			jadeBalanceTried = true
+			pcall(function()
+				jadeBalance = require(replicatedStorage.TS.balance['jade-balance']).JadeBalance
+			end)
+		end
+		return jadeBalance
+	end
+
+	if exec.skip('KitExtender') then return end
+	local FLAT = Vector3.new(1, 0, 1)
+	local AIR_BRAKE, GROUND_BRAKE = 144, 180
+	local LATE = 0.05
+	local SLOWEST = 10
+	local PULLED_BACK = 4
+	-- Where the rays towards a wall start, and towards a ceiling with the room the head needs.
+	local WALL_POINTS = {Vector3.zero, Vector3.new(0, 2, 0), Vector3.new(0, -1.5, 0)}
+	local CEILING_POINTS = {Vector3.zero, Vector3.new(0.9, 0, 0), Vector3.new(-0.9, 0, 0), Vector3.new(0, 0, 0.9), Vector3.new(0, 0, -0.9)}
+	local WALL_GAP, HEAD_ROOM = 1, 2.7
+	local kitExtender
+	local multiplier
+	local jade
+	local regent
+	local cat
+	local dao
+	local launch
+	local rayCheck = RaycastParams.new()
+	rayCheck.RespectCanCollide = true
+
+	-- What a dash or a pounce gives, less the further up or down you look.
+	local dashBase = function(direction)
+		return 70 * (direction.Unit * FLAT).Magnitude
+	end
+
+	-- Push is what each 1x more adds, in studs/s.
+	local hooks = {
+		{
+			Toggle = function() return jade end,
+			Kit = 'jade',
+			Get = function() return bedwars.JadeHammerController end,
+			Method = 'startJadeHammerLeap',
+			Up = true,
+			Push = 20.5,
+			-- A normal jump (the game has put its height back by then) and the hammer's own force on top.
+			Base = function()
+				local force = 18
+				pcall(function()
+					force = getJadeBalance().getHammerDefinition(store.hand.tool.Name).jumpForce
+				end)
+				return math.sqrt(2 * workspace.Gravity * 5.2) + force
+			end
+		},
+		{
+			Toggle = function() return regent end,
+			Kit = 'regent',
+			Get = function() return bedwars.VoidAxeController end,
+			Method = 'useVoidAxe',
+			Push = 70,
+			Base = function() return 65 end,
+			Late = true,
+			Ability = 'void_axe_jump'
+		},
+		{
+			Toggle = function() return cat end,
+			Kit = 'cat',
+			Get = function() return bedwars.CatController end,
+			Method = 'leap',
+			Push = 70,
+			Base = dashBase,
+			Direction = 2
+		},
+		{
+			Toggle = function() return dao end,
+			Kit = 'dasher',
+			Get = function() return bedwars.DaoController end,
+			Method = 'dashForward',
+			Push = 70,
+			Base = dashBase,
+			Direction = 1
+		}
+	}
+
+	local originals = {}
+
+	local extend = function(entry, direction)
+		local toggle = entry.Toggle()
+		if not (kitExtender.enabled and toggle and toggle.enabled) then return end
+		if not store.hasKit(entry.Kit) or not entitylib.isAlive then return end
+		local longJump = slinky.modules.LongJump
+		if longJump and longJump.enabled then return end
+
+		local root = entitylib.character.RootPart
+		if not root then return end
+
+		local way = Vector3.yAxis
+		if not entry.Up then
+			if entry.Direction and not direction then return end
+			way = (direction or root.CFrame.LookVector) * FLAT
+			if way.Magnitude <= 0 then return end
+			way = way.Unit
+		end
+
+		local push = (multiplier.value - 1) * entry.Push
+		root:ApplyImpulse(way * root.AssemblyMass * push)
+
+		local speed = entry.Base(direction) + push
+		launch = {
+			Root = root,
+			Way = way,
+			Up = entry.Up,
+			Speed = speed,
+			Early = entry.Late and push / speed or 1,
+			At = os.clock(),
+			Last = root.Position
+		}
+	end
+
+	-- Runs act at the jump that is about to start, or now when one already has.
+	local whenJumping = function(act)
+		local humanoid = entitylib.isAlive and entitylib.character.Humanoid
+		if not humanoid then return end
+		if humanoid:GetState() == Enum.HumanoidStateType.Jumping then
+			act()
+			return
+		end
+
+		local connection
+		connection = humanoid.Jumping:Connect(function(active)
+			if active and connection then
+				connection:Disconnect()
+				connection = nil
+				act()
+			end
+		end)
+		task.delay(0.5, function()
+			if connection then
+				connection:Disconnect()
+				connection = nil
+			end
+		end)
+	end
+
+	-- How much of reach is free ahead of the character.
+	local room = function(root, up, way, reach)
+		rayCheck.FilterDescendantsInstances = {lplr.Character, gameCamera}
+		rayCheck.CollisionGroup = root.CollisionGroup
+		local gap = up and HEAD_ROOM or WALL_GAP
+		local free = reach
+		for _, point in up and CEILING_POINTS or WALL_POINTS do
+			local hit = workspace:Raycast(root.Position + point, way * (reach + gap), rayCheck)
+			if hit then
+				free = math.min(free, hit.Distance - gap)
+			end
+		end
+		return math.max(free, 0)
+	end
+
+	local follow = function(dt)
+		local current = launch
+		if not current then return end
+		local root = entitylib.isAlive and entitylib.character.RootPart or nil
+		local way, speed = current.Way, current.Speed
+		if root ~= current.Root or speed <= SLOWEST or not isnetworkowner(root)
+			or (current.Last - root.Position):Dot(way) > PULLED_BACK then
+			launch = nil
+			return
+		end
+		current.Last = root.Position
+		local late = os.clock() - current.At < LATE
+		if late and current.Early <= 0 then return end
+
+		local humanoid = entitylib.character.Humanoid
+		current.Speed -= dt * (current.Up and workspace.Gravity
+			or humanoid.FloorMaterial == Enum.Material.Air and AIR_BRAKE or GROUND_BRAKE)
+
+		local walking = current.Up and 0 or math.max(humanoid.MoveDirection:Dot(way), 0) * humanoid.WalkSpeed
+		local expected = speed * (late and current.Early or 1)
+		if root.AssemblyLinearVelocity:Dot(way) - walking >= expected / 2 then return end
+
+		local free = room(root, current.Up, way, speed * dt)
+		if free <= 0 then
+			launch = nil
+			return
+		end
+		root.CFrame += way * free
+		current.Last = root.Position
+	end
+
+	kitExtender = slinky.categories.Minigames:module('KitExtender', {
+		toggled = function(callback)
+			if callback then
+				kitExtender:clean(function()
+					launch = nil
+					for index, saved in originals do
+						saved.Active = false
+						if rawget(saved.Controller, saved.Method) == saved.Hook then
+							saved.Controller[saved.Method] = saved.Own
+						end
+						originals[index] = nil
+					end
+				end)
+				kitExtender:clean(runService.PreSimulation:Connect(follow))
+				for index, entry in hooks do
+					local controller = entry.Get()
+					if not controller then continue end
+
+					local original = controller[entry.Method]
+					if type(original) ~= 'function' then continue end
+					local saved = {Controller = controller, Method = entry.Method, Own = rawget(controller, entry.Method), Active = true}
+					originals[index] = saved
+
+					saved.Hook = function(self, ...)
+						if not saved.Active then return original(self, ...) end
+						local allowed = true
+						if entry.Ability then
+							allowed = bedwars.AbilityController:canUseAbility(entry.Ability, {disableBlockedAbilityAlert = true})
+						end
+
+						local args = {...}
+						if entry.Up then
+							whenJumping(function()
+								extend(entry)
+							end)
+							return original(self, ...)
+						end
+
+						local result = original(self, ...)
+						if allowed then
+							extend(entry, entry.Direction and args[entry.Direction] or nil)
+						end
+						return result
+					end
+					controller[entry.Method] = saved.Hook
+				end
+			end
+		end,
+		about = 'Makes kit launches carry you further.\nCovers Jade, Void Regent, Yamini and Yuzi.'
+	})
+	multiplier = kitExtender:slider('Multiplier', {
+		min = 1,
+		max = 2.5,
+		default = 2,
+		decimal = 10,
+		suffix = 'x',
+		about = 'How much further to go.'
+	})
+	jade = kitExtender:toggle('Jade Hammer', {
+		default = true,
+		about = 'Extends the hammer jump.'
+	})
+	regent = kitExtender:toggle('Void Regent', {
+		default = true,
+		about = 'Extends the axe dash.'
+	})
+	cat = kitExtender:toggle('Yamini', {
+		default = true,
+		about = 'Extends the pounce.'
+	})
+	dao = kitExtender:toggle('Yuzi', {
+		default = true,
+		about = 'Extends the dash.'
+	})
+end)
+
+--[[ RegionLock
+Only lets you play on servers in the regions you switch on. This is the match copy of the lobby's
+RegionLock and shows what the hold is doing with this match. Loading in is PlayerConnect, sent long
+before this file runs, so main.lua's queued teleport script holds the connect and checks the
+server's region (FetchServerRegion, which the game keeps as Game.serverRegion) against
+pistonware/regionlock.txt. Without queue_on_teleport (Xeno, Solara builds without it) that script
+never runs and the module is hidden.
+
+The lobby and the match share that file as one switch. Once the profile is applied the file is read
+back and wins, and only then is it written; never during an uninject, which clears slinky.loaded
+before switching modules off. The full region list is written beside the switched-on one so an older
+lobby copy can load it, and older region names are read through ALIASES. Switching off in a match it
+is holding releases the hold at once. ]]
+run(function()
+	if exec.skip('RegionLock') then return end
+	if not (exec.Teleport or type(queueonteleport) == 'function'
+		or (type(syn) == 'table' and type(syn.queue_on_teleport) == 'function')
+		or (type(fluxus) == 'table' and type(fluxus.queue_on_teleport) == 'function')) then
+		exec.hide('RegionLock', 'needs queue_on_teleport')
+		return
+	end
+	local regionLock
+	local timeout
+	local requeue
+	local statusText = 'Next match'
+
+	local FILE = 'pistonware/regionlock.txt'
+	local synced, written = false, nil
+
+	local getHold = function()
+		local hold = shared.PistonwareDodgeHold
+		return type(hold) == 'table' and hold.jobId == game.JobId and hold or nil
+	end
+
+	local status = function()
+		local hold = getHold()
+		local state = hold and hold.region
+		if state == 'finding' then return 'Finding region' end
+		if state == 'wrong' then return 'Wrong region ('..tostring(hold.regionText or hold.serverRegion)..')' end
+		if state == 'unclear' then return 'Unclear region ('..tostring(hold.regionText)..')' end
+		if state == 'unknown' then return 'Unknown region' end
+		if state == 'allowed' then return tostring(hold.regionText or hold.serverRegion) end
+		return 'Next match'
+	end
+
+	local REGIONS = {
+		{Code = 'NA', Label = 'NA', Tooltip = 'North America'},
+		{Code = 'EU', Label = 'EU', Tooltip = 'Europe'},
+		{Code = 'SEA', Label = 'SEA / OCE', Tooltip = 'Asia and Oceania (Australia and New Zealand play here)'}
+	}
+	local ALIASES = {
+		OCE = 'SEA', OCEANIA = 'SEA', AU = 'SEA', AUS = 'SEA', NZ = 'SEA', ASIA = 'SEA', SG = 'SEA',
+		US = 'NA', USA = 'NA', CA = 'NA', UK = 'EU', GB = 'EU', EUROPE = 'EU'
+	}
+	local regionToggles = {}
+
+	local regionCodes = function(onlyEnabled)
+		local codes = {}
+		for _, region in REGIONS do
+			local toggle = regionToggles[region.Code]
+			if not onlyEnabled or (toggle and toggle.enabled) then
+				table.insert(codes, region.Code)
+			end
+		end
+		return codes
+	end
+
+	local writeSettings = function()
+		if not synced or slinky.loaded == nil then return end
+		local ok, encoded = pcall(function()
+			return httpService:JSONEncode({
+				enabled = regionLock.enabled,
+				list = regionCodes(false),
+				regions = regionCodes(true),
+				timeout = timeout.value,
+				requeue = requeue.enabled
+			})
+		end)
+		if ok and encoded ~= written then
+			written = encoded
+			pcall(writefile, FILE, encoded)
+		end
+	end
+
+	regionLock = slinky.categories.Utility:module('RegionLock', {
+		toggled = function(callback)
+			writeSettings()
+			if callback then
+				repeat
+					local text = status()
+					if text ~= statusText then
+						statusText = text
+						slinky:updateOverlay()
+					end
+					task.wait(0.5)
+				until not regionLock.enabled
+			else
+				local hold = getHold()
+				if hold and hold.state == 'held' and type(hold.gates) == 'table' and hold.gates.region
+					and type(hold.release) == 'function' and hold.release('region') then
+					notif('RegionLock', 'Loading in.', 4)
+				end
+				statusText = 'Next match'
+			end
+		end,
+		info = function()
+			return statusText
+		end,
+		about = 'Only plays on servers in the regions you switch on. With none on, any region is allowed.'
+	})
+	timeout = regionLock:slider('Timeout', {
+		min = 0,
+		max = 120,
+		default = 30,
+		changed = function()
+			writeSettings()
+		end,
+		suffix = 's',
+		about = 'Loads anyway after this long without a region. 0 waits forever.'
+	})
+	requeue = regionLock:toggle('Requeue', {
+		changed = function()
+			writeSettings()
+		end,
+		about = 'Queues again when the server is in the wrong region. Not in a party.'
+	})
+	regionLock:divider('Regions')
+	for _, region in REGIONS do
+		regionToggles[region.Code] = regionLock:toggle('Allow '..region.Code, {
+			label = region.Label,
+			default = true,
+			changed = function()
+				writeSettings()
+			end,
+			about = 'Plays on '..region.Tooltip..' servers.'
+		})
+	end
+
+	slinky:clean(task.spawn(function()
+		repeat task.wait(0.5) until slinky.loaded == true or slinky.loaded == nil
+		if slinky.loaded == nil then return end
+		local data
+		pcall(function()
+			if isfile(FILE) then
+				data = httpService:JSONDecode(readfile(FILE))
+			end
+		end)
+		if type(data) == 'table' then
+			if type(data.regions) == 'table' then
+				local wanted = {}
+				for _, entry in data.regions do
+					local code = tostring(entry):gsub('%s+', ''):upper()
+					wanted[ALIASES[code] or code] = true
+				end
+				for code, toggle in regionToggles do
+					if (wanted[code] == true) ~= toggle.enabled then
+						toggle:flip()
+					end
+				end
+			end
+			if tonumber(data.timeout) then
+				timeout:set(tonumber(data.timeout))
+			end
+			if (data.requeue == true) ~= requeue.enabled then
+				requeue:flip()
+			end
+			if (data.enabled == true) ~= regionLock.enabled then
+				regionLock:flip()
+			end
+		end
+		synced = true
+		writeSettings()
+	end))
+end)
+
+--[[ NameHider
+Hides or swaps player names and clan tags wherever they are drawn (CoreGui, PlayerGui, workspace and
+Pistonware's own GUI), and can swap every avatar for another user id, change the level shown for you
+in the tab list and hide the tab list's kit icons. knownPlayers keeps everyone seen since the script
+loaded, across toggles, so players who left before or while it was off stay hidden. Every known
+player's UserId in a text becomes the UserId box's text, 1 by default. A player's ClanTag attribute
+often arrives a moment after they join, so a change of it rebuilds the substitutions and rewrites
+every tracked label, as a join does.
+
+Display names can hold gsub magic characters, and one bad pattern stopped the whole substitution
+loop, so names are escaped first. The announcement banners build their label with string.upper, so
+each letter becomes a [xX] class and the replacement follows the casing of what it matched. Longest
+names go first, by literal length, so a name that prefixes another cannot mangle it. A plain find on
+the lowered text turns away labels that cannot match; nearly every label holds no name.
+
+Other modules read the results from both genv and shared, which are different tables on some
+executors. PistonwareHideName runs the substitutions on a string NameTags builds itself,
+PistonwareHideNameVersion moves whenever that changes so NameTags rebuilds every tag, and the
+thumbnail spoof is published the same way for Target Info, which rewrites its headshot every frame.
+genv.__realText and genv.__realImage hold the pre-spoof text and image for KitDisplay, which
+identifies draft cards by them; they follow the game's writes and are cleared on disable. A NameTags
+folder under slinky.gui or the ScaledGui is skipped, since rewriting a tag from here fought
+NameTags' own distance rewrite. Inside the ScaledGui only Target Info and the notifications are
+rewritten. Only the not-ignored verdict is cached, and anything turned away is asked once more a
+frame later, because Roact parents a label before its frame reaches the overlay. Pistonware's GUI is
+scanned on its own because gethui() can be a container outside CoreGui.
+
+Chat is rewritten in TextChatService.OnIncomingMessage, chained onto any handler already there,
+before the message reaches the window. An empty field on the properties object means the message's
+own value, so that value is substituted instead of writing the empty string back.
+
+Signals run immediately, so the Text and Image handlers only mark the label and one deferred flush
+makes every write from its own thread; writing inside the game's own write nested its Change
+handlers several deep. Some labels re-assert their text through a Roact Change.Text handler (the tab
+list's player dropdown; about 20 such handlers exist in the game). After REVERT_LIMIT reverts to the
+same text the label's Text connections are disabled through getconnections, the module's own
+included, which is connected again; without getconnections the label is left alone. Labels in the
+Roblox chat (ExperienceChat) are never given up: the chat redraws every line with the same text, the
+real name in it, each time the mouse enters or leaves it, so they are rewritten after every redraw.
+The chat can write one line several times inside a frame, so its guard counts rewrites per rendered
+frame (hideFrame): only more than 30 of one label inside one frame count as a fight, which disables
+its other Text listeners once, as above, and otherwise tries again on the next RenderStepped, before
+that frame is drawn. The listener is connected before the first write so the first revert is seen.
+The tab list pools rows and unparents them with the same Text, so reprocessAll goes over unparented
+labels too, and substitutes from the stored original, never over a previous substitution. The tab
+list and leave message update in the frames after a player leaves, so the sweep runs again deferred
+and after 0.25 s.
+
+Avatars are rbxthumb URLs and only the id is swapped: rbxthumb serves a fixed set of sizes and any
+other renders blank. Avatars set from GetUserThumbnailAsync carry no id and are matched by instance
+name in avatarImageNames. The game rewrites the PlayerLevel attribute from BattlePass experience, so
+only the rendered RichText label and its shadow labels change, inside the <font> wrapper. The tab
+list is rebuilt on every Tab press, so kit icons and levels are caught as they are parented, with a
+loop as a backup for Roact updates that do not reparent. The text box options run deferred and once,
+since the boxes fire on each keystroke inside the menu's own Text handler. On disable every
+rewritten label, level, kit icon and avatar goes back to what the game last wrote. ]]
+run(function()
+	local nameHider
+	local username
+	local otherNames
+	local userIdText
+	local clanTag
+	local hideKitIcons
+	local hideThumbnail
+	local playerLevel
+
+	local connections = {}
+
+	local knownPlayers = {}
+
+	local substitutions = {}
+	local tracked = setmetatable({}, { __mode = 'k' })
+	local thumbTracked = setmetatable({}, { __mode = 'k' })
+
+	genv.__realImage = genv.__realImage or setmetatable({}, { __mode = 'k' })
+	genv.__realText = genv.__realText or setmetatable({}, { __mode = 'k' })
+	local realImages = genv.__realImage
+	local realTexts = genv.__realText
+
+	local rememberPlayer = function(p)
+		local entry = knownPlayers[p.UserId] or {}
+		entry.Name = p.Name
+		entry.DisplayName = p.DisplayName
+		entry.ClanTag = p:GetAttribute('ClanTag') or entry.ClanTag
+		knownPlayers[p.UserId] = entry
+	end
+
+	for _, p in playersService:GetPlayers() do
+		rememberPlayer(p)
+	end
+	slinky:clean(playersService.PlayerAdded:Connect(rememberPlayer))
+	slinky:clean(playersService.PlayerRemoving:Connect(rememberPlayer))
+
+	local disconnectAll = function()
+		for _, c in connections do
+			pcall(function() c:Disconnect() end)
+		end
+		table.clear(connections)
+		for _, entry in pairs(tracked) do
+			if entry.conn then
+				pcall(function() entry.conn:Disconnect() end)
+				entry.conn = nil
+			end
+			if entry.gone then
+				pcall(function() entry.gone:Disconnect() end)
+				entry.gone = nil
+			end
+		end
+		for _, entry in pairs(thumbTracked) do
+			if entry.conn then
+				pcall(function() entry.conn:Disconnect() end)
+				entry.conn = nil
+			end
+		end
+	end
+
+	local escapePattern = function(s)
+		return (s:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%0'))
+	end
+
+	local caseInsensitivePattern = function(s)
+		return (s:gsub('%a', function(c)
+			return '[' .. c:lower() .. c:upper() .. ']'
+		end))
+	end
+
+	local casedReplacement = function(rep)
+		return function(matched)
+			if matched:upper() == matched and matched:lower() ~= matched then
+				return rep:upper()
+			end
+			return rep
+		end
+	end
+
+	local addSubstitution = function(literal, rep)
+		substitutions[#substitutions + 1] = {
+			caseInsensitivePattern(escapePattern(literal)),
+			casedReplacement(rep or ''),
+			#literal,
+			literal:lower()
+		}
+	end
+
+	local substitutePlain = function(text)
+		local lowered = text:lower()
+		for _, sub in ipairs(substitutions) do
+			if lowered:find(sub[4], 1, true) then
+				text = text:gsub(sub[1], sub[2])
+				lowered = text:lower()
+			end
+		end
+		return text
+	end
+
+	local RICH_TAGS = {font = true, b = true, i = true, u = true, s = true, br = true, uc = true, uppercase = true,
+		sc = true, smallcaps = true, stroke = true, mark = true}
+
+	--[[ The names swapped in everything but the rich text tags: a clan tag of 94 also took the 94 out of
+	<font color="rgb(132,94,255)">, and the label showed the broken tag as text. Only the tags Roblox
+	knows count, so a name written in angle brackets is still swapped. ]]
+	local substitute = function(text)
+		if not text:find('<', 1, true) then
+			return substitutePlain(text)
+		end
+		local out, from, at = {}, 1, 1
+		while true do
+			local first, last, name = text:find('</?(%a+)[^<>]*>', at)
+			if not first then break end
+			if RICH_TAGS[name:lower()] then
+				out[#out + 1] = substitutePlain(text:sub(from, first - 1))
+				out[#out + 1] = text:sub(first, last)
+				from = last + 1
+			end
+			at = last + 1
+		end
+		out[#out + 1] = substitutePlain(text:sub(from))
+		return table.concat(out)
+	end
+
+	local addNames = function(name, display, rep)
+		if name and name ~= '' then
+			addSubstitution(name, rep)
+		end
+		if display and display ~= '' and display ~= name then
+			addSubstitution(display, rep)
+		end
+	end
+
+	local bumpHideVersion = function()
+		local version = (tonumber(genv.PistonwareHideNameVersion) or 0) + 1
+		genv.PistonwareHideNameVersion = version
+		pcall(function()
+			shared.PistonwareHideNameVersion = version
+		end)
+	end
+
+	local buildSubstitutions = function()
+		table.clear(substitutions)
+
+		local username = username.value
+		local other = otherNames.value
+		local idRep = userIdText.value
+		local clanRep = (clanTag.value == '') and '[]' or clanTag.value
+
+		for _, p in playersService:GetPlayers() do
+			rememberPlayer(p)
+		end
+
+		addNames(lplr.Name, lplr.DisplayName, username)
+
+		for uid, info in knownPlayers do
+			if uid ~= lplr.UserId then
+				addNames(info.Name, info.DisplayName, other)
+			end
+			if info.ClanTag and info.ClanTag ~= '' then
+				-- All digits: only as the game shows a tag, or every such number on screen goes.
+				if uid ~= lplr.UserId and info.ClanTag:find('^%d+$') then
+					addSubstitution('[' .. info.ClanTag .. ']', '[' .. clanRep .. ']')
+				else
+					addSubstitution(info.ClanTag, clanRep)
+				end
+			end
+			addSubstitution(tostring(uid), idRep)
+		end
+
+		table.sort(substitutions, function(a, b)
+			return a[3] > b[3]
+		end)
+		bumpHideVersion()
+	end
+
+	local applySubstitutions = function(text)
+		if type(text) ~= 'string' then return text end
+		return substitute(text)
+	end
+
+	local chatService = game:GetService('TextChatService')
+	local oldIncoming
+	local chatHooked = false
+
+	local hideChatMessage = function(message)
+		local props
+
+		if oldIncoming then
+			local ok, res = pcall(oldIncoming, message)
+			props = ok and typeof(res) == 'Instance' and res or nil
+		end
+
+		if not props then
+			props = Instance.new('TextChatMessageProperties')
+			props.Text = message.Text
+			props.PrefixText = message.PrefixText
+		end
+
+		local text = props.Text
+		if text == nil or text == '' then text = message.Text end
+		local prefix = props.PrefixText
+		if prefix == nil or prefix == '' then prefix = message.PrefixText end
+
+		props.Text = applySubstitutions(text)
+		props.PrefixText = applySubstitutions(prefix)
+		return props
+	end
+
+	local hookChat = function()
+		if chatHooked then return end
+		chatHooked = pcall(function()
+			oldIncoming = chatService.OnIncomingMessage
+			chatService.OnIncomingMessage = hideChatMessage
+		end)
+	end
+
+	local unhookChat = function()
+		if not chatHooked then return end
+		pcall(function() chatService.OnIncomingMessage = oldIncoming end)
+		oldIncoming = nil
+		chatHooked = false
+	end
+
+	local guiCache = setmetatable({}, { __mode = 'k' })
+	local isIgnoredGuiElement = function(obj)
+		local tagFolder = obj:FindFirstAncestor('NameTags')
+		local tagHolder = tagFolder and tagFolder.Parent
+		if tagHolder and tagFolder:IsA('Folder') and (tagHolder == slinky.gui or tagHolder.Name == 'ScaledGui') then
+			return true
+		end
+
+		if guiCache[obj] == false then return false end
+
+		local scaledGui = obj:FindFirstAncestor("ScaledGui")
+		if not scaledGui then
+			guiCache[obj] = false
+			return false
+		end
+
+		if obj:FindFirstAncestor("Target InfoOverlay") then
+			guiCache[obj] = false
+			return false
+		end
+		if obj:FindFirstAncestor("TargetInfoContainer") then
+			guiCache[obj] = false
+			return false
+		end
+		local customChildren = obj:FindFirstAncestor("CustomChildren")
+		if customChildren and customChildren:FindFirstChild("HealthBKG", true) then
+			guiCache[obj] = false
+			return false
+		end
+
+		local notifAncestor = obj:FindFirstAncestor("Notifications")
+		if notifAncestor and notifAncestor:IsA("Folder") and notifAncestor.Parent == scaledGui then
+			guiCache[obj] = false
+			return false
+		end
+
+		return true
+	end
+
+	local function suppressForeignTextListeners(obj)
+		if not getconnections then return false end
+		local ok = pcall(function()
+			for _, c in next, getconnections(obj:GetPropertyChangedSignal('Text')) do
+				if c.Disable then c:Disable() elseif c.Disconnect then c:Disconnect() end
+			end
+		end)
+		return ok
+	end
+
+	local REVERT_LIMIT = 2
+	local hideFrame = 0
+
+	local reasked = setmetatable({}, { __mode = 'k' })
+
+	local readText = function(obj)
+		return obj.Text
+	end
+
+	local writeTextIfChanged = function(obj, text)
+		if obj.Text ~= text then
+			obj.Text = text
+		end
+	end
+
+	local dirty = {}
+	local fresh = {}
+	local freshTab = {}
+	local flushQueued = false
+	local flush
+
+	local queueFlush = function()
+		if flushQueued then return end
+		flushQueued = true
+		task.defer(flush)
+	end
+
+	local markDirty = function(obj)
+		dirty[obj] = true
+		queueFlush()
+	end
+
+	local sanitize; sanitize = function(obj)
+		if not (obj:IsA('TextLabel') or obj:IsA('TextButton') or obj:IsA('TextBox')) then return end
+		if tracked[obj] then return end
+
+		if isIgnoredGuiElement(obj) then
+			if not reasked[obj] then
+				reasked[obj] = true
+				task.defer(function()
+					if nameHider.enabled and obj.Parent then
+						pcall(sanitize, obj)
+					end
+				end)
+			end
+			return
+		end
+
+		local entry = {keep = obj:FindFirstAncestor('ExperienceChat') ~= nil}
+		local function replace()
+			local ok, text = pcall(readText, obj)
+			if not ok or text == nil or text == '' then return end
+
+			if entry.last == text then return end
+
+			local original = text
+			realTexts[obj] = original
+			text = substitute(text)
+
+			if entry.original == original and entry.last == text then
+				entry.reverts = (entry.reverts or 0) + 1
+				if entry.keep then
+					if entry.frame ~= hideFrame then
+						entry.frame, entry.burst = hideFrame, 0
+					end
+					entry.burst += 1
+					if entry.burst > 30 then
+						local first = not entry.suppressed
+						entry.suppressed = true
+						if first and suppressForeignTextListeners(obj) then
+							entry.burst = 0
+							pcall(function()
+								entry.conn = obj:GetPropertyChangedSignal('Text'):Connect(entry.mark)
+							end)
+						else
+							if not entry.retry then
+								entry.retry = true
+								runService.RenderStepped:Once(function()
+									entry.retry = false
+									if nameHider.enabled and obj.Parent then markDirty(obj) end
+								end)
+							end
+							return
+						end
+					end
+				elseif entry.reverts >= REVERT_LIMIT and not entry.suppressed then
+					entry.suppressed = true
+					if suppressForeignTextListeners(obj) then
+						pcall(function()
+							entry.conn = obj:GetPropertyChangedSignal('Text'):Connect(entry.mark)
+						end)
+					else
+						return
+					end
+				elseif entry.reverts > REVERT_LIMIT then
+					return
+				end
+			else
+				entry.reverts = 0
+			end
+
+			entry.last = text
+			if text ~= original then
+				entry.original = original
+				pcall(function() obj.Text = text end)
+			else
+				entry.original = nil
+			end
+		end
+
+		entry.fn = replace
+		entry.mark = function()
+			local ok, text = pcall(readText, obj)
+			if ok and text ~= nil and text ~= '' and text ~= entry.last then
+				realTexts[obj] = text
+			end
+			markDirty(obj)
+		end
+		tracked[obj] = entry
+
+		if obj:FindFirstAncestor('NameTags') then
+			entry.forget = function()
+				if tracked[obj] == entry then
+					tracked[obj] = nil
+				end
+				dirty[obj] = nil
+			end
+			pcall(function()
+				entry.gone = obj.Destroying:Connect(entry.forget)
+			end)
+		end
+
+		pcall(function()
+			entry.conn = obj:GetPropertyChangedSignal('Text'):Connect(entry.mark)
+		end)
+
+		replace()
+	end
+
+	local spoofedThumbUrl = function(image, uid)
+		if type(image) ~= 'string' then return nil end
+		local new, n = image:gsub('(rbxthumb://type=Avatar%w*&id=)%d+', '%1' .. uid)
+		if n > 0 and new ~= image then return new end
+		return nil
+	end
+
+	local avatarImageNames = {
+		PingCreatorAvatar = true
+	}
+
+	local thumbnailId = function()
+		local val = hideThumbnail and hideThumbnail.value or ''
+		val = val:gsub('%s', '')
+		return val:match('^%d+$') and val or nil
+	end
+
+	-- AutoWin's card shows the enemy it is after, never you, so that one picture stays as it is.
+	local sanitizeThumb = function(obj)
+		if thumbTracked[obj] then return end
+		if isIgnoredGuiElement(obj) then return end
+		if obj.Name == 'Avatar' and obj.Parent and obj.Parent.Name == 'AutoWinHUD' then return end
+
+		local entry = {}
+		local function replace()
+			local ok, image = pcall(function() return obj.Image end)
+			if not ok or type(image) ~= 'string' then return end
+
+			local uid = thumbnailId()
+			if not uid then
+				realImages[obj] = nil
+				return
+			end
+
+			if entry.last == image then return end
+
+			realImages[obj] = image
+
+			local new = spoofedThumbUrl(image, uid)
+			if not new and avatarImageNames[obj.Name] and image ~= '' then
+				new = 'rbxthumb://type=AvatarHeadShot&id=' .. uid .. '&w=352&h=352'
+			end
+			if not new then return end
+
+			entry.original = image
+			entry.last = new
+			pcall(function() obj.Image = new end)
+		end
+
+		entry.fn = replace
+		thumbTracked[obj] = entry
+
+		replace()
+
+		pcall(function()
+			entry.conn = obj:GetPropertyChangedSignal('Image'):Connect(function()
+				local ok, image = pcall(function() return obj.Image end)
+				if ok and type(image) == 'string' and image ~= entry.last then
+					realImages[obj] = image
+				end
+				markDirty(obj)
+			end)
+		end)
+	end
+
+	local restoreThumbnails = function()
+		for obj, entry in pairs(thumbTracked) do
+			local original = entry.original
+			entry.original = nil
+			entry.last = nil
+			if original then
+				pcall(function() obj.Image = original end)
+			end
+		end
+	end
+
+	local reapplyThumbnails = function()
+		for obj, entry in pairs(thumbTracked) do
+			local original = entry.original
+			entry.original = nil
+			entry.last = nil
+			if original then
+				pcall(function() obj.Image = original end)
+			end
+			entry.fn()
+		end
+	end
+
+	local isTextObject = function(v)
+		return v:IsA('TextLabel') or v:IsA('TextButton') or v:IsA('TextBox')
+	end
+
+	local isImageObject = function(v)
+		return v:IsA('ImageLabel') or v:IsA('ImageButton')
+	end
+
+	local trySanitize = function(v)
+		if not v:IsA('GuiObject') then return end
+		if isTextObject(v) then
+			pcall(sanitize, v)
+		elseif isImageObject(v) then
+			pcall(sanitizeThumb, v)
+		end
+	end
+
+	local queueSanitize = function(v)
+		if v:IsA('GuiObject') then
+			fresh[v] = true
+			queueFlush()
+		end
+	end
+
+	local scan = function(container)
+		if not container then return end
+		for _, v in container:GetDescendants() do
+			trySanitize(v)
+		end
+	end
+
+	local restoreTexts = function()
+		for obj, entry in pairs(tracked) do
+			local original = entry.original
+			entry.original = nil
+			entry.last = nil
+			if original then
+				pcall(function() obj.Text = original end)
+			end
+		end
+	end
+
+	local reprocessAll = function()
+		for obj, entry in pairs(tracked) do
+			local original = entry.original
+			if original then
+				local text = substitute(original)
+				realTexts[obj] = original
+				entry.reverts = 0
+				entry.last = text
+				if text == original then
+					entry.original = nil
+				end
+				pcall(writeTextIfChanged, obj, text)
+			else
+				entry.last = nil
+				entry.fn()
+			end
+		end
+	end
+
+	local watchedClans = setmetatable({}, { __mode = 'k' })
+	local watchClanTag = function(p)
+		if watchedClans[p] then return end
+		watchedClans[p] = true
+		slinky:clean(p:GetAttributeChangedSignal('ClanTag'):Connect(function()
+			rememberPlayer(p)
+			if not nameHider.enabled then return end
+			task.defer(function()
+				if not nameHider.enabled then return end
+				buildSubstitutions()
+				reprocessAll()
+			end)
+		end))
+	end
+	for _, p in playersService:GetPlayers() do
+		watchClanTag(p)
+	end
+	slinky:clean(playersService.PlayerAdded:Connect(watchClanTag))
+
+	local levelOriginals = setmetatable({}, { __mode = 'k' })
+	local tabLoopRunning = false
+
+	local getTabList = function()
+		local pg = lplr:FindFirstChild('PlayerGui')
+		return pg and pg:FindFirstChild('TabListScreenGui')
+	end
+
+	local restoreKitIcons = function()
+		local tl = getTabList()
+		if not tl then return end
+		for _, v in tl:GetDescendants() do
+			if v.Name == 'PlayerKitImage' and (v:IsA('ImageLabel') or v:IsA('ImageButton')) and not v.Visible then
+				v.Visible = true
+			end
+		end
+	end
+
+	local restoreLevels = function()
+		for lbl, orig in pairs(levelOriginals) do
+			pcall(function()
+				if lbl and lbl.Parent then lbl.Text = orig end
+			end)
+		end
+		table.clear(levelOriginals)
+	end
+
+	local buildSpoofText = function(original, input)
+		local safe = input:gsub('%%', '%%%%')
+		local out, n = original:gsub('(<font.->).-(</font>)', '%1' .. safe .. '%2')
+		if n > 0 then return out end
+		return input
+	end
+
+	local spoofLevelText = function(label, input)
+		local function apply(l)
+			if not l:IsA('TextLabel') then return end
+			if levelOriginals[l] == nil then levelOriginals[l] = l.Text end
+			local newText = buildSpoofText(levelOriginals[l], input)
+			if l.Text ~= newText then l.Text = newText end
+		end
+		apply(label)
+		for _, d in label:GetDescendants() do
+			apply(d)
+		end
+	end
+
+	local hideKitImage = function(v)
+		if v.Name == 'PlayerKitImage' and (v:IsA('ImageLabel') or v:IsA('ImageButton')) and v.Visible then
+			v.Visible = false
+		end
+	end
+
+	local handleTabInstance = function(v)
+		if not nameHider.enabled then return end
+		if hideKitIcons and hideKitIcons.enabled then
+			hideKitImage(v)
+		end
+		if playerLevel and playerLevel.value ~= '' and v.Name == 'PlayerLevel' then
+			spoofLevelText(v, playerLevel.value)
+		end
+	end
+
+	flush = function()
+		flushQueued = false
+		if slinky.threadFix then setthreadidentity(8) end
+		local added, changed, tabAdded = fresh, dirty, freshTab
+		fresh, dirty, freshTab = {}, {}, {}
+		if not nameHider.enabled then return end
+		for v in added do
+			if v.Parent then trySanitize(v) end
+		end
+		for obj in changed do
+			local entry = tracked[obj] or thumbTracked[obj]
+			if entry then pcall(entry.fn) end
+		end
+		for v in tabAdded do
+			if v.Parent then pcall(handleTabInstance, v) end
+		end
+	end
+
+	local applyTabTweaks = function()
+		local hideKits = hideKitIcons and hideKitIcons.enabled
+		local lvlText = playerLevel and playerLevel.value or ''
+		if not hideKits and lvlText == '' then return end
+		local tl = getTabList()
+		if not tl then return end
+		for _, v in tl:GetDescendants() do
+			if hideKits then hideKitImage(v) end
+			if lvlText ~= '' and v.Name == 'PlayerLevel' then
+				spoofLevelText(v, lvlText)
+			end
+		end
+	end
+
+	local startTabLoop = function()
+		if tabLoopRunning then return end
+		tabLoopRunning = true
+		nameHider:clean(function() tabLoopRunning = false end)
+		nameHider:clean(task.spawn(function()
+			repeat
+				pcall(applyTabTweaks)
+				task.wait(0.25)
+			until not nameHider.enabled
+			tabLoopRunning = false
+		end))
+	end
+
+	local applyThumbSpoof = function(image)
+		local uid = thumbnailId()
+		if not uid or type(image) ~= 'string' then return image end
+		return spoofedThumbUrl(image, uid) or image
+	end
+
+	local publish = function(hideName, hideThumb)
+		genv.PistonwareHideName = hideName
+		genv.PistonwareHideThumb = hideThumb
+		pcall(function()
+			shared.PistonwareHideName = hideName
+			shared.PistonwareHideThumb = hideThumb
+		end)
+		bumpHideVersion()
+	end
+
+	local queuedOptions = {}
+
+	local queueOption = function(fn)
+		if queuedOptions[fn] then return end
+		queuedOptions[fn] = true
+		task.defer(function()
+			queuedOptions[fn] = nil
+			if slinky.threadFix then setthreadidentity(8) end
+			if nameHider.enabled then
+				fn()
+			end
+		end)
+	end
+
+	local refreshNames = function()
+		buildSubstitutions()
+		reprocessAll()
+	end
+
+	local refreshLevel = function()
+		if playerLevel.value == '' then
+			restoreLevels()
+		else
+			applyTabTweaks()
+		end
+	end
+
+	nameHider = slinky.categories.Utility:module('NameHider', {
+		tab = 'Visual',
+		toggled = function(callback)
+			if callback then
+				buildSubstitutions()
+				publish(applySubstitutions, applyThumbSpoof)
+				hookChat()
+				nameHider:clean(unhookChat)
+				scan(coreGui)
+				scan(lplr:FindFirstChild('PlayerGui'))
+				scan(workspace)
+				scan(slinky.gui)
+
+				table.insert(connections, runService.RenderStepped:Connect(function()
+					hideFrame += 1
+				end))
+				if coreGui then
+					table.insert(connections, coreGui.DescendantAdded:Connect(queueSanitize))
+				end
+				local pg = lplr:FindFirstChild('PlayerGui')
+				if pg then
+					table.insert(connections, pg.DescendantAdded:Connect(queueSanitize))
+					table.insert(connections, pg.DescendantAdded:Connect(function(v)
+						local name = v.Name
+						if name == 'PlayerKitImage' or name == 'PlayerLevel' then
+							freshTab[v] = true
+							queueFlush()
+						end
+					end))
+				end
+				table.insert(connections, workspace.DescendantAdded:Connect(queueSanitize))
+
+				if slinky.gui then
+					table.insert(connections, slinky.gui.DescendantAdded:Connect(queueSanitize))
+				end
+
+				table.insert(connections, playersService.PlayerAdded:Connect(function()
+					buildSubstitutions()
+					reprocessAll()
+				end))
+
+				table.insert(connections, playersService.PlayerRemoving:Connect(function(p)
+					rememberPlayer(p)
+					buildSubstitutions()
+					reprocessAll()
+					task.defer(reprocessAll)
+					task.delay(0.25, function()
+							if nameHider.enabled then
+								reprocessAll()
+							end
+						end)
+					end))
+
+				nameHider:clean(disconnectAll)
+				startTabLoop()
+			else
+				publish(nil, nil)
+				unhookChat()
+				disconnectAll()
+				restoreTexts()
+				table.clear(tracked)
+
+				restoreKitIcons()
+				restoreLevels()
+				restoreThumbnails()
+				table.clear(thumbTracked)
+				table.clear(realImages)
+				table.clear(realTexts)
+			end
+		end,
+		about = 'Hides or swaps player names, UserIds and clan tags.\nCan also swap avatars, change your shown level and hide kit icons.'
+	})
+
+	clanTag = nameHider:textbox('Clan Tag', {
+		default = 'CLAN',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(refreshNames)
+			end
+		end
+	})
+	username = nameHider:textbox('Username', {
+		default = 'Roblox',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(refreshNames)
+			end
+		end
+	})
+	otherNames = nameHider:textbox('Other Names', {
+		default = 'Other',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(refreshNames)
+			end
+		end
+	})
+	userIdText = nameHider:textbox('UserId', {
+		default = '1',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(refreshNames)
+			end
+		end,
+		about = "Shown in place of every player's UserId."
+	})
+	hideThumbnail = nameHider:textbox('Hide Thumbnail', {
+		default = '1',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(reapplyThumbnails)
+			end
+		end,
+		about = 'Swaps every avatar in the game for this user ids. Leave it blank to turn it off'
+	})
+		playerLevel = nameHider:textbox('Player Level', {
+		default = '',
+		changed = function()
+			if nameHider.enabled then
+				queueOption(refreshLevel)
+			end
+		end,
+		about = 'Shows whatever text you want as your level in the tab list. Blank to turn it off'
+	})
+	hideKitIcons = nameHider:toggle('Hide Kit Icons', {
+		changed = function(callback)
+			if nameHider.enabled then
+				if callback then
+					applyTabTweaks()
+				else
+					restoreKitIcons()
+				end
+			end
+		end,
+		about = 'Hides everyones kit icon in the tab list'
+	})
+end)
+
+--[[ Piercing
+Lets you mine blocks through other players. Their parts are marked as ignored in GameQueryUtil, and
+the game's own block targeting casts on through ignored parts to the block behind. Only parts marked
+here are cleared again; one the game ignores itself is left alone. The marks are put on again every
+second, since the game clears them on a respawn and new players come in.
+
+Going through a player's parts takes a while, and with a full server all of them in one frame was a stutter: once
+a second, and whenever you took a block or your sword. So whoever is within NEAR is done at once, as only
+somebody that close can be in the way, the nearest first, and the others over the next frames, WORK_TIME in each.
+
+genv.PistonwarePierced holds the marked parts so the knitless simulated shot is not let through
+them: the server never sees the marks, and its copy of the shot still hits the player behind. Parts
+are found with GetDescendants because QueryDescendants is missing on mobile clients.
+
+Place Blocks keeps it on while you hold a block as well: the game's block aim (BlockSelector) skips
+ignored parts in place mode too, so the block lands on the one behind the player. Its row is shown
+only while Only while mining is on (off, Piercing is on all the time anyway); it is set once after
+the toggle is made, as Only while mining's changed runs at load before it exists.
+
+Ignore Mech and Ignore Eldertree leave those players solid, so you hit them instead of the block
+behind. A mech is a mount the game welds into the rider's character, so it is pierced like the rest
+of them otherwise; MountController knows who rides one (a mount type naming tinker), and where it
+cannot be reached the mech's shield on the character tells. Eldertree is the kit bigman. A player
+who turns into one while pierced gets their parts back on the next pass, within a second. ]]
+run(function()
+	local piercing
+	local onlyMining
+	local placeBlocks
+	local ignoreMech
+	local ignoreEldertree
+
+	local flagged = setmetatable({}, {__mode = 'k'})
+	genv.PistonwarePierced = flagged
+	local active = false
+	local generation = 0
+
+	local holdingBreakTool = function()
+		local tool = store.hand and store.hand.tool
+		local meta = tool and bedwars.ItemMeta[tool.Name]
+		return meta ~= nil and meta.breakBlock ~= nil
+	end
+
+	local holdingBlock = function()
+		return store.hand ~= nil and store.hand.toolType == 'block'
+	end
+
+	-- The marked parts of each character.
+	local covered = setmetatable({}, {__mode = 'k'})
+
+	local cover = function(character)
+		local query, parts = bedwars.QueryUtil, {}
+		covered[character] = parts
+		for _, part in character:GetDescendants() do
+			if part:IsA('BasePart') then
+				if not query:isQueryIgnored(part) then
+					flagged[part] = true
+					query:setQueryIgnored(part, true)
+				end
+				if flagged[part] then
+					table.insert(parts, part)
+				end
+			end
+		end
+	end
+
+	local uncover = function(character)
+		local query, parts = bedwars.QueryUtil, covered[character]
+		covered[character] = nil
+		for _, part in parts or {} do
+			if flagged[part] then
+				flagged[part] = nil
+				pcall(query.setQueryIgnored, query, part, false)
+			end
+		end
+	end
+
+	local inMech = function(ent)
+		local controllers = bedwars.Knit and bedwars.Knit.Controllers
+		local mounts = controllers and controllers.MountController
+		if mounts and mounts.getMountTypeFromPlayer then
+			local ok, mount = pcall(mounts.getMountTypeFromPlayer, mounts, ent.Player)
+			if ok then
+				return type(mount) == 'string' and mount:find('tinker', 1, true) ~= nil
+			end
+		end
+		return (ent.Character:GetAttribute('Shield_TINKER_MACHINE') or 0) > 0
+	end
+
+	local isEldertree = function(player)
+		local kits = player:GetAttribute('PlayingAsKits')
+		if type(kits) ~= 'string' or kits == '' then
+			kits = player:GetAttribute('PlayingAsKit')
+		end
+		return type(kits) == 'string' and table.find(kits:split(','), 'bigman') ~= nil
+	end
+
+	local leaveAlone = function(ent)
+		return (ignoreMech.enabled and inMech(ent)) or (ignoreEldertree.enabled and isEldertree(ent.Player))
+	end
+
+	local restore = function()
+		local query = bedwars.QueryUtil
+		for part in flagged do
+			if part.Parent and query then
+				pcall(query.setQueryIgnored, query, part, false)
+			end
+		end
+		table.clear(flagged)
+		table.clear(covered)
+	end
+
+	local NEAR, WORK_TIME = 60, 0.0005
+	-- Who is still to be marked, or cleared, the next one last.
+	local queue = {}
+
+	local function farFrom(a, b)
+		return a.Away > b.Away
+	end
+
+	local function away(character, origin)
+		local root = origin and character:FindFirstChild('HumanoidRootPart')
+		return root and (root.Position - origin).Magnitude or math.huge
+	end
+
+	local function fillQueue(switched)
+		table.clear(queue)
+		local origin = entitylib.isAlive and entitylib.character.RootPart.Position
+		if active then
+			for _, ent in entitylib.List do
+				if ent.Player and ent.Character then
+					table.insert(queue, {Entity = ent, Away = switched and away(ent.Character, origin) or math.huge})
+				end
+			end
+		else
+			for character in covered do
+				table.insert(queue, {Character = character, Away = away(character, origin)})
+			end
+		end
+		if switched then
+			table.sort(queue, farFrom)
+		end
+	end
+
+	local function work(entry)
+		local ent = entry.Entity
+		if not ent then
+			uncover(entry.Character)
+		elseif ent.Character then
+			(leaveAlone(ent) and uncover or cover)(ent.Character)
+		end
+	end
+
+	local function workQueue()
+		local started = os.clock()
+		while #queue > 0 do
+			local entry = queue[#queue]
+			if entry.Away > NEAR and os.clock() - started >= WORK_TIME then return end
+			queue[#queue] = nil
+			pcall(work, entry)
+		end
+		-- What was marked on a player and is not theirs any more.
+		if not active and next(flagged) ~= nil then
+			restore()
+		end
+	end
+
+	piercing = slinky.categories.Utility:module('Piercing', {
+		toggled = function(callback)
+			generation += 1
+			local gen = generation
+			if callback then
+				local query = bedwars.QueryUtil
+				if not (query and query.setQueryIgnored and query.isQueryIgnored) then
+					notif('Piercing', 'Not available in this version of the game.', 5, 'warning')
+					return
+				end
+				piercing:clean(restore)
+				local nextCover = 0
+				repeat
+					local want = entitylib.isAlive and (not onlyMining.enabled or holdingBreakTool()
+						or (placeBlocks.enabled and holdingBlock()))
+					want = want == true
+					local now = os.clock()
+					if want ~= active or active and #queue == 0 and now >= nextCover then
+						local switched = want ~= active
+						active = want
+						nextCover = now + 1
+						fillQueue(switched)
+					end
+					workQueue()
+					task.wait(#queue > 0 and 0 or 0.1)
+				until not piercing.enabled or gen ~= generation
+			else
+				active = false
+				table.clear(queue)
+				restore()
+			end
+		end,
+		about = 'Lets you mine and place blocks through other players.'
+	})
+	onlyMining = piercing:toggle('Only while mining', {
+		default = true,
+		changed = function(callback)
+			if placeBlocks and placeBlocks.row then
+				placeBlocks.row.Visible = callback
+			end
+		end,
+		about = 'Only while you hold a pickaxe, axe or shears, so your sword still hits players when you click them.'
+	})
+	placeBlocks = piercing:toggle('Place Blocks', {
+		default = true,
+		sub = true,
+		about = 'Also while you hold blocks, so you can place them through people.'
+	})
+	placeBlocks.row.Visible = onlyMining.enabled
+	ignoreMech = piercing:toggle('Ignore Mech', {
+		about = 'Doesn\'t mine through Hephaestus mechs, so you can hit them.'
+	})
+	ignoreEldertree = piercing:toggle('Ignore Eldertree', {
+		about = 'Doesn\'t mine through Eldertree players, so you can hit them.'
+	})
+end)
+
+--[[ BlockPlates
+Shows plates over beds (the defense around them and how many layers deep), ore rocks (what they
+hold), and named blocks such as traps, crops, beehives, desert pots, Lucía's piñatas and Taliyah's
+eggs.
+
+The plates live in Pistonware's GUI, and every way into the module (its thread, tag and workspace
+signals, attribute changes, deferred passes) arrives without the identity building there needs, so
+everything that builds, changes or removes a plate raises first, as NameTags does. A plate whose
+build fails is tried again by the sweep every second, which also plates beds that have none. The
+game runs signals immediately, inside the write that fired them, so handlers only read and queue;
+plates change in a deferred pass that checks again what it was handed. A BillboardGui adorned to a
+Model only draws when the model names a PrimaryPart, so it falls back to the rig root, the effect
+anchor, any part, then the instance.
+
+A block with no icon (desert_pot) is drawn from its mesh in Assets.Blocks in a viewport. Crops are
+drawn from a clone of the block in the world: Assets.Blocks has no model for them and their ItemMeta
+images are shared placeholders. A crop's picture is taken once one is fully grown (HarvestableCrop,
+the tag crop-controller hangs its harvest prompt on) and reused for that type. Clones lose their
+tags, prompts, guis and sounds: a copy still tagged HarvestableCrop is plated as a new crop, again
+and again until Roblox stops the re-entrancy. EggEntity is drawn as chicken_egg.
+
+A bed fills two cells and its part centre sits between them, so it is snapped to the grid through
+getPlacedBlock and the block store says which neighbour holds the other half. Its defense is read on
+straight lines out of each bed cell plus a box two cells around. A layer is a complete shell one
+step further out on every open face; a gap ends the count, a mixed shell counts for its majority
+type, and down is skipped. Map terrain (PlacedByUserId 0) is neither a gap nor defense. A bed
+refreshes when the 'block' tag comes or goes, a Heartbeat later and once per frame, not on the
+Place/BreakBlock events, which fire before the store has applied the change; only beds within 45
+studs (the 15 blocks countLayers walks) whose scan reads that cell refresh, and a plate whose list
+and counts did not change is not redrawn.
+
+An ore is named from the IronCount, DiamondCount and EmeraldCount attributes on the ore block,
+rarest positive count first. Nugget colours are only a fallback for a rock with no counts at all:
+showBonusLoot colours them deferred, only a random few, from a default grey that matches iron, and
+.Color raises no signal. Absent counts and all-zero counts differ: zero means the rock is mined out.
+A rock is a tagged ore block in the block store or carrying counts; the copies a broken ore shatters
+into are not. A nugget whose rock is not real yet is tried again up to 3 times, a second apart. Each
+rock's connections live on its own entry, since the module's clean list is only emptied on disable.
+
+Beehives show their Level (the bee count) and piñatas their Coin (the candy inside); a piñata's
+plate sits higher, above the title the game draws over it. Crops show CropStage, three stages each
+in crop-meta. A crop plate waits for CropStage, since only the block itself carries it. Only the
+planter can harvest a crop (disableTeammatePickup), so your own crops are plated; with Priority Only
+on (the default) other blocks are plated only when no friendly player placed them, re-checked when
+PlacedByUserId lands after the block. A block built as a model with its mesh named after the item
+gets one plate, the outermost. The map is walked a frame's worth at a time, and workspace is only
+watched while Ore or a block toggle is on. The plates hide while Pistonware's menu is open, and
+their borders are in the GUI accent and follow it. Priority Only also leaves your own bed out (its
+TeamId is your Team); your team can be set after the beds are plated, so the sweep takes that plate
+away once it is known. Off, friendly blocks and your own bed are plated like any other. ]]
+run(function()
+	local blockPlates
+	local bed
+	local ore
+	local beehive
+	local snapTrap
+	local teslaTrap
+	local desertPot
+	local melon
+	local carrot
+	local pumpkin
+	local pinata
+	local taliyah
+	local background
+	local priorityOnly
+	local color = {}
+	local reference = {}
+	local rockData = {}
+	local blockToggles = {}
+	local failed = {}
+	local folder = Instance.new('Folder')
+	folder.Parent = slinky.gui
+
+	local raise = function()
+		if slinky.threadFix then
+			setthreadidentity(8)
+		end
+	end
+
+	local adorneeFor = function(v)
+		if not (v:IsA('Model') and not v.PrimaryPart) then return v end
+		return v:FindFirstChild('HumanoidRootPart')
+			or v:FindFirstChild('Root')
+			or v:FindFirstChildWhichIsA('BasePart')
+			or v
+	end
+
+	local plateHeight = {
+		pinata = 6
+	}
+
+	local createBillboard = function(adornee, name)
+		raise()
+		local billboard
+		local ok = pcall(function()
+			billboard = Instance.new('BillboardGui')
+			billboard.Name = name
+			billboard.StudsOffsetWorldSpace = Vector3.new(0, plateHeight[name] or 3, 0)
+			billboard.Size = UDim2.fromOffset(36, 36)
+			billboard.AlwaysOnTop = true
+			billboard.ClipsDescendants = false
+			billboard.Adornee = adorneeFor(adornee)
+			local frame = Instance.new('Frame')
+			frame.Size = UDim2.fromScale(1, 1)
+			frame.BackgroundColor3 = Color3.fromHSV(color.hue, color.sat, color.value)
+			frame.BackgroundTransparency = 1 - (background.enabled and color.opacity or 0)
+			frame.BorderSizePixel = 0
+			frame.Parent = billboard
+			local stroke = Instance.new('UIStroke')
+			stroke.Name = 'Border'
+			stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			stroke.Color = guiAccent.now()
+			stroke.Thickness = 1
+			stroke.Transparency = 0.55
+			stroke.Enabled = background.enabled
+			stroke.Parent = frame
+			local layout = Instance.new('UIListLayout')
+			layout.FillDirection = Enum.FillDirection.Horizontal
+			layout.Padding = UDim.new(0, 4)
+			layout.VerticalAlignment = Enum.VerticalAlignment.Center
+			layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+			local sizeQueued = false
+			layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+				if sizeQueued then return end
+				sizeQueued = true
+				task.defer(function()
+					sizeQueued = false
+					raise()
+					if not billboard.Parent then return end
+					pcall(function()
+						billboard.Size = UDim2.fromOffset(math.max(layout.AbsoluteContentSize.X + 4, 36), 36)
+					end)
+				end)
+			end)
+			layout.Parent = frame
+			local corner = Instance.new('UICorner')
+			corner.CornerRadius = UDim.new(0, 6)
+			corner.Parent = frame
+			billboard.Parent = folder
+		end)
+		if ok then return billboard end
+		if billboard then
+			pcall(function() billboard:Destroy() end)
+		end
+		return nil
+	end
+
+	local templates = {}
+
+	local getTemplate = function(itemType)
+		if templates[itemType] == nil then
+			local assets = replicatedStorage:FindFirstChild('Assets')
+			local blocks = assets and assets:FindFirstChild('Blocks')
+			local model = blocks and blocks:FindFirstChild(itemType)
+			templates[itemType] = model and model:FindFirstChildWhichIsA('MeshPart', true) or false
+		end
+		return templates[itemType] or nil
+	end
+
+	local live = {
+		melon = true,
+		carrot = true
+	}
+
+	local iconFor = {
+		EggEntity = 'chicken_egg'
+	}
+
+	local stripClone = function(clone)
+		for _, tag in clone:GetTags() do
+			clone:RemoveTag(tag)
+		end
+		for _, obj in clone:GetDescendants() do
+			for _, tag in obj:GetTags() do
+				obj:RemoveTag(tag)
+			end
+			if obj:IsA('Sound') or obj:IsA('ProximityPrompt') or obj:IsA('LayerCollector') or obj:IsA('ParticleEmitter') or obj:IsA('Light') then
+				obj:Destroy()
+			end
+		end
+		return clone
+	end
+
+	local cloneBlock = function(v)
+		if not v.Archivable then return nil end
+		local ok, clone = pcall(function() return v:Clone() end)
+		return ok and clone and stripClone(clone) or nil
+	end
+
+	local boundsOf = function(model)
+		if model:IsA('Model') then
+			local cframe, size = model:GetBoundingBox()
+			return cframe.Position, size
+		end
+		return model.Position, model.Size
+	end
+
+	local addViewport = function(billboard, model, fit)
+		local viewport = Instance.new('ViewportFrame')
+		viewport.Size = UDim2.fromOffset(32, 32)
+		viewport.BackgroundTransparency = 1
+		viewport.Ambient = Color3.new(1, 1, 1)
+		viewport.LightColor = Color3.new(1, 1, 1)
+		viewport.Parent = billboard.Frame
+
+		if model then
+			model:PivotTo(CFrame.Angles(math.rad(-8), math.rad(-38), 0))
+
+			local offset = Vector3.new(-1.5, 1.35, 3.5)
+			if fit then
+				local center, size = boundsOf(model)
+				model:PivotTo(model:GetPivot() - center)
+				offset = offset.Unit * math.max(size.X, size.Y, size.Z, 1) * 1.35
+			end
+
+			model.Parent = viewport
+			local camera = Instance.new('Camera')
+			camera.CFrame = CFrame.lookAt(offset, Vector3.new(0, 0.05, 0))
+			camera.Parent = viewport
+			viewport.CurrentCamera = camera
+			viewport.LightDirection = Vector3.new(-0.6, -1, -0.4)
+		end
+
+		return viewport
+	end
+
+	local renderable = function(model)
+		if model:IsA('BasePart') and model.Transparency < 1 then return true end
+		for _, obj in model:GetDescendants() do
+			if obj:IsA('BasePart') and obj.Transparency < 1 then return true end
+		end
+		return false
+	end
+
+	local maxStages = {}
+
+	local maxStage = function(itemType)
+		if maxStages[itemType] == nil then
+			local ok, stages = pcall(function()
+				local config = require(replicatedStorage.TS.crop['crop-meta']).getCropConfig(itemType)
+				return config and config.stages and #config.stages
+			end)
+			maxStages[itemType] = ok and stages or false
+		end
+		return maxStages[itemType] or nil
+	end
+
+	local liveTemplates = {}
+
+	local HARVESTABLE_CROP_TAG = 'HarvestableCrop'
+
+	local getLiveTemplate = function(itemType, instance)
+		if liveTemplates[itemType] then return liveTemplates[itemType] end
+
+		local grown = maxStage(itemType)
+		if grown and not collectionService:HasTag(instance, HARVESTABLE_CROP_TAG)
+			and (instance:GetAttribute('CropStage') or 0) < grown then
+			return nil
+		end
+
+		local clone = cloneBlock(instance)
+		if not clone then return nil end
+		if not renderable(clone) then
+			clone:Destroy()
+			return nil
+		end
+
+		liveTemplates[itemType] = clone
+		return clone
+	end
+
+	local addIcon = function(billboard, itemType, instance)
+		if instance and live[itemType] then
+			local template = getLiveTemplate(itemType, instance)
+			return addViewport(billboard, template and template:Clone() or cloneBlock(instance), true)
+		end
+
+		local iconOk, icon = pcall(bedwars.getIcon, {itemType = itemType}, true)
+		icon = iconOk and type(icon) == 'string' and icon or ''
+
+		if icon ~= '' then
+			local blockimage = Instance.new('ImageLabel')
+			blockimage.Size = UDim2.fromOffset(32, 32)
+			blockimage.BackgroundTransparency = 1
+			blockimage.Image = icon
+			blockimage.Parent = billboard.Frame
+			return blockimage
+		end
+
+		local mesh = getTemplate(itemType)
+		return addViewport(billboard, mesh and mesh:Clone() or nil, false)
+	end
+
+	local addCount = function(icon, value)
+		local count = Instance.new('TextLabel')
+		count.Size = UDim2.fromScale(1, 1)
+		count.BackgroundTransparency = 1
+		count.Text = tostring(value)
+		count.TextColor3 = Color3.new(1, 1, 1)
+		count.TextSize = 16
+		count.TextStrokeTransparency = 0
+		slinky.libraries.fonts.track(count)
+		count.Parent = icon
+		return count
+	end
+
+	local clearIcons = function(frame)
+		for _, obj in frame:GetChildren() do
+			if not (obj:IsA('UIListLayout') or obj:IsA('UICorner') or obj:IsA('UIStroke')) then
+				obj:Destroy()
+			end
+		end
+	end
+
+	local removeReference = function(v)
+		failed[v] = nil
+		if reference[v] then
+			raise()
+			pcall(function() reference[v]:Destroy() end)
+			reference[v] = nil
+		end
+	end
+
+	local blockHealth = function(itemType)
+		local meta = bedwars.ItemMeta[itemType]
+		return meta and meta.block and meta.block.health or 0
+	end
+
+	local collect = function(self, block, tab)
+		if not block or block == self then return end
+		if block:GetAttribute('NoBreak') or table.find(tab, block.Name) then return end
+		if (block:GetAttribute('PlacedByUserId') or 0) == 0 then return end
+		table.insert(tab, block.Name)
+	end
+
+	local scanSide = function(self, start, tab)
+		for _, side in sides do
+			for i = 1, 15 do
+				local block = getPlacedBlock(start + (side * i))
+				if not block or block == self then break end
+				collect(self, block, tab)
+			end
+		end
+	end
+
+	local scanBox = function(self, start, tab)
+		for x = -2, 2 do
+			for y = -2, 2 do
+				for z = -2, 2 do
+					collect(self, getPlacedBlock(start + Vector3.new(x, y, z) * 3), tab)
+				end
+			end
+		end
+	end
+
+	local getBedCells = function(bed)
+		local _, origin = getPlacedBlock(bed.Position)
+		if not origin then return {} end
+
+		local start = origin * 3
+		local cells = {start}
+		for _, side in sides do
+			if side.Y == 0 and getPlacedBlock(start + side) == bed then
+				table.insert(cells, start + side)
+				break
+			end
+		end
+		return cells
+	end
+
+	local countLayers = function(bed, cells)
+		local probes = {}
+		for _, side in sides do
+			if side.Y >= 0 then
+				local furthest
+				for _, cell in cells do
+					local dot = cell:Dot(side)
+					if not furthest or dot > furthest then furthest = dot end
+				end
+				for _, cell in cells do
+					if cell:Dot(side) == furthest then
+						table.insert(probes, {cell = cell, side = side})
+					end
+				end
+			end
+		end
+
+		local counts = {}
+		for i = 1, 15 do
+			local tally, complete = {}, true
+			local majority, mostSeen = nil, 0
+
+			for _, probe in probes do
+				local block = getPlacedBlock(probe.cell + probe.side * i)
+				if block ~= bed then
+					if not block then
+						complete = false
+						break
+					end
+
+					if (block:GetAttribute('PlacedByUserId') or 0) ~= 0 then
+						local seen = (tally[block.Name] or 0) + 1
+						tally[block.Name] = seen
+						if seen > mostSeen then
+							majority, mostSeen = block.Name, seen
+						end
+					end
+				end
+			end
+
+			if not (complete and majority) then break end
+			counts[majority] = (counts[majority] or 0) + 1
+		end
+
+		return counts
+	end
+
+	local drawnDefense = setmetatable({}, {__mode = 'k'})
+	local scannedCells = setmetatable({}, {__mode = 'k'})
+
+	local refreshAdornee = function(v)
+		if not (v.Parent and v.Adornee) then return end
+		raise()
+
+		pcall(function()
+			local cells = getBedCells(v.Adornee)
+			scannedCells[v] = #cells > 0 and cells or nil
+			local alreadygot = {}
+			for _, cell in cells do
+				scanSide(v.Adornee, cell, alreadygot)
+				scanBox(v.Adornee, cell, alreadygot)
+			end
+			table.sort(alreadygot, function(a, b)
+				return blockHealth(a) > blockHealth(b)
+			end)
+			v.Enabled = #alreadygot > 0
+
+			local layers = countLayers(v.Adornee, cells)
+
+			local drawn = table.create(#alreadygot)
+			for index, block in alreadygot do
+				drawn[index] = block .. '=' .. tostring(layers[block] or 0)
+			end
+			local signature = table.concat(drawn, ',')
+			if drawnDefense[v] == signature then return end
+
+			drawnDefense[v] = nil
+			clearIcons(v.Frame)
+
+			local complete = true
+			for _, block in alreadygot do
+				local ok, icon = pcall(addIcon, v, block)
+				if not ok then complete = false end
+				if ok and icon and layers[block] and icon:IsA('ImageLabel') then
+					addCount(icon, layers[block])
+				end
+			end
+			if complete then
+				drawnDefense[v] = signature
+			end
+		end)
+	end
+
+	local isOwnBed = function(v)
+		local team = lplr:GetAttribute('Team')
+		return team ~= nil and tostring(v:GetAttribute('TeamId')) == tostring(team)
+	end
+
+	local bedAdded = function(v)
+		if reference[v] then return end
+		if priorityOnly.enabled and isOwnBed(v) then return end
+		local billboard = createBillboard(v, 'bed')
+		if not billboard then
+			failed[v] = 'bed'
+			return
+		end
+		reference[v] = billboard
+		refreshAdornee(billboard)
+	end
+
+	local pendingRefresh = {}
+
+	local queueRefresh = function(v)
+		if pendingRefresh[v] then return end
+		pendingRefresh[v] = true
+		task.delay(0, function()
+			pendingRefresh[v] = nil
+			refreshAdornee(v)
+		end)
+	end
+
+	local readsCell = function(v, pos)
+		local cells = scannedCells[v]
+		if not cells then return true end
+		for _, cell in cells do
+			local offset = pos - cell
+			local x, y, z = math.abs(offset.X), math.abs(offset.Y), math.abs(offset.Z)
+			if x <= 9 and y <= 9 and z <= 9 then return true end
+			if (y <= 3 and z <= 3) or (x <= 3 and z <= 3) or (x <= 3 and y <= 3) then return true end
+		end
+		return false
+	end
+
+	local refreshNear = function(block)
+		local ok, pos = pcall(function() return block.Position end)
+		if not ok or not pos then return end
+
+		for i, v in reference do
+			if v.Name == 'bed' and (pos - i.Position).Magnitude <= 45 and readsCell(v, pos) then
+				queueRefresh(v)
+			end
+		end
+	end
+
+	local ORE_COLORS = {
+		{Color = Color3.fromRGB(1, 255, 158),   Icon = 'emerald', Priority = 3},
+		{Color = Color3.fromRGB(105, 237, 250), Icon = 'diamond', Priority = 2},
+		{Color = Color3.fromRGB(163, 162, 165), Icon = 'iron',    Priority = 1}
+	}
+
+	local ORE_COUNTS = {
+		{Attribute = 'EmeraldCount', Icon = 'emerald', Priority = 3},
+		{Attribute = 'DiamondCount', Icon = 'diamond', Priority = 2},
+		{Attribute = 'IronCount',    Icon = 'iron',    Priority = 1}
+	}
+
+	local ORE_TAG = 'iron_ore_mesh_block'
+
+	local colorMatches = function(a, b)
+		return math.abs(a.R - b.R) < 0.02 and math.abs(a.G - b.G) < 0.02 and math.abs(a.B - b.B) < 0.02
+	end
+
+	local classifyNugget = function(nugget)
+		for _, entry in ORE_COLORS do
+			if colorMatches(nugget.Color, entry.Color) then
+				return entry
+			end
+		end
+		return nil
+	end
+
+	local classifyByCounts = function(rock)
+		local carriesCounts = false
+		for _, entry in ORE_COUNTS do
+			local count = tonumber(rock:GetAttribute(entry.Attribute))
+			if count then
+				carriesCounts = true
+				if count > 0 then return entry, true end
+			end
+		end
+		return nil, carriesCounts
+	end
+
+	local ORE_COUNT_ATTRIBUTES = {'IronCount', 'DiamondCount', 'EmeraldCount'}
+
+	local isRealRock = function(obj)
+		for _, attribute in ORE_COUNT_ATTRIBUTES do
+			if obj:GetAttribute(attribute) ~= nil then return true end
+		end
+		local ok, placed = pcall(function()
+			local position = obj:IsA('BasePart') and obj.Position or obj:GetPivot().Position
+			return (getPlacedBlock(position)) == obj
+		end)
+		return ok and placed
+	end
+
+	local getRockRoot = function(part)
+		local obj = part
+		while obj and obj ~= workspace do
+			if collectionService:HasTag(obj, ORE_TAG) then
+				if isRealRock(obj) then return obj end
+				return nil, true
+			end
+			obj = obj.Parent
+		end
+		return nil
+	end
+
+	local nuggetRetries = setmetatable({}, {__mode = 'k'})
+
+	local refreshRock = function(rock)
+		if not (blockPlates.enabled and ore.enabled) then return end
+
+		local data = rockData[rock]
+		if not data then return end
+
+		local best, carriesCounts = classifyByCounts(rock)
+
+		if not (best or carriesCounts) then
+			for nugget in data.Nuggets do
+				local entry = nugget.Parent and classifyNugget(nugget)
+				if entry and (not best or entry.Priority > best.Priority) then
+					best = entry
+				end
+			end
+		end
+
+		if not best then
+			data.Icon = nil
+			return removeReference(rock)
+		end
+
+		if reference[rock] and data.Icon == best.Icon then return end
+		raise()
+
+		local billboard = reference[rock]
+		if not billboard then
+			billboard = createBillboard(rock, 'ore')
+			if not billboard then
+				failed[rock] = 'ore'
+				return
+			end
+			reference[rock] = billboard
+		else
+			pcall(clearIcons, billboard.Frame)
+		end
+
+		data.Icon = best.Icon
+		pcall(addIcon, billboard, best.Icon)
+	end
+
+	local pendingRock = {}
+
+	local queueRock = function(rock)
+		if pendingRock[rock] then return end
+		pendingRock[rock] = true
+		task.defer(function()
+			pendingRock[rock] = nil
+			if rock.Parent then
+				refreshRock(rock)
+			end
+		end)
+	end
+
+	local nuggetAdded; nuggetAdded = function(nugget)
+		if not (blockPlates.enabled and ore.enabled) then return end
+
+		local rock, pending = getRockRoot(nugget)
+		if not rock then
+			local tries = nuggetRetries[nugget] or 0
+			if pending and tries < 3 then
+				nuggetRetries[nugget] = tries + 1
+				task.delay(1, function()
+					if nugget.Parent then
+						nuggetAdded(nugget)
+					end
+				end)
+			end
+			return
+		end
+		nuggetRetries[nugget] = nil
+
+		local data = rockData[rock]
+		if not data then
+			data = {Nuggets = {}}
+			rockData[rock] = data
+
+			data.AttrConn = rock.AttributeChanged:Connect(function(name)
+				if name == 'IronCount' or name == 'DiamondCount' or name == 'EmeraldCount' then
+					queueRock(rock)
+				end
+			end)
+
+			data.Conn = rock.AncestryChanged:Connect(function(_, parent)
+				if parent then return end
+				if data.Conn then data.Conn:Disconnect() end
+				if data.AttrConn then data.AttrConn:Disconnect() end
+				rockData[rock] = nil
+				task.defer(removeReference, rock)
+			end)
+		end
+
+		data.Nuggets[nugget] = true
+		-- A rock comes with all its nuggets at once: one look for the lot.
+		queueRock(rock)
+	end
+
+	local nuggetRemoved = function(nugget)
+		local rock = getRockRoot(nugget)
+		local data = rock and rockData[rock]
+		if not data then return end
+		data.Nuggets[nugget] = nil
+		queueRock(rock)
+	end
+
+	local clearRockData = function()
+		for _, data in rockData do
+			if data.Conn then data.Conn:Disconnect() end
+			if data.AttrConn then data.AttrConn:Disconnect() end
+		end
+		table.clear(rockData)
+	end
+
+	local counts = {
+		beehive = {Attribute = 'Level'},
+		pinata = {Attribute = 'Coin'},
+		melon = {Attribute = 'CropStage', Require = true, Own = true},
+		carrot = {Attribute = 'CropStage', Require = true, Own = true},
+		pumpkin = {Attribute = 'CropStage', Require = true, Own = true}
+	}
+
+	local placedByFriendly = function(v)
+		local userId = v:GetAttribute('PlacedByUserId')
+		if not userId then return false end
+		if userId == lplr.UserId then return true end
+
+		local placer = playersService:GetPlayerByUserId(userId)
+		if not placer then return false end
+
+		local myTeam = lplr:GetAttribute('Team')
+		return myTeam ~= nil and placer:GetAttribute('Team') == myTeam
+	end
+
+	local add
+
+	local addLater = function(v)
+		if blockPlates.enabled and v:IsDescendantOf(workspace) then
+			add(v)
+		end
+	end
+
+	local queueAdd = function(v)
+		local name = v.Name
+		local toggle = blockToggles[name]
+		if (toggle and toggle.enabled) or (name == 'Nugget' and ore.enabled) then
+			task.defer(addLater, v)
+		end
+	end
+
+	add = function(v)
+		if ore.enabled and v.Name == 'Nugget' and v:IsA('BasePart') then
+			return nuggetAdded(v)
+		end
+
+		local toggle = blockToggles[v.Name]
+		if not (toggle and toggle.enabled) then return end
+		if not (v:IsA('BasePart') or v:IsA('Model')) then return end
+		if reference[v] then return end
+
+		local parent = v.Parent
+		while parent and parent ~= workspace do
+			if reference[parent] then return end
+			parent = parent.Parent
+		end
+
+		local count = counts[v.Name]
+
+		if count and count.Require and v:GetAttribute(count.Attribute) == nil
+			and not collectionService:HasTag(v, HARVESTABLE_CROP_TAG) then
+			local attributeConn
+			attributeConn = v:GetAttributeChangedSignal(count.Attribute):Connect(function()
+				attributeConn:Disconnect()
+				task.defer(addLater, v)
+			end)
+			blockPlates:clean(attributeConn)
+			return
+		end
+
+		if priorityOnly.enabled and not (count and count.Own) then
+			if placedByFriendly(v) then return end
+
+			if v:GetAttribute('PlacedByUserId') == nil then
+				blockPlates:clean(v:GetAttributeChangedSignal('PlacedByUserId'):Connect(function()
+					if placedByFriendly(v) then
+						task.defer(removeReference, v)
+					end
+				end))
+			end
+		end
+
+		local billboard = createBillboard(v, v.Name)
+		if not billboard then
+			failed[v] = 'block'
+			return
+		end
+		reference[v] = billboard
+
+		local label
+
+		local function draw()
+			if not billboard.Parent then return end
+			raise()
+			pcall(function()
+				clearIcons(billboard.Frame)
+				local icon = addIcon(billboard, iconFor[v.Name] or v.Name, v)
+				label = count and addCount(icon, v:GetAttribute(count.Attribute) or 0) or nil
+			end)
+		end
+
+		draw()
+
+		if count then
+			local countQueued = false
+			local function recount()
+				countQueued = false
+				raise()
+				if not billboard.Parent then return end
+				if live[v.Name] and not liveTemplates[v.Name] then
+					return draw()
+				end
+				if label then
+					pcall(function()
+						label.Text = tostring(v:GetAttribute(count.Attribute) or 0)
+					end)
+				end
+			end
+			blockPlates:clean(v:GetAttributeChangedSignal(count.Attribute):Connect(function()
+				if countQueued then return end
+				countQueued = true
+				task.defer(recount)
+			end))
+		end
+	end
+
+	local remove = function(v)
+		if reference[v] then
+			task.defer(removeReference, v)
+			return
+		end
+		if v.Name == 'Nugget' then
+			nuggetRemoved(v)
+		end
+	end
+
+	local scanGeneration = 0
+
+	local rebuild = function()
+		if blockPlates.enabled then
+			blockPlates:flip(nil, true)
+			blockPlates:flip(nil, true)
+		end
+	end
+
+	blockPlates = slinky.categories.Render:module('BlockPlates', {
+		toggled = function(on)
+			raise()
+			if on then
+				blockPlates:clean(clearRockData)
+				blockPlates:clean(guiAccent.follow(function(accent)
+					raise()
+					for _, v in reference do
+						pcall(function()
+							v.Frame.Border.Color = accent
+						end)
+					end
+				end))
+				local scaledGui = slinky.gui:FindFirstChild('ScaledGui')
+				local clickGui = scaledGui and scaledGui:FindFirstChild('ClickGui')
+				if clickGui then
+					local syncFolder = function()
+						raise()
+						pcall(function()
+							folder.Parent = (not clickGui.Visible) and slinky.gui or nil
+						end)
+					end
+					syncFolder()
+					local folderQueued = false
+					blockPlates:clean(clickGui:GetPropertyChangedSignal('Visible'):Connect(function()
+						if folderQueued then return end
+						folderQueued = true
+						task.defer(function()
+							folderQueued = false
+							if blockPlates.enabled then
+								syncFolder()
+							end
+						end)
+					end))
+				end
+				blockPlates:clean(task.spawn(function()
+					repeat
+						task.wait(1)
+						if bed.enabled then
+							for _, v in collectionService:GetTagged('bed') do
+								if priorityOnly.enabled and isOwnBed(v) then
+									if reference[v] then removeReference(v) end
+								elseif not reference[v] then
+									bedAdded(v)
+								end
+							end
+						end
+						local retry = failed
+						failed = {}
+						for v, kind in retry do
+							if v.Parent and not reference[v] then
+								if kind == 'ore' then
+									refreshRock(v)
+								elseif kind == 'block' then
+									add(v)
+								end
+							end
+						end
+					until not blockPlates.enabled
+				end))
+				if bed.enabled then
+					for _, v in collectionService:GetTagged('bed') do
+						task.spawn(bedAdded, v)
+					end
+					blockPlates:clean(collectionService:GetInstanceAddedSignal('block'):Connect(refreshNear))
+					blockPlates:clean(collectionService:GetInstanceRemovedSignal('block'):Connect(refreshNear))
+					local bedLater = function(v)
+						if blockPlates.enabled and bed.enabled and v.Parent and collectionService:HasTag(v, 'bed') then
+							bedAdded(v)
+						end
+					end
+					blockPlates:clean(collectionService:GetInstanceAddedSignal('bed'):Connect(function(v)
+						task.defer(bedLater, v)
+					end))
+					blockPlates:clean(collectionService:GetInstanceRemovedSignal('bed'):Connect(function(v)
+						task.defer(removeReference, v)
+					end))
+				end
+
+				local findsBlocks = ore.enabled
+				for _, toggle in blockToggles do
+					if toggle.enabled then
+						findsBlocks = true
+						break
+					end
+				end
+				if findsBlocks then
+					blockPlates:clean(workspace.DescendantAdded:Connect(queueAdd))
+				end
+				blockPlates:clean(workspace.DescendantRemoving:Connect(remove))
+
+				blockPlates:clean(collectionService:GetInstanceAddedSignal(HARVESTABLE_CROP_TAG):Connect(function(inst)
+					if not blockPlates.enabled then return end
+					task.defer(function()
+						if not blockPlates.enabled then return end
+						if not inst:IsDescendantOf(workspace) then return end
+						if reference[inst] then
+							if not (live[inst.Name] and not liveTemplates[inst.Name]) then return end
+							removeReference(inst)
+						end
+						add(inst)
+					end)
+				end))
+
+				scanGeneration += 1
+				local generation = scanGeneration
+				if findsBlocks then
+					task.spawn(function()
+						local descendants = workspace:GetDescendants()
+						local budget = os.clock()
+						for index = 1, #descendants do
+							if scanGeneration ~= generation or not blockPlates.enabled then return end
+							local v = descendants[index]
+							if v.Parent then
+								add(v)
+							end
+							if os.clock() - budget > 0.004 then
+								task.wait()
+								budget = os.clock()
+							end
+						end
+					end)
+				end
+			else
+				scanGeneration += 1
+				folder:ClearAllChildren()
+				pcall(function() folder.Parent = slinky.gui end)
+				table.clear(reference)
+				table.clear(failed)
+				clearRockData()
+				table.clear(pendingRefresh)
+			end
+		end,
+		about = 'Shows bed defenses, ore contents, traps and crops.\nAlso beehives, desert pots, piñatas and Taliyah eggs, each on its own toggle.'
+	})
+	priorityOnly = blockPlates:toggle('Priority Only', {
+		changed = rebuild,
+		default = true,
+		about = 'Hides your own bed and the blocks you or your teammates placed.'
+	})
+	bed = blockPlates:toggle('Bed', {
+		changed = rebuild,
+		default = true
+	})
+	ore = blockPlates:toggle('Ore', {
+		changed = rebuild,
+		default = true
+	})
+	beehive = blockPlates:toggle('Beehive', {
+		changed = rebuild,
+		default = true
+	})
+	snapTrap = blockPlates:toggle('Snap Trap', {
+		changed = rebuild
+	})
+	teslaTrap = blockPlates:toggle('Tesla Trap', {
+		changed = rebuild,
+		default = true
+	})
+	desertPot = blockPlates:toggle('Desert Pot', {
+		changed = rebuild,
+		default = true
+	})
+	melon = blockPlates:toggle('Melon', {
+		changed = rebuild,
+		default = true,
+		about = 'Shows how grown it is. 3 means it\'s ready to harvest'
+	})
+	carrot = blockPlates:toggle('Carrot', {
+		changed = rebuild,
+		default = true,
+		about = 'Shows how grown it is. 3 means it\'s ready to harvest'
+	})
+	pumpkin = blockPlates:toggle('Pumpkin', {
+		changed = rebuild,
+		default = true,
+		about = 'Shows how grown it is. 3 means it\'s ready to harvest'
+	})
+	pinata = blockPlates:toggle('Pinata', {
+		changed = rebuild,
+		default = true,
+		about = 'Shows Lucía\'s piñatas and how much candy is inside.'
+	})
+	taliyah = blockPlates:toggle('Taliyah', {
+		changed = rebuild,
+		default = true,
+		about = 'Plates the eggs a Taliyah has out.'
+	})
+	background = blockPlates:toggle('Background', {
+		changed = function(callback)
+			if color.row then
+				color.row.Visible = callback
+			end
+			raise()
+			for _, v in reference do
+				pcall(function()
+					v.Frame.BackgroundTransparency = 1 - (callback and color.opacity or 0)
+					v.Frame.Border.Enabled = callback
+				end)
+			end
+		end,
+		default = true
+	})
+	color = blockPlates:color('Background Color', {
+		hue = 0.0726,
+		sat = 0.6333,
+		value = 0.1294,
+		opacity = 0.7,
+		changed = function(hue, sat, val, opacity)
+			raise()
+			for _, v in reference do
+				pcall(function()
+					v.Frame.BackgroundColor3 = Color3.fromHSV(hue, sat, val)
+					v.Frame.BackgroundTransparency = 1 - (background.enabled and opacity or 0)
+				end)
+			end
+		end,
+		sub = true
+	})
+
+	blockToggles.beehive = beehive
+	blockToggles.snap_trap = snapTrap
+	blockToggles.tesla_trap = teslaTrap
+	blockToggles.desert_pot = desertPot
+	blockToggles.melon = melon
+	blockToggles.carrot = carrot
+	blockToggles.pumpkin = pumpkin
+	blockToggles.pinata = pinata
+	blockToggles.EggEntity = taliyah
+end)
+
+--[[ AutoQueueDodge
+Keeps you out of ranked matches whose teams fail its checks on ranks, team sizes and devices, judged
+before you load in. The check runs in main.lua's queued teleport script before you connect, long
+before this file loads, so the module decides nothing in a match: it writes its settings to
+pistonware/autoqueuedodge.txt while on and deletes the file when switched off, and the file existing
+is what switches the check on. Without queue_on_teleport (Xeno, Solara builds without it) that
+script never runs and the module is hidden; a skipped module deletes the file too.
+
+Mode picks the rules: 5v5 judges two-team ranked queues and Squads judges ranked queues of three
+or more teams (Ranked S18 is four teams of four); a queue of the other kind loads you in unjudged.
+Squads runs every check too, against each enemy team: the rank veto per team, 3v4 check (your team
+would still have fewer players than another), and Advanced, whose rules look at all the enemy
+players together, with Guaranteed 4v3 in place of Guaranteed 5v4. Each mode shows only its own
+options. A settings file without a mode (written before Mode existed) keeps the 5v5 rules.
+
+A profile with the module off never calls its toggle, so once the profile is applied the file
+follows the module. An uninject leaves the file alone. Option changes are batched into one write 0.3
+s later. Load in now releases this server's hold (shared.PistonwareDodgeHold with this JobId). ]]
+run(function()
+	if exec.skip('AutoQueueDodge') then
+		pcall(function()
+			if isfile('pistonware/autoqueuedodge.txt') then delfile('pistonware/autoqueuedodge.txt') end
+		end)
+		return
+	end
+	if not (exec.Teleport or type(queueonteleport) == 'function'
+		or (type(syn) == 'table' and type(syn.queue_on_teleport) == 'function')
+		or (type(fluxus) == 'table' and type(fluxus.queue_on_teleport) == 'function')) then
+		exec.hide('AutoQueueDodge', 'needs queue_on_teleport')
+		return
+	end
+	local autoQueueDodge
+	local mode
+	local rankVeto
+	local vetoCount
+	local outnumbered
+	local shortTeam
+	local extraPlayerSquads
+	local advanced
+	local rankAdvantage
+	local advantageCount
+	local weakDevices
+	local gamepadCount
+	local mobileCount
+	local mixedDevices
+	local lowRank
+	local lowRankTier
+	local extraPlayer
+	local maxWait
+	local notify
+	local requeue
+
+	local FLAG = 'pistonware/autoqueuedodge.txt'
+
+	local writeSettings = function()
+		local function on(option, default)
+			if option == nil then return default end
+			return option.enabled
+		end
+		local function value(option, default)
+			return option and option.value or default
+		end
+		pcall(writefile, FLAG, httpService:JSONEncode({
+			enabled = true,
+			mode = value(mode, 'Squads'),
+			rankVeto = on(rankVeto, true),
+			vetoCount = value(vetoCount, 2),
+			outnumbered = on(outnumbered, true),
+			shortTeam = on(shortTeam, true),
+			extraPlayerSquads = on(extraPlayerSquads, true),
+			advanced = on(advanced, false),
+			rankAdvantage = on(rankAdvantage, true),
+			advantageCount = value(advantageCount, 3),
+			weakDevices = on(weakDevices, true),
+			gamepadCount = value(gamepadCount, 2),
+			mobileCount = value(mobileCount, 3),
+			mixedDevices = on(mixedDevices, true),
+			lowRank = on(lowRank, true),
+			lowRankTier = value(lowRankTier, 'Gold'),
+			extraPlayer = on(extraPlayer, true),
+			maxWait = value(maxWait, 30),
+			notify = on(notify, true),
+			requeue = on(requeue, false)
+		}))
+	end
+
+	local saveQueued = false
+	local saveSettings = function()
+		if saveQueued then return end
+		saveQueued = true
+		task.delay(0.3, function()
+			saveQueued = false
+			if autoQueueDodge and autoQueueDodge.enabled then
+				writeSettings()
+			end
+		end)
+	end
+
+	local getHold = function()
+		local hold = shared.PistonwareDodgeHold
+		return type(hold) == 'table' and hold.jobId == game.JobId and hold or nil
+	end
+
+	local advancedOptions = {}
+	local onlyIn = {}
+	local showAdvanced = function()
+		local advancedOn = advanced ~= nil and advanced.enabled
+		local current = mode and mode.value or 'Squads'
+		for _, option in advancedOptions do
+			if option.row then
+				option.row.Visible = advancedOn and (onlyIn[option] == nil or onlyIn[option] == current)
+			end
+		end
+		for option, wanted in onlyIn do
+			if option.row and not table.find(advancedOptions, option) then
+				option.row.Visible = wanted == current
+			end
+		end
+	end
+
+	autoQueueDodge = slinky.categories.Utility:module('AutoQueueDodge', {
+		toggled = function(callback)
+			if callback then
+				writeSettings()
+			elseif slinky.loaded ~= nil then
+				pcall(delfile, FLAG)
+			end
+		end,
+		about = 'Keeps you out of ranked matches with bad teams.\nChecks ranks, team sizes and devices before you load in.'
+	})
+
+	slinky:clean(task.spawn(function()
+		repeat task.wait(0.5) until slinky.loaded == true or slinky.loaded == nil
+		if slinky.loaded == true and not autoQueueDodge.enabled then
+			pcall(function()
+				if isfile(FLAG) then delfile(FLAG) end
+			end)
+		end
+	end))
+
+	mode = autoQueueDodge:dropdown('Mode', {
+		choices = {'5v5', 'Squads'},
+		default = 'Squads',
+		changed = function()
+			showAdvanced()
+			saveSettings()
+		end,
+		about = 'Which ranked queue it judges. The other kind loads you in unjudged.'
+	})
+	maxWait = autoQueueDodge:slider('Max wait', {
+		min = 5,
+		max = 120,
+		default = 30,
+		changed = saveSettings,
+		suffix = 's',
+		about = 'How long to wait on players still loading in before judging the lobby as it stands.'
+	})
+	rankVeto = autoQueueDodge:toggle('Rank veto', {
+		default = true,
+		changed = saveSettings,
+		about = 'Does not load when too many of the other team outrank your best player.'
+	})
+	vetoCount = autoQueueDodge:slider('Veto at', {
+		min = 1,
+		max = 5,
+		default = 2,
+		sub = true,
+		changed = saveSettings,
+		about = 'How many of them ranked above your best player it takes to not load.'
+	})
+	outnumbered = autoQueueDodge:toggle('4v5 check', {
+		default = true,
+		changed = saveSettings,
+		about = 'Does not load when you would join the team that is a player short.'
+	})
+	shortTeam = autoQueueDodge:toggle('3v4 check', {
+		default = true,
+		changed = saveSettings,
+		about = 'Does not load when your team would still have fewer players than another.'
+	})
+	notify = autoQueueDodge:toggle('Notify', {
+		default = true,
+		changed = saveSettings,
+		about = 'Tells you what it is doing with a match: waiting, loading in, or why it is not.'
+	})
+	requeue = autoQueueDodge:toggle('Requeue', {
+		changed = saveSettings,
+		about = 'When it keeps you out of a match, queues the same mode again from the match, without\ngoing back to the lobby. Not while you are in a party. A ranked dodge still counts\ntoward that queue restriction.'
+	})
+	advanced = autoQueueDodge:toggle('Advanced', {
+		changed = function()
+			showAdvanced()
+			saveSettings()
+		end,
+		about = 'Pickier: only loads when one of the rules below also gives a reason to,\nlike weak devices or low ranks on the other team.'
+	})
+	rankAdvantage = autoQueueDodge:toggle('Rank advantage', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Loads when enough of your team outrank the best player on theirs,\nlike three Diamonds against a team of Platinums.'
+	})
+	advantageCount = autoQueueDodge:slider('Players above', {
+		min = 1,
+		max = 5,
+		default = 3,
+		sub = true,
+		changed = saveSettings,
+		about = 'How many of your team need to outrank their best player.'
+	})
+	weakDevices = autoQueueDodge:toggle('Weak devices', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Loads when the other team is carrying gamepad or mobile players.'
+	})
+	gamepadCount = autoQueueDodge:slider('Gamepad players', {
+		min = 1,
+		max = 5,
+		default = 2,
+		sub = true,
+		changed = saveSettings,
+		about = 'Gamepad players on their team that make it worth loading.'
+	})
+	mobileCount = autoQueueDodge:slider('Mobile players', {
+		min = 1,
+		max = 5,
+		default = 3,
+		sub = true,
+		changed = saveSettings,
+		about = 'Mobile players on their team that make it worth loading.'
+	})
+	mixedDevices = autoQueueDodge:toggle('Mobile and gamepad', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Also loads for one mobile and one gamepad player on their team.'
+	})
+	lowRank = autoQueueDodge:toggle('Low rank', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Loads when the other team has someone at or below the rank you pick.'
+	})
+	lowRankTier = autoQueueDodge:dropdown('Rank', {
+		choices = {'Bronze', 'Silver', 'Gold', 'Platinum'},
+		default = 'Gold',
+		sub = true,
+		changed = saveSettings,
+		about = 'The highest rank that still counts as low.'
+	})
+	extraPlayer = autoQueueDodge:toggle('Guaranteed 5v4', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Loads when both teams are even with nobody else loading in,\nso you are the extra player whichever team you join.'
+	})
+	extraPlayerSquads = autoQueueDodge:toggle('Guaranteed 4v3', {
+		default = true,
+		sub = true,
+		changed = saveSettings,
+		about = 'Loads when every team is a player short with nobody else loading in,\nso you are the extra player whichever team you join.'
+	})
+	advancedOptions = {rankAdvantage, advantageCount, weakDevices, gamepadCount, mobileCount, mixedDevices, lowRank, lowRankTier, extraPlayer, extraPlayerSquads}
+	onlyIn = {[outnumbered] = '5v5', [extraPlayer] = '5v5', [shortTeam] = 'Squads', [extraPlayerSquads] = 'Squads'}
+	showAdvanced()
+
+	autoQueueDodge:button('Load in now', {
+		clicked = function()
+			local hold = getHold()
+			if hold and hold.state == 'held' and type(hold.release) == 'function' and hold.release() then
+				notif('AutoQueueDodge', 'Loading in.', 4)
+			else
+				notif('AutoQueueDodge', 'Not holding a match right now.', 4)
+			end
+		end,
+		about = 'Joins a match you are being held out of, whatever the checks say.'
+	})
+end)
+
 --[[ == bedwars module loader ==
 Exposes shared.bedwars and loads the BedWars module payload ]]
 
@@ -27817,6 +41145,7 @@ if store.payloadStart then
 	end
 end
 
+yieldBoot()
 local bedwarsSource, bedwarsFailure, bedwarsCompiled = downloadBedwars()
 if not bedwarsSource then
     local failure = bedwarsFailure or bootFailure('bedwars.download', 'no usable BedWars payload')
@@ -27840,6 +41169,7 @@ if not bedwarsFn then
     return failure
 end
 
+yieldBoot()
         --[[ Refuse to run the payload with no key rather than let it discover that itself: a
         failed key check is not a soft error, it puts up a modal and KICKS the player
         out of the game. Saying so here costs them their combat modules for the round instead

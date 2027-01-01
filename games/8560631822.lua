@@ -16,9 +16,18 @@ local function bootFailure(stage, err)
 		error = tostring(err)
 	}
 end
+-- Compiling the match file holds the game up long enough, so it gets a frame before the file runs (main.lua's pace).
+local function runCompiled(chunk)
+	local pace = shared.PistonwarePace
+	if pace then
+		pace.step()
+		if shared.slinky ~= slinky then return end
+	end
+	return chunk()
+end
 local function runChunk(source, name)
 	local chunk = loadstring(source, name)
-	if chunk then return chunk() end
+	if chunk then return runCompiled(chunk) end
 	return bootFailure('game.compile', 'games/6872274481.lua did not compile')
 end
 local release = shared.PistonwareRelease
@@ -44,7 +53,7 @@ local loadSource = shared.PistonwareDevLoadSource
 if type(loadSource) == 'function' then
 	local loaded, source, chunk = pcall(loadSource, gamePath, '6872274481')
 	if loaded and type(chunk) == 'function' then
-		return chunk()
+		return runCompiled(chunk)
 	end
 	if loaded and type(source) == 'string' and source:gsub('%s', '') ~= '' then
 		return runChunk(source, '6872274481')

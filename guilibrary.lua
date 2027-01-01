@@ -280,7 +280,8 @@ end
 	Ten milliseconds brings the multiplier to about four while keeping any single uninterrupted
 	block to under a third of a mobile frame, so the responsiveness this was added for is intact.
 	The boot apply with the menu shut gets 16ms, half a 30fps frame, as nothing on screen waits
-	on it. SaveBlocked marks the boot: set from the start, cleared by main.lua after that apply.
+	on it, and less on a client whose frames are short (the budget of main.lua's pace).
+	SaveBlocked marks the boot: set from the start, cleared by main.lua after that apply.
 ]]
 local buildclock = os.clock()
 local yieldBudget = 0.01
@@ -288,7 +289,11 @@ local yieldBudget = 0.01
 after boot, 16 ms during the boot apply. It reads slinky.menuOpen, not clickgui.Visible, because the
 apply thread may not be allowed to read the gui. ]]
 local function yieldBuild(budget)
-	if os.clock() - buildclock > (budget or ((slinky.menuOpen or not slinky.saveBlocked) and yieldBudget or 0.016)) then
+	if not budget then
+		local pace = shared.PistonwarePace
+		budget = (slinky.menuOpen or not slinky.saveBlocked) and yieldBudget or math.min(pace and pace.budget or 0.016, 0.016)
+	end
+	if os.clock() - buildclock > budget then
 		task.wait()
 		buildclock = os.clock()
 	end
@@ -1932,7 +1937,9 @@ end
 	only the cards and rows on screen in it are kept, so a long page, or a card taller than the page,
 	costs what shows of it. A page just shown can still report where its cards were a layout pass
 	ago, so everything showing is taken at first, and a card or row is let go -- put back at its
-	rest -- only once a frame has been drawn since and it is off the page. One that comes on screen
+	rest -- only once a frame has been drawn since and it is off the page. Only cards that cannot be on
+	the screen are left out from the start (page's lens): their heights are known without a layout, so
+	one that begins below the screen even with nothing above its column does. One that comes on screen
 	part way, scrolled to, is taken by the next draw; one the deferred layout pass places that the
 	fade has not had yet (fade.placed) is taken at once.
 
@@ -2140,9 +2147,33 @@ do
 		end
 	end
 
-	function fade.page(set, page)
+	-- lens, when given: the pixels a card's unit takes (Unit), how far the page is scrolled and how far down the
+	-- screen goes, with room to spare (Scroll and Limit, in pixels), and the gap between two cards.
+	function fade.page(set, page, lens)
 		table.insert(set.Pages, page)
 		watching[page] = set
+		if not lens then return end
+		for _, column in page:GetChildren() do
+			if column.ClassName == 'Frame' and column.Visible then
+				local cards = {}
+				for _, card in column:GetChildren() do
+					local kind = KIND[card.ClassName]
+					if kind and kind ~= STROKE and card.Visible then
+						table.insert(cards, {card.LayoutOrder, card})
+					end
+				end
+				table.sort(cards, function(a, b)
+					return a[1] < b[1]
+				end)
+				local top = 0
+				for _, entry in cards do
+					if top * lens.Unit - lens.Scroll > lens.Limit then
+						set.Off[entry[2]] = true
+					end
+					top += entry[2].Size.Y.Offset + lens.Gap
+				end
+			end
+		end
 	end
 
 	function fade.draw(set, hidden)
@@ -3242,6 +3273,93 @@ function ui.clampAllHud()
 	end
 end
 
+--[[ Where a point of the world is on the screen: what Camera:WorldToViewportPoint answers, worked out here, as
+that call costs about 30 times as much and the drawing modules ask it several times per player and frame.
+
+look(camera) reads the camera and comes before each batch, in the same step. point(position) gives the screen
+point (x, y, depth) and whether it is on screen. Right in front of the camera and behind it the game is
+asked, unless onlyShown is set: then a point behind the camera is nil, false. Every few seconds one point is
+compared with the game's answer; if they ever differ the game is asked for all of them from then on.
+
+box(middle, x, y, z) gives the rectangle a box covers, left, top, right and bottom, from its middle and the way
+to three of its sides. It is nil when a corner is behind the camera, and false when the corners have to be asked
+for one by one: right in front of the camera, or when the game is asked for everything.
+
+lens() is the camera as look read it, for a module that works out several points round one itself: its CFrame, the
+pixels a stud takes at a depth of one, the middle of the screen and its size. nil when the game is asked. ]]
+local view = {}
+do
+	local NEAR, CHECK_EVERY, TOLERANCE = 0.5, 3, 0.5
+	local camera, frame, ask
+	local width, height, centerX, centerY, scale = 0, 0, 0, 0, 0
+	local trusted, checkAt = true, 0
+
+	local function place(position)
+		local at = frame:PointToObjectSpace(position)
+		local depth = -at.Z
+		return centerX + at.X * scale / depth, centerY - at.Y * scale / depth, depth
+	end
+
+	function view.look(current)
+		camera, ask = current, ask or current.WorldToViewportPoint
+		if not trusted then return end
+		local size = current.ViewportSize
+		frame = current.CFrame
+		width, height = size.X, size.Y
+		centerX, centerY = width / 2, height / 2
+		scale = centerY / math.tan(math.rad(current.FieldOfView) / 2)
+		local now = os.clock()
+		if now >= checkAt then
+			checkAt = now + CHECK_EVERY
+			local position = (frame * CFrame.new(7, 4, -20)).Position
+			local real, x, y = ask(current, position), place(position)
+			trusted = math.abs(real.X - x) <= TOLERANCE and math.abs(real.Y - y) <= TOLERANCE
+		end
+	end
+
+	function view.point(position, onlyShown)
+		if trusted then
+			local x, y, depth = place(position)
+			if depth > NEAR then
+				return Vector3.new(x, y, depth), x >= 0 and x <= width and y >= 0 and y <= height
+			end
+			if onlyShown and depth <= 0 then return nil, false end
+		end
+		return ask(camera, position)
+	end
+
+	function view.lens()
+		if trusted then
+			return frame, scale, centerX, centerY, width, height
+		end
+	end
+
+	function view.box(middle, x, y, z)
+		if not trusted then return false end
+		middle = frame:PointToObjectSpace(middle)
+		x, y, z = frame:VectorToObjectSpace(x), frame:VectorToObjectSpace(y), frame:VectorToObjectSpace(z)
+		local nearest = -middle.Z - math.abs(x.Z) - math.abs(y.Z) - math.abs(z.Z)
+		if nearest <= 0 then return nil end
+		if nearest <= NEAR then return false end
+
+		local left, top, right, bottom = math.huge, math.huge, -math.huge, -math.huge
+		for sideX = -1, 1, 2 do
+			for sideY = -1, 1, 2 do
+				for sideZ = -1, 1, 2 do
+					local corner = middle + x * sideX + y * sideY + z * sideZ
+					local zoom = scale / -corner.Z
+					local atX, atY = corner.X * zoom, corner.Y * zoom
+					if atX < left then left = atX end
+					if atX > right then right = atX end
+					if atY > bottom then bottom = atY end
+					if atY < top then top = atY end
+				end
+			end
+		end
+		return centerX + left, centerY - bottom, centerX + right, centerY - top
+	end
+end
+
 --[[ The libraries the game files read. getcustomasset and getfontsize are aliases for getslinkyasset and
 getfontbounds: the game files use the old names across some 30,000 lines, and renaming every call
 site is a chance to break a module that only fails at runtime. ]]
@@ -3257,6 +3375,7 @@ slinky.libraries = {
 
 	getcustomasset = getslinkyasset,
 	getfontsize = getfontbounds,
+	view = view
 }
 
 --[[
@@ -4592,10 +4711,39 @@ do
 		return valueText(entry, metaRank)
 	end
 
+	--[[ A save takes about 12 ms, and a module switched on in a fight asks for one: a hitch every time. So the
+	save requestSave asks for is done in slices (slinky:save with spread): it goes on in the next frame after every
+	SLICE, and writes each file in a frame of its own. Should another save, another profile or the end come in
+	between, what it has gathered is out of date and it stops with OUTDATED, before it writes. Any other save runs
+	through at once: store.breathe only does something in the thread the slice belongs to. ]]
+	local SLICE = 0.001
+	store.OUTDATED = 'this save is out of date'
+	store.serial = 0
+
+	function store.pause(slice)
+		task.wait()
+		if slinky.threadFix then
+			setthreadidentity(8)
+		end
+		slice.at = os.clock()
+		if slice.serial ~= store.serial or slice.profile ~= store.profile or slice.epoch ~= slinky.saveEpoch
+			or not slinky:canSave() then
+			error(store.OUTDATED, 0)
+		end
+	end
+
+	function store.breathe()
+		local slice = store.slice
+		if slice and os.clock() - slice.at >= SLICE and slice.thread == coroutine.running() then
+			store.pause(slice)
+		end
+	end
+
 	local function entryLines(entries, indent)
 		local lines = {}
 		for _, name in orderedKeys(entries, {}) do
 			table.insert(lines, indent..stringText(tostring(name))..': '..entryText(entries[name]))
+			store.breathe()
 		end
 		return table.concat(lines, ',\n')
 	end
@@ -5004,6 +5152,7 @@ do
 	function store.gather(selected)
 		local profile = table.clone(store.profile)
 		for _, object in store.objects() do
+			store.breathe()
 			local key, old = store.entryKeys(object)
 			if store.applied[object] or (profile[key] == nil and profile[old] == nil) then
 				store.applied[object] = true
@@ -5018,6 +5167,7 @@ do
 		local categories = table.clone(named(settings.categories))
 		local names, keys = settingsCategories()
 		for _, name in names do
+			store.breathe()
 			local own = slinky.categories[name]:save()
 			if type(own) == 'table' then
 				if name == 'Profiles' then
@@ -5032,6 +5182,7 @@ do
 		local panes = table.clone(named(settings.settings))
 		names, keys = settingsPanes()
 		for _, name in names do
+			store.breathe()
 			local own = slinky.settings[name]:save()
 			if type(own) == 'table' then
 				panes[keys[name]] = mergeSettings(panes[keys[name]], own)
@@ -11188,6 +11339,8 @@ function build.targetInfo()
 			moved = true
 		end
 		local visible = anim.Show > 0
+		-- Hidden, with nothing left to fade or count: the rest would only write what is there already.
+		if not (visible or moved or entity or holder.Visible) and count.Time >= count.Length then return end
 		if holder.Visible ~= visible then
 			holder.Visible = visible
 		end
@@ -11225,24 +11378,29 @@ function build.targetInfo()
 			holder.Position = position
 		end
 		if entity then
-			local hideName = shared.PistonwareHideName
-			local shown = entity.Player and (displayName.enabled and entity.Player.DisplayName or entity.Player.Name) or entity.Character and entity.Character.Name or title.Text
-			if type(hideName) == 'function' then
-				local ok, res = pcall(hideName, shown)
-				if ok and type(res) == 'string' then shown = res end
-			end
-			if title.Text ~= shown then
-				title.Text = shown
-			end
+			--[[ The name and picture of the same target only change with an option or NameHider, so they are looked at ten
+			times a second. An entity without a character is emptied below and read anew every time. ]]
+			if self.LastTarget ~= entity or not entity.Character or clock >= (anim.LookAt or 0) then
+				anim.LookAt = clock + 0.1
+				local hideName = shared.PistonwareHideName
+				local shown = entity.Player and (displayName.enabled and entity.Player.DisplayName or entity.Player.Name) or entity.Character and entity.Character.Name or title.Text
+				if type(hideName) == 'function' then
+					local ok, res = pcall(hideName, shown)
+					if ok and type(res) == 'string' then shown = res end
+				end
+				if title.Text ~= shown then
+					title.Text = shown
+				end
 
-			local thumb = 'rbxthumb://type=AvatarHeadShot&id='..(entity.Player and entity.Player.UserId or 1)..'&w=150&h=150'
-			local hideThumb = shared.PistonwareHideThumb
-			if type(hideThumb) == 'function' then
-				local ok, res = pcall(hideThumb, thumb)
-				if ok and type(res) == 'string' then thumb = res end
-			end
-			if headshot.Image ~= thumb then
-				headshot.Image = thumb
+				local thumb = 'rbxthumb://type=AvatarHeadShot&id='..(entity.Player and entity.Player.UserId or 1)..'&w=150&h=150'
+				local hideThumb = shared.PistonwareHideThumb
+				if type(hideThumb) == 'function' then
+					local ok, res = pcall(hideThumb, thumb)
+					if ok and type(res) == 'string' then thumb = res end
+				end
+				if headshot.Image ~= thumb then
+					headshot.Image = thumb
+				end
 			end
 
 			if not entity.Character then
@@ -11254,8 +11412,10 @@ function build.targetInfo()
 			local camera = workspace.CurrentCamera
 			local me = camera and camera.CameraSubject
 			me = me and (me:IsA('Humanoid') and me.RootPart or me:IsA('BasePart') and me) or nil
-			local distance = (root and root.Parent and me) and math.floor((root.Position - me.Position).Magnitude + 0.5)..'m' or ''
-			if distanceLabel.Text ~= distance then
+			local meters = (root and root.Parent and me) and math.floor((root.Position - me.Position).Magnitude + 0.5) or -1
+			if anim.Meters ~= meters then
+				anim.Meters = meters
+				local distance = meters >= 0 and meters..'m' or ''
 				distanceLabel.Text = distance
 				fitTitle(distance)
 			end
@@ -11723,18 +11883,35 @@ function slinky:allowSaving()
 		self.pendingProfileCreate = nil
 		self:requestSave()
 	end
+	task.delay(0.5, function()
+		if slinky.loaded and layout then
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+			pcall(layout.warm)
+		end
+	end)
 	return true
 end
 
 --[[ Writes the settings file, naming newProfile (or the current profile) as the one in use, and the
 current profile's file. Both are gathered and encoded before either is written. A failure is
 reported once until a save succeeds, and what each file holds after a successful write is what the
-next save merges into. ]]
-function slinky:save(newProfile)
+next save merges into. With spread it takes several frames (store.breathe); should that go wrong, it is done
+again at once. ]]
+function slinky:save(newProfile, spread)
 	if not self:canSave() then return false end
 
 	if self.threadFix then
 		setthreadidentity(8)
+	end
+
+	store.serial += 1
+	local slice = spread and {
+		thread = coroutine.running(), at = os.clock(), began = os.clock(), serial = store.serial, profile = store.profile, epoch = self.saveEpoch
+	} or nil
+	if slice then
+		store.slice = slice
 	end
 
 	local profile, settings, profileText, settingsText
@@ -11742,7 +11919,21 @@ function slinky:save(newProfile)
 		profile, settings = store.gather(newProfile or self.profile)
 		profileText = store.profileText(profile)
 		settingsText = store.settingsText(settings)
+		if slice then
+			store.pause(slice)
+		end
 	end)
+
+	if slice then
+		if store.slice == slice then
+			store.slice = nil
+		end
+		if err == store.OUTDATED then
+			return false
+		elseif not success then
+			return self:save(newProfile)
+		end
+	end
 
 	if not success then
 		if not self.saveFailed then
@@ -11754,6 +11945,7 @@ function slinky:save(newProfile)
 	end
 
 	local settingsSuccess, settingsError = pcall(writefile, store.settingsPath, settingsText)
+	if slice and not pcall(store.pause, slice) then return false end
 	local profileSuccess, profileError = pcall(writefile, store.path(self.profile), profileText)
 
 	if settingsSuccess then
@@ -11804,6 +11996,10 @@ function slinky:requestSave()
 		end
 
 		local remaining = math.min(self.saveTime, self.saveDeadline or math.huge) - os.clock()
+		-- One at a time; a save that got stuck is not waited for.
+		if store.slice and os.clock() - store.slice.began < 5 then
+			remaining = math.max(remaining, 0.1)
+		end
 		if remaining > 0 then
 			task.delay(remaining, flush)
 			return
@@ -11814,7 +12010,7 @@ function slinky:requestSave()
 		self.saveNeeded = nil
 
 		if self:canSave() then
-			self:save()
+			self:save(nil, true)
 		end
 	end
 
@@ -12382,7 +12578,7 @@ over layout.Columns. While a search is typed only the Search page holds
 cards. Cards that leave the page are parked in layout.Hidden. A card made before the last font pass
 gets its title and badge laid out again (view:Refit), and the cards that moved are handed to a page
 fade under way (ui.fade.placed). ]]
-function layout.place(tab)
+function layout.place(tab, breathe)
 	local page = layout.Pages[tab]
 	if not page or not page.Left then return end
 	local columns = layout.Columns
@@ -12434,6 +12630,7 @@ function layout.place(tab)
 			view.FitGen = fonts.Generation
 			pcall(view.Refit, view)
 		end
+		if breathe and not breathe() then return end
 	end
 
 	for i, frame in cols do
@@ -12459,6 +12656,8 @@ function layout.flush()
 	if not (clickgui and not clickgui.Visible) then
 		local dirty = layout.Dirty
 		layout.Dirty = {}
+		-- A walk of layout.warm that is under way leaves its tab to this one.
+		layout.WarmTab = nil
 		if layout.Search ~= '' then
 			layout.place('Search')
 			return
@@ -12477,6 +12676,44 @@ function layout.flush()
 			end
 		end
 		layout.SetTabHidden('Kits', kits == 0 or game.PlaceId == 6872265039)
+	end
+end
+
+--[[ Puts the cards in their tabs ahead of the first opening, which had to do it for all of them at once. Called
+when a boot has applied its profile, in a thread of its own, a few milliseconds a frame, and only while the menu is
+shut. A tab keeps its mark until all of it is placed and only loses it if nobody asked for the tab again meanwhile,
+so whatever this does not get done the opening still does. ]]
+function layout.warm()
+	local started = os.clock()
+	local function breathe()
+		if os.clock() - started > 0.003 then
+			task.wait()
+			if slinky.loaded == nil then return false end
+			if slinky.threadFix then
+				setthreadidentity(8)
+			end
+			started = os.clock()
+		end
+		return layout.WarmTab ~= nil
+	end
+	if layout.Dirty['*'] then
+		layout.Dirty['*'] = nil
+		for _, tab in TABS do
+			layout.Dirty[tab] = true
+		end
+	end
+	for _, tab in TABS do
+		if slinky.loaded == nil or not clickgui or clickgui.Visible or layout.Search ~= '' then return end
+		if layout.Dirty[tab] then
+			local mark = {}
+			layout.Dirty[tab], layout.WarmTab = mark, tab
+			local ok = pcall(layout.place, tab, breathe)
+			if layout.WarmTab ~= tab then return end
+			layout.WarmTab = nil
+			if ok and layout.Dirty[tab] == mark and not layout.Dirty['*'] then
+				layout.Dirty[tab] = nil
+			end
+		end
 	end
 end
 
@@ -15728,7 +15965,15 @@ components.gui = function(props, children, api)
 			motion.Page = page
 			if layout.FadePages then
 				motion.Parts = ui.fade.new()
-				ui.fade.page(motion.Parts, page)
+				-- Only a tab of stacked cards, and not one still to be placed, whose cards are anywhere. The page's
+				-- scroll is back by now (showPages); a wheel notch further down is within Limit's spare room.
+				local placed = info.Left and not (layout.Dirty['*'] or layout.Dirty[name])
+				ui.fade.page(motion.Parts, page, placed and {
+					Unit = scale.Scale * (layout.Zoom or 1),
+					Scroll = scroller and scroller.CanvasPosition.Y or scroll.Y * scale.Scale,
+					Limit = clickgui.AbsoluteSize.Y + 300,
+					Gap = theme.Gap
+				} or nil)
 			end
 			motion.Draw()
 			ui.anim.play(activePill, motion)
